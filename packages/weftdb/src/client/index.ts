@@ -12,6 +12,7 @@ import {
   type HlcString,
   type Rejection,
   type RowId,
+  type RowOp,
   type SchemaHash,
   type ScopeId,
   type SetOp,
@@ -57,6 +58,12 @@ export interface LocalRowInternals {
   _weft_rev: number;
   _weft_dirty: number;
   hlc: Map<FieldName, HlcString>;
+  /**
+   * The relay's copy of each diff3 field as this device last saw it, which is what a write authored
+   * now has to claim as its ancestor for §5.4 to fast-forward it. It follows the relay and says
+   * nothing about any write already queued, each of which carries the version it was authored
+   * against.
+   */
   diff3Base: Map<FieldName, WireValue>;
 }
 
@@ -91,7 +98,18 @@ export interface Tombstone {
   diff3Base: Map<FieldName, WireValue>;
 }
 
-export type QuarantinedOp = WeftOp & {
+/**
+ * A queued op, and for a `set` on a diff3 field the version it was written against. `baseHash` is
+ * `stableHash` of that value and §5.4 has the relay compare the hash alone, so the ancestor stays on
+ * this device and `toWireOp` drops it from every push.
+ *
+ * `rebase` merges from here because a row's `diff3Base` follows the relay and moves while a write
+ * to it is unsent, where the merge base for a refused write is the version that write was authored
+ * against (§5.4).
+ */
+export type OutboxOp = RowOp | (SetOp & { diff3Ancestor?: WireValue });
+
+export type QuarantinedOp = OutboxOp & {
   rejectedAt: number;
   reason: Rejection["reason"];
   serverValue?: WireValue;
@@ -123,7 +141,7 @@ export class WeftClient {
   readonly schema: SchemaDefinition;
   readonly rows = new Map<string, LocalRow>();
   readonly tombstones = new Map<string, Tombstone>();
-  readonly outbox: WeftOp[] = [];
+  readonly outbox: OutboxOp[] = [];
   readonly outboxAttempts = new Map<string, number>();
   readonly quarantine: QuarantinedOp[] = [];
   lastServerSeq = 0;
@@ -247,9 +265,9 @@ export class WeftClient {
         // last one the server acknowledged. Two edits queued before a sync are pushed together,
         // so basing the second on the server's old value guarantees a `merge_required` for an
         // edit nobody else touched (§5.4).
-        op.baseHash = stableHash(
-          this.pendingValue(tableName, rowId, field) ?? row.internals.diff3Base.get(field) ?? null,
-        );
+        const ancestor = this.pendingValue(tableName, rowId, field) ?? row.internals.diff3Base.get(field) ?? null;
+        op.diff3Ancestor = ancestor;
+        op.baseHash = stableHash(ancestor);
       }
       row.fields.set(field, value);
       row.internals._weft_rev += 1;
@@ -467,7 +485,7 @@ export class WeftClient {
       while (this.outbox.length > 0 && attempts < MAX_PUSH_ATTEMPTS) {
         attempts += 1;
         const sent = [...this.outbox];
-        if (this.applyPushResult(await transport.push(this.scopeId, sent), sent) === "stop") return;
+        if (this.applyPushResult(await transport.push(this.scopeId, sent.map(toWireOp)), sent) === "stop") return;
       }
     } finally {
       await this.persist();
@@ -664,21 +682,11 @@ export class WeftClient {
       internals: emptyInternals(0, this.isDirty(field.tableName, field.rowId) ? 1 : 0),
     };
     if (!this.rows.has(key)) this.rows.set(key, row);
-    // The diff3 ancestor is a fact about the relay's copy rather than this device's, so it is
-    // recorded whether or not the value below is applied. A field written here before the relay
-    // was ever heard from (a row made offline, or one whose every pull has been shadowed by an
-    // unsent write from the transaction that made it) otherwise reaches `rebase` with no ancestor
-    // at all, and `diff3("", …)` can match neither side and marks up prose that never contended
-    // (§6).
-    //
-    // A field this device holds an unsent write to keeps the ancestor that write was made
-    // against, because that is the version `rebase` has to merge from. Recording the relay's
-    // newer copy here leaves `diff3(remote, mine, remote)`, which returns the local text and
-    // deletes every remote edit between the two with no marker and no rejection (§5.4).
-    if (
-      this.schema.collections[field.tableName]?.fields[field.field]?.merge === "diff3" &&
-      !this.holdsUnsentWrite(field.tableName, field.rowId, field.field, row)
-    ) {
+    // What the relay holds, recorded whether or not the value below is applied, because the next
+    // write this device authors to the field claims it as its ancestor and the relay compares that
+    // claim against exactly this (§5.4). A pull shadowed by an unsent write still moves it, and the
+    // write already queued keeps the ancestor it was authored against on the op itself.
+    if (this.schema.collections[field.tableName]?.fields[field.field]?.merge === "diff3") {
       row.internals.diff3Base.set(field.field, field.value);
     }
     // A field this device has written and not yet sent keeps the value it was written with. What
@@ -789,14 +797,28 @@ export class WeftClient {
     const rejectedOp = rejection.op;
     const row = this.rows.get(localKey(rejectedOp.tableName, rejectedOp.rowId));
     if (!row) return false;
+    // The row as well as the field. A transaction can edit the same field on several rows, and
+    // rewriting all of them with one row's merge sends the wrong text to the others and gives
+    // them a base hash belonging to a row they have nothing to do with.
+    const queued = this.outbox.filter(
+      (candidate): candidate is Extract<OutboxOp, { kind: "set" }> =>
+        candidate.kind === "set" &&
+        candidate.txnId === rejectedOp.txnId &&
+        candidate.tableName === rejectedOp.tableName &&
+        candidate.rowId === rejectedOp.rowId &&
+        candidate.field === rejectedOp.field,
+    );
+    // A keystroke landing while the push is in flight supersedes the write the relay is refusing
+    // (§5.8), which leaves the merge nothing to rewrite and the row showing text later than either
+    // side of it. The refused write has diverged and §5.5 has that surfaced.
+    const rebasing = queued.at(-1);
+    if (rebasing === undefined) return false;
     // An absent ancestor and an empty one are different claims. A note that was empty when the
-    // relay last took it merges three ways like any other value. A field this device has never been
-    // told the relay's copy of has no ancestor at all, and `diff3("", local, remote)` finds no
-    // common line between two versions that may share every one of them, so it marks up prose that
-    // was never contended and writes that over what the person typed. The relay holds a value it
-    // refused this write against, and a device that cannot say what the two have in common is a
-    // device with a divergence to surface (§5.5).
-    const base = wireText(row.internals.diff3Base.get(rejectedOp.field) ?? "");
+    // relay last took it merges three ways like any other value. A write that reached the relay
+    // carrying no ancestor has none to merge from, and `diff3("", local, remote)` finds no common
+    // line between two versions that may share every one of them, so it marks up prose that was
+    // never contended and writes that over what the person typed.
+    const base = wireText(rebasing.diff3Ancestor ?? "");
     const local = wireText(rejectedOp.value);
     const remote = wireText(rejection.serverValue ?? "");
     const merged = diff3(base, local, remote).value;
@@ -807,18 +829,9 @@ export class WeftClient {
     if (rejection.serverHlc !== undefined) this.clock.observe(rejection.serverHlc);
     row.fields.set(rejectedOp.field, merged);
     row.internals.diff3Base.set(rejectedOp.field, remote);
-    // The row as well as the field. A transaction can edit the same field on several rows, and
-    // rewriting all of them with one row's merge sends the wrong text to the others and gives
-    // them a base hash belonging to a row they have nothing to do with.
-    for (const op of this.outbox.filter(
-      (candidate): candidate is SetOp =>
-        candidate.kind === "set" &&
-        candidate.txnId === rejectedOp.txnId &&
-        candidate.tableName === rejectedOp.tableName &&
-        candidate.rowId === rejectedOp.rowId &&
-        candidate.field === rejectedOp.field,
-    )) {
+    for (const op of queued) {
       op.value = merged;
+      op.diff3Ancestor = remote;
       op.baseHash = stableHash(remote);
       op.hlc = this.clock.next();
     }
@@ -879,11 +892,17 @@ export class WeftClient {
     return { scopeId: this.scopeId, tableName, rowId, kind, hlc: this.clock.next(), txnId };
   }
 
-  private setOp(tableName: TableName, rowId: RowId, field: FieldName, value: WireValue, txnId: TxnId): SetOp {
+  private setOp(
+    tableName: TableName,
+    rowId: RowId,
+    field: FieldName,
+    value: WireValue,
+    txnId: TxnId,
+  ): Extract<OutboxOp, { kind: "set" }> {
     return { scopeId: this.scopeId, tableName, rowId, kind: "set", field, value, hlc: this.clock.next(), txnId };
   }
 
-  private pushOutbox(op: WeftOp): void {
+  private pushOutbox(op: OutboxOp): void {
     this.outbox.push(op);
     this.outboxAttempts.set(opKey(op), 0);
     this.rememberQueued(op);
@@ -985,25 +1004,6 @@ export class WeftClient {
         candidate.txnId === op.txnId &&
         candidate.tableName === op.tableName &&
         candidate.rowId === op.rowId,
-    );
-  }
-
-  /**
-   * Whether this device is still holding a write to this field that the scope has not been given,
-   * queued or set aside. A quarantined write counts only for the life of the row it was made to,
-   * so a reused id starts again from what the relay sent (§5.8).
-   */
-  private holdsUnsentWrite(tableName: TableName, rowId: RowId, field: FieldName, row: LocalRow): boolean {
-    if (this.hasQueuedWrite(tableName, rowId, field)) return true;
-    const quarantined = this.quarantinedWrite(tableName, rowId, field);
-    return quarantined !== undefined && quarantined.rowIdentity === row.internals._weft_first_synced_at;
-  }
-
-  /** Whether this field has a write of its own waiting to be sent. */
-  private hasQueuedWrite(tableName: TableName, rowId: RowId, field: FieldName): boolean {
-    if (this.queuedForRow(tableName, rowId) === 0) return false;
-    return this.outbox.some(
-      (op) => op.kind === "set" && op.tableName === tableName && op.rowId === rowId && op.field === field,
     );
   }
 
@@ -1180,6 +1180,17 @@ function typedEntries<K extends string, V>(record: Record<K, V>): Array<[K, V]> 
 
 function randomTxnId(): TxnId {
   return crypto.randomUUID() as TxnId;
+}
+
+/**
+ * An op as the relay is given it. A diff3 ancestor is a second full copy of the value beside the
+ * one being sent, so a note pushed with one costs twice its length on every keystroke that reaches
+ * a sync, and §5.4 has the relay hold no ancestor at all.
+ */
+function toWireOp(op: OutboxOp): WeftOp {
+  if (op.kind !== "set") return op;
+  const { diff3Ancestor: _diff3Ancestor, ...wire } = op;
+  return wire;
 }
 
 function opKey(op: WeftOp): string {

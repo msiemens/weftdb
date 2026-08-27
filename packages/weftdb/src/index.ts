@@ -121,6 +121,7 @@ export type {
   LocalRowInternals,
   MaterializedRow,
   MutationTarget,
+  OutboxOp,
   PushResult,
   QuarantinedOp,
   QueryBuilderLike,

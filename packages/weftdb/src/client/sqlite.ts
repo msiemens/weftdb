@@ -26,7 +26,14 @@ import {
 import { generateClientAddMissingColumnDdl, generateClientDdl } from "weftdb/codegen";
 import type { FieldDefinition, SchemaDefinition } from "weftdb/schema";
 import { splitSql } from "../sql.ts";
-import { WeftClient, type LocalRow, type LocalRowInternals, type QuarantinedOp, type Tombstone } from "./index.ts";
+import {
+  WeftClient,
+  type LocalRow,
+  type LocalRowInternals,
+  type OutboxOp,
+  type QuarantinedOp,
+  type Tombstone,
+} from "./index.ts";
 
 export class SqliteClientStore {
   readonly executor: AsyncSqlExecutor;
@@ -280,16 +287,16 @@ VALUES (${entries.map(() => "?").join(", ")})`,
 
   private async saveOutbox(tx: AsyncSqlTransaction, op: WeftOp): Promise<void> {
     await tx.run({
-      sql: `INSERT INTO outbox (scope_id, table_name, row_id, field, value, hlc, base_hash, txn_id, kind)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO outbox (scope_id, table_name, row_id, field, value, hlc, base_hash, base_value, txn_id, kind)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       parameters: encodeOutboxParameters(op),
     });
   }
 
   private async saveQuarantine(tx: AsyncSqlTransaction, op: QuarantinedOp): Promise<void> {
     await tx.run({
-      sql: `INSERT INTO outbox_quarantine (scope_id, table_name, row_id, field, value, hlc, base_hash, txn_id, kind, rejected_at, reason, server_value, row_identity)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO outbox_quarantine (scope_id, table_name, row_id, field, value, hlc, base_hash, base_value, txn_id, kind, rejected_at, reason, server_value, row_identity)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       parameters: [
         ...encodeOutboxParameters(op),
         op.rejectedAt,
@@ -411,7 +418,7 @@ function decodeLocalRow(
   };
 }
 
-function decodeOutboxOp(row: SqlRow): WeftOp {
+function decodeOutboxOp(row: SqlRow): OutboxOp {
   const kind = requiredString(column(row, "kind"));
   const common = {
     scopeId: scopeId(requiredString(column(row, "scope_id"))),
@@ -421,6 +428,7 @@ function decodeOutboxOp(row: SqlRow): WeftOp {
     txnId: txnId(requiredString(column(row, "txn_id"))),
   };
   if (kind === "set") {
+    const baseValue = nullableString(column(row, "base_value"));
     return {
       ...common,
       kind,
@@ -429,6 +437,7 @@ function decodeOutboxOp(row: SqlRow): WeftOp {
       ...(nullableString(column(row, "base_hash")) === null
         ? {}
         : { baseHash: nullableString(column(row, "base_hash")) as import("weftdb/core").SchemaHash }),
+      ...(baseValue === null ? {} : { diff3Ancestor: decodeWireValue(baseValue) }),
     };
   }
   if (kind === "create" || kind === "delete" || kind === "restore" || kind === "append") return { ...common, kind };
@@ -475,7 +484,7 @@ function decodeDiff3Base(raw: SqlValue | undefined): Map<FieldName, WireValue> {
   );
 }
 
-function encodeOutboxParameters(op: WeftOp): readonly (string | number | null)[] {
+function encodeOutboxParameters(op: OutboxOp): readonly (string | number | null)[] {
   return [
     op.scopeId,
     op.tableName,
@@ -484,6 +493,10 @@ function encodeOutboxParameters(op: WeftOp): readonly (string | number | null)[]
     op.kind === "set" ? encodeWireValue(op.value) : null,
     op.hlc,
     op.kind === "set" ? (op.baseHash ?? null) : null,
+    // SQL NULL where the write claims no ancestor, against the JSON `null` of one whose ancestor
+    // is the value null. `stableHash` tells those two apart, so a reload that conflated them would
+    // push a base hash the relay refuses (§5.4).
+    op.kind === "set" && op.diff3Ancestor !== undefined ? encodeWireValue(op.diff3Ancestor) : null,
     op.txnId,
     op.kind,
   ];

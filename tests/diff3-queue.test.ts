@@ -16,9 +16,10 @@ import {
   txnId,
   wireText,
   type FieldName,
+  type WeftOp,
   type WireValue,
 } from "weftdb/core";
-import { inProcessTransport, WeftClient } from "weftdb/client";
+import { inProcessTransport, WeftClient, type AsyncSyncTransport } from "weftdb/client";
 import { WeftServer } from "weftdb/server";
 import { schemaHash } from "weftdb/schema";
 import { schema } from "weftdb-demo-todo/schema";
@@ -284,6 +285,59 @@ test("prose written before the relay was ever heard from does not come back mark
   const local = wireText(second.getRow(TODOS, ROW)?.fields.get(NOTES) ?? "");
   assert.doesNotMatch(local, /WEFT_LOCAL/u, `an uncontended edit came back marked: ${JSON.stringify(local)}`);
   assert.equal(local.split("\n")[0], "revised", "the edit was lost rather than kept");
+});
+
+test("a pull landing under a queued edit does not become that edit's merge base", async () => {
+  // The relay's copy moves while a write to the field sits unsent, and the write still has to be
+  // merged from the version it was authored against. Merge it from what the pull carried instead
+  // and `diff3(remote, mine, remote)` returns the local text, which §5.4 has the relay
+  // fast-forward on its base hash whatever its stamp says, so the remote edit is gone from every
+  // device with no marker, no rejection and no dirty flag.
+  const { server, client } = await seeded();
+  const base = "alpha\nbravo\ncharlie";
+  await client.update(TODOS, ROW, values({ notes: base }), txnId("seed"));
+  await client.syncWith(inProcessTransport(server), HASH);
+
+  const other = new WeftClient(SCOPE, deviceId("tab-2"), schema);
+  await other.syncWith(inProcessTransport(server), HASH);
+  await other.update(TODOS, ROW, values({ notes: "alpha\nbravo\ncharlie, revised" }), txnId("remote"));
+  await other.syncWith(inProcessTransport(server), HASH);
+
+  // Authored against `base`, and left queued while the batch carrying the other device's line
+  // arrives. A socket delivers a batch with no push in front of it, so reaching this needs no
+  // repair and no quarantine.
+  await client.update(TODOS, ROW, values({ notes: "alpha, edited\nbravo\ncharlie" }), txnId("local"));
+  await client.applyPull(await inProcessTransport(server).pull(SCOPE, client.lastServerSeq));
+  for (let attempt = 0; attempt < 3; attempt += 1) await client.syncWith(inProcessTransport(server), HASH);
+
+  const merged = wireText(serverValue(server, NOTES) ?? "");
+  assert.match(merged, /alpha, edited/u, "the local edit was lost");
+  assert.match(merged, /charlie, revised/u, "the remote edit was discarded by a merge against itself");
+});
+
+test("a queued diff3 write keeps its ancestor off the wire", async () => {
+  // §5.4 has the relay compare `base_hash` and store no ancestor. The pre-image is a second full
+  // copy of the value beside the one being sent, so putting it on the wire doubles what a note
+  // costs on every sync that carries a keystroke.
+  const { server, client } = await seeded();
+  const pushed: WeftOp[] = [];
+  const inner = inProcessTransport(server);
+  const recording: AsyncSyncTransport = {
+    ...inner,
+    push: async (scope, ops) => {
+      pushed.push(...ops);
+      return inner.push(scope, ops);
+    },
+  };
+  await client.update(TODOS, ROW, values({ notes: "alpha\nbravo" }), txnId("edit"));
+  await client.syncWith(recording, HASH);
+
+  const writes = pushed.filter((op) => op.kind === "set" && op.field === NOTES);
+  assert.ok(writes.length > 0, "no write to the diff3 field was pushed");
+  for (const op of writes) {
+    assert.ok(op.kind === "set" && op.baseHash !== undefined, "the write reached the relay uncertified");
+    assert.equal("diff3Ancestor" in op, false, "the ancestor reached the relay");
+  }
 });
 
 test("the same rhythm on a last-writer-wins field is unaffected", async () => {

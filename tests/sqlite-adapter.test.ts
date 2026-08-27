@@ -14,6 +14,7 @@ import {
   stableHash,
   tableName,
   txnId,
+  wireText,
   type HlcString,
 } from "weftdb/core";
 import {
@@ -303,6 +304,38 @@ test("client SQLite hydrate preserves a deleted row's diff3 ancestor", async () 
     stableHash("alpha\nbravo"),
     "a reload lost the ancestor the relay is still holding for a deleted row",
   );
+});
+
+test("client SQLite hydrate preserves the version a queued diff3 write was authored against", async () => {
+  using db = TempSqlite.open();
+  const store = new SqliteClientStore(db.executor, schema);
+  const tasks = tableName("tasks");
+  const notes = fieldName("notes");
+  const row = rowId("task-1");
+  const scope = scopeId("queued-ancestor-scope");
+  const server = new WeftServer(() => 1_000);
+  const client = await store.attach(new WeftClient(scope, deviceId("device"), schema, () => 1_000));
+  await client.create(tasks, row, { [fieldName("title")]: "kept", [notes]: "alpha\nbravo\ncharlie" }, txnId("create"));
+  await client.syncWith(inProcessTransport(server), schemaHash(schema));
+  // Queued and never sent, so the reload is what has to carry the version it claims.
+  await client.update(tasks, row, { [notes]: "alpha, edited\nbravo\ncharlie" }, txnId("edit"));
+
+  const other = new WeftClient(scope, deviceId("other"), schema, () => 1_000);
+  await other.syncWith(inProcessTransport(server), schemaHash(schema));
+  await other.update(tasks, row, { [notes]: "alpha\nbravo\ncharlie, revised" }, txnId("remote"));
+  await other.syncWith(inProcessTransport(server), schemaHash(schema));
+
+  const hydrated = await new SqliteClientStore(db.executor, schema).hydrate(scope, deviceId("device"));
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await hydrated.syncWith(inProcessTransport(server), schemaHash(schema));
+  }
+
+  const merged = wireText(
+    server.snapshot(scope).fields.find((record) => record.rowId === row && record.field === notes)?.value ?? "",
+  );
+  assert.doesNotMatch(merged, /WEFT_LOCAL/u, `a reload left the write with nothing to merge from: ${merged}`);
+  assert.match(merged, /alpha, edited/u, "the reloaded edit was lost");
+  assert.match(merged, /charlie, revised/u, "the remote edit was discarded by the reloaded merge");
 });
 
 test("client SQLite hydrate preserves the clock across a reload", async () => {

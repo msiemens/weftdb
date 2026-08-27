@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS outbox (
   value TEXT,
   hlc TEXT NOT NULL,
   base_hash TEXT,
+  base_value TEXT,
   txn_id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('create','set','delete','restore','append'))
 );
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS outbox_quarantine (
   value TEXT,
   hlc TEXT NOT NULL,
   base_hash TEXT,
+  base_value TEXT,
   txn_id TEXT NOT NULL,
   kind TEXT NOT NULL,
   rejected_at INTEGER NOT NULL,

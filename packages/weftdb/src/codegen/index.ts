@@ -137,6 +137,7 @@ export function generateClientDdl(schema: SchemaDefinition): string {
   value TEXT,
   hlc TEXT NOT NULL,
   base_hash TEXT,
+  base_value TEXT,
   txn_id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('create','set','delete','restore','append'))
 );`,
@@ -149,6 +150,7 @@ export function generateClientDdl(schema: SchemaDefinition): string {
   value TEXT,
   hlc TEXT NOT NULL,
   base_hash TEXT,
+  base_value TEXT,
   txn_id TEXT NOT NULL,
   kind TEXT NOT NULL,
   rejected_at INTEGER NOT NULL,
