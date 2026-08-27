@@ -52,6 +52,25 @@ function lastRestampBefore(device: PropertyWorld["devices"][number], _world: Pro
   return [...device.restampedAt].reduce((latest, index) => Math.max(latest, index), -1);
 }
 
+/**
+ * Every value each device put on the wire for a field, keyed `device\0table\0row\0field`. A
+ * `merge_required` has the client merge locally and re-push the result (§5.4), so a value that
+ * reached the relay from a device is one that device produced even where its application never
+ * typed it. Injected traffic is left out because no application wrote it, which is why §9.8 skips
+ * it too.
+ */
+function wireValuesByAuthor(world: PropertyWorld): Map<string, WireValue[]> {
+  const sent = new Map<string, WireValue[]>();
+  for (const op of world.trace.pushed) {
+    if (op.kind !== "set" || String(op.txnId).startsWith("injected-")) continue;
+    const key = `${parseHlc(op.hlc).deviceId}\0${writeKey(op.tableName, op.rowId, op.field)}`;
+    const seen = sent.get(key);
+    if (seen === undefined) sent.set(key, [op.value]);
+    else seen.push(op.value);
+  }
+  return sent;
+}
+
 export interface WorldInvariant {
   readonly id: string;
   readonly title: string;
@@ -302,6 +321,9 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
       // over an unsent local edit replaces what the person typed with the value they typed over,
       // while their own edit waits its turn in the outbox, or sits in quarantine as a
       // divergence only the person can resolve (§5.5).
+      //
+      // Read once a row with quarantined work turns up, which most steps of a history have none of.
+      let sent: Map<string, WireValue[]> | undefined;
       for (const device of [...world.devices, world.neighbour]) {
         for (const [key, row] of device.client.rows) {
           const { tableName: table, rowId: id } = parseLocalKey(key);
@@ -329,14 +351,14 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
           // Quarantined work is unsent for good, and the value it left in the row is what the
           // person is being asked to decide about, so a pull must not quietly settle it either.
           //
-          // This is a different assertion than a weaker one, and the difference is not optional.
           // `update` supersedes an unsent write only in the outbox, because a quarantined
           // transaction is the person's to retry or discard whole (§5.5). A later edit to the
           // same field leaves the quarantined op behind holding the older text, and demanding
           // the row show that text would be demanding it resurrect what the person has since
           // typed over. What the scope says is still excluded. The value has to be one this
-          // device produced, its latest write, or the rebase that replaced that write before
-          // the op was set aside.
+          // device produced: a quarantined op's, the latest one the application wrote, or one
+          // this device put on the wire, which is where a `merge_required` rebase leaves the
+          // diff3 merge it computed (§5.4).
           //
           // A write speaks for the row it was made to and for no other, named by the
           // `first_seen_at` the op carries (§5.8). A `restore` after the scope purged the id
@@ -350,12 +372,19 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
             quarantinedByField.set(op.field, [...(quarantinedByField.get(op.field) ?? []), op.value]);
           }
           for (const [field, quarantined] of quarantinedByField) {
-            const wrote = world.trace.lastWrites.get(`${device.client.deviceId}\0${writeKey(table, id, field)}`);
+            const fieldKey = writeKey(table, id, field);
+            const wrote = world.trace.lastWrites.get(`${device.client.deviceId}\0${fieldKey}`);
             const held = JSON.stringify(row.fields.get(field));
+            sent ??= wireValuesByAuthor(world);
+            const produced = [
+              ...quarantined,
+              ...(wrote === undefined ? [] : [wrote]),
+              ...(sent.get(`${device.client.deviceId}\0${fieldKey}`) ?? []),
+            ];
             assert.equal(
-              [...quarantined, ...(wrote === undefined ? [] : [wrote])].some((value) => JSON.stringify(value) === held),
+              produced.some((value) => JSON.stringify(value) === held),
               true,
-              `${device.client.deviceId} shows ${key}.${field} as ${held}, which is neither its quarantined write nor the write it made instead`,
+              `${device.client.deviceId} shows ${key}.${field} as ${held}, which is none of its quarantined write, the write it made instead, and the merge it sent`,
             );
           }
         }

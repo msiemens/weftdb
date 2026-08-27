@@ -336,6 +336,106 @@ test("a set-aside edit is not demanded of a life of the row it was never made to
   if (!reader.quarantine.some((op) => op.txnId === txnId("edit"))) throw new Error("the edit left quarantine");
 });
 
+test("a rebase leaves its merge in a row an older edit is still set aside against", async () => {
+  // The arrangement the generated history at seed -1615572367 shrank to, written out so it does
+  // not depend on a seed. One device holds a prose edit a snapshot set aside, and edits the prose
+  // again after the row reaches the relay and the other device has moved it on.
+  //
+  // The second edit claims the version the create carried, the relay is holding the other device's
+  // line instead, and §5.4 has the client merge locally and re-push. Both edits rewrote line 0, so
+  // §6 has that merge carry markers. The row shows the merge, a value neither device typed, and the
+  // first edit stays in quarantine for the person to decide about (§5.5).
+  const world = createWorld(2);
+  const row = rowId("row-0");
+  const author = deviceAt(world, 0).client;
+  const other = deviceAt(world, 1).client;
+  const transport = () => inProcessTransport(world.server);
+
+  await author.create(
+    TASKS,
+    row,
+    {
+      [TITLE]: "a task",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:author",
+      [CONSUMED_AT]: world.now,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    txnId("create"),
+  );
+  await author.update(TASKS, row, { [NOTES]: "first\nbravo\ncharlie\ndelta" }, txnId("early-edit"));
+  // A snapshot taken before the create was pushed does not name the row, and everything queued for
+  // it is dirty, so both transactions are set aside as `row_absent` (§5.5). Retrying the create is
+  // what puts the row on the relay and leaves the edit behind it in quarantine.
+  await author.applySnapshot(world.server.snapshot(world.scopeId));
+  await author.retryQuarantinedTxn(txnId("create"));
+  await author.syncWith(transport(), propertySchemaHash);
+
+  await other.syncWith(transport(), propertySchemaHash);
+  await other.update(TASKS, row, { [NOTES]: "theirs\nbravo\ncharlie\ndelta" }, txnId("other-edit"));
+  await other.syncWith(transport(), propertySchemaHash);
+
+  await author.update(TASKS, row, { [NOTES]: "mine\nbravo\ncharlie\ndelta" }, txnId("late-edit"));
+  await author.syncWith(transport(), propertySchemaHash);
+
+  await assertWorldInvariants(world, "merging a prose edit an older one is set aside behind");
+  const merged = "<<<<<<< WEFT_LOCAL\nmine\n=======\ntheirs\n>>>>>>> WEFT_REMOTE\nbravo\ncharlie\ndelta";
+  if (author.getRow(TASKS, row)?.fields.get(NOTES) !== merged) {
+    throw new Error(`the row holds ${JSON.stringify(author.getRow(TASKS, row)?.fields.get(NOTES))} for merged prose`);
+  }
+  if (!author.quarantine.some((op) => op.txnId === txnId("early-edit"))) {
+    throw new Error("the edit the snapshot set aside left quarantine");
+  }
+
+  await quiesce(world);
+  await assertSettledInvariants(world);
+});
+
+test("a pull does not settle a field a set-aside write of this device's is still holding", async () => {
+  // The same arrangement, stopping at the pull instead of writing again, which is what §5.8.unsent
+  // is watching for. Disabling the branch of `applyField` that keeps the set-aside value leaves a
+  // default run of the generated histories green, so the case is written out.
+  //
+  // The write is unsent for good and the value it left in the row is the divergence the person has
+  // to decide about (§5.5), so the scope's copy does not get to settle it.
+  const world = createWorld(2);
+  const row = rowId("row-0");
+  const author = deviceAt(world, 0).client;
+  const other = deviceAt(world, 1).client;
+  const transport = () => inProcessTransport(world.server);
+  const edited = "mine\nbravo\ncharlie\ndelta";
+
+  await author.create(
+    TASKS,
+    row,
+    {
+      [TITLE]: "a task",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:author",
+      [CONSUMED_AT]: world.now,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    txnId("create"),
+  );
+  await author.update(TASKS, row, { [NOTES]: edited }, txnId("edit"));
+  await author.applySnapshot(world.server.snapshot(world.scopeId));
+  await author.retryQuarantinedTxn(txnId("create"));
+  await author.syncWith(transport(), propertySchemaHash);
+
+  await other.syncWith(transport(), propertySchemaHash);
+  await other.update(TASKS, row, { [NOTES]: "theirs\nbravo\ncharlie\ndelta" }, txnId("other-edit"));
+  await other.syncWith(transport(), propertySchemaHash);
+
+  await author.applyPull(world.server.pull(world.scopeId, author.lastServerSeq));
+
+  await assertWorldInvariants(world, "pulling a field a set-aside write is holding");
+  if (author.getRow(TASKS, row)?.fields.get(NOTES) !== edited) {
+    throw new Error(`the pull settled the row on ${JSON.stringify(author.getRow(TASKS, row)?.fields.get(NOTES))}`);
+  }
+});
+
 test("a settled world reports no disagreements for a trivially empty history", async () => {
   const world = await runWorld([]);
   await quiesce(world);
