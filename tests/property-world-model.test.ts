@@ -216,6 +216,50 @@ test("a prose edit after a restore rebases against the version the relay kept th
   if (notes !== edited) throw new Error(`the scope holds ${JSON.stringify(notes)} for prose only one device wrote`);
 });
 
+test("a row the relay rebuilds comes back carrying the writes this device has yet to send", async () => {
+  // The arrangement a generated history shrank to at seed -404451066, written out so it does not
+  // depend on a seed. Two devices make the same id, and the one that loses it holds an edit to the
+  // prose in a transaction of its own.
+  //
+  // Discarding the losing creation takes its row (§5.5), and the edit is in a transaction the
+  // person did not discard, so it stays queued. The snapshot that follows builds the row again from
+  // what the relay holds, and §5.7 has the outbox replay on top of it. Applying the relay's copy
+  // and stopping there leaves the field holding nothing at all, so a row that reads as dirty for an
+  // edit shows the person no sign of it.
+  const world = createWorld(2);
+  const row = rowId("row-0");
+  const winner = deviceAt(world, 0).client;
+  const loser = deviceAt(world, 1).client;
+  const transport = () => inProcessTransport(world.server);
+  const edited = "edited\nbravo\ncharlie\ndelta";
+  const values = (title: string, rank: string) => ({
+    [TITLE]: title,
+    [STATUS]: "open",
+    [NOTES]: BASE_NOTES,
+    [RANK]: rank,
+    [CONSUMED_AT]: world.now,
+    [AUTO_DELETE_DAYS]: 30,
+  });
+
+  await winner.create(TASKS, row, values("winner", "a:winner"), txnId("create-winner"));
+  await loser.create(TASKS, row, values("loser", "a:loser"), txnId("create-loser"));
+  await winner.syncWith(transport(), propertySchemaHash);
+  await loser.update(TASKS, row, { [NOTES]: edited }, txnId("edit"));
+  // The relay already holds the id, so the losing creation is set aside as `row_exists` (§5.5)
+  // while the edit, which is its own transaction, stays queued behind it.
+  await loser.syncWith(transport(), propertySchemaHash);
+  await loser.discardQuarantinedTxn(txnId("create-loser"));
+  await loser.applySnapshot(world.server.snapshot(world.scopeId));
+
+  await assertWorldInvariants(world, "rebuilding a row an unsent edit is waiting on");
+  if (loser.getRow(TASKS, row)?.fields.get(NOTES) !== edited) {
+    throw new Error("the rebuilt row lost the edit the outbox is still holding");
+  }
+
+  await quiesce(world);
+  await assertSettledInvariants(world);
+});
+
 test("a set-aside edit is not demanded of a life of the row it was never made to", async () => {
   // The arrangement a second generated history shrank to. `device-1` holds an edit to the prose
   // that was set aside when the delete arrived (§9.22), brings the row back, and the relay purges

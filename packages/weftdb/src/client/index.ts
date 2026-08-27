@@ -691,7 +691,7 @@ export class WeftClient {
     // strength of its base hash rather than its stamp (§5.4), so the relay can hold a value
     // stamped below one a device holds, and a device that refused it on that basis would never
     // converge. Once the outbox has drained, everything the relay sends applies.
-    if (this.hasQueuedWrite(field.tableName, field.rowId, field.field)) return;
+    const queued = this.queuedWrite(field.tableName, field.rowId, field.field);
     this.touch(key);
     // The record lands first, so a life of the row that the relay is rebuilding is never left
     // missing a field. Whether it stays is settled below.
@@ -715,7 +715,18 @@ export class WeftClient {
       quarantined !== undefined &&
       compareHlc(field.hlc, quarantined.hlc) > 0 &&
       parseHlc(field.hlc).deviceId === this.deviceId;
-    if (quarantined !== undefined && quarantined.rowIdentity === row.internals._weft_first_synced_at && !typedOver) {
+    // A write still queued outranks one set aside, because the outbox holds the last thing the
+    // person said about the field and it is still going to be sent (§5.8). §5.7 has a resync apply
+    // the scope and replay the outbox over it, which is this, one field at a time, so a row the
+    // relay is rebuilding comes back carrying the writes this device has yet to deliver.
+    if (queued !== undefined) {
+      row.fields.set(field.field, queued.value);
+      row.internals.hlc.set(field.field, queued.hlc);
+    } else if (
+      quarantined !== undefined &&
+      quarantined.rowIdentity === row.internals._weft_first_synced_at &&
+      !typedOver
+    ) {
       row.fields.set(field.field, quarantined.value);
       row.internals.hlc.set(field.field, quarantined.hlc);
     }
@@ -994,6 +1005,20 @@ export class WeftClient {
     return this.outbox.some(
       (op) => op.kind === "set" && op.tableName === tableName && op.rowId === rowId && op.field === field,
     );
+  }
+
+  /**
+   * The last write to this field the outbox is holding, which is the value the field ends on
+   * locally (§5.8). The outbox is ordered and `update` supersedes an earlier unsent write to a
+   * field rather than queueing both, so the last entry is the whole of what this device has to say.
+   */
+  private queuedWrite(tableName: TableName, rowId: RowId, field: FieldName): SetOp | undefined {
+    if (this.queuedForRow(tableName, rowId) === 0) return undefined;
+    for (let index = this.outbox.length - 1; index >= 0; index -= 1) {
+      const op = this.outbox[index];
+      if (op?.kind === "set" && op.tableName === tableName && op.rowId === rowId && op.field === field) return op;
+    }
+    return undefined;
   }
 
   /**
