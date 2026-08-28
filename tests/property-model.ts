@@ -168,12 +168,8 @@ export interface WorldTrace {
   readonly baseFields: Map<string, WireValue>;
   /** Highest schema version the scope has reached, for the monotonicity invariant. */
   highestSchemaVersion: number;
-  /**
-   * Highest `_weft_rev` seen per device and row, for the monotonicity invariant, beside the row
-   * object it was read from. The next life of a row starts its revisions again, and the object
-   * is what tells one life from the next.
-   */
-  readonly revHighWater: Map<string, { readonly rev: number; readonly row: object }>;
+  /** Highest `_weft_rev` seen per device and row key, for the monotonicity invariant. */
+  readonly revHighWater: Map<string, number>;
 }
 
 export interface PropertyWorld {
@@ -512,6 +508,43 @@ function reviveTask(device: number, row: number, title: string): WorldCommand {
   });
 }
 
+/**
+ * Purges a row from a device and makes the id again. `reviveTask` reaches the other way a key gets
+ * a second life, where a tombstone survives the delete and §5.9 has the relay keep the field values
+ * through it. Here the id leaves with no tombstone behind it, so nothing links the two lives, and
+ * `RowIdentityCache` keeps its entry for the key across both (§8.2). A default run of the generated
+ * histories reached this at 1 seed in 6 without the command.
+ */
+function remakeTask(device: number, row: number, title: string, days: number): WorldCommand {
+  return command(`remake(d${device}, r${row})`, async (model, world) => {
+    const target = deviceAt(world, device);
+    const id = rowAt(model.rows, row);
+    if (localState(target.client, TASKS, id) !== "live") return;
+    // A snapshot sets aside every transaction queued for a row the scope does not name (§5.5), and
+    // discarding the one that made the row takes the row with it.
+    await target.client.applySnapshot(world.server.snapshot(world.scopeId));
+    const opening = target.client.quarantine.find(
+      (op) => op.tableName === TASKS && op.rowId === id && (op.kind === "create" || op.kind === "restore"),
+    );
+    if (opening === undefined) return;
+    await target.client.discardQuarantinedTxn(opening.txnId);
+    if (localState(target.client, TASKS, id) !== "absent") return;
+    await target.client.create(
+      TASKS,
+      id,
+      {
+        [TITLE]: title,
+        [STATUS]: "open",
+        [NOTES]: BASE_NOTES,
+        [RANK]: nextRank(target),
+        [CONSUMED_AT]: world.now,
+        [AUTO_DELETE_DAYS]: days,
+      },
+      nextTxn(world, "remake"),
+    );
+  });
+}
+
 function appendEvent(device: number, row: number, status: string): WorldCommand {
   return command(`append(d${device}, r${row})`, async (model, world) => {
     const target = deviceAt(world, device);
@@ -782,6 +815,9 @@ export function worldCommands(maxCommands = 100, replayPath?: string): fc.Arbitr
       fc.tuple(deviceArb, rowArb).map(([device, row]) => deleteTask(device, row)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => restoreTask(device, row, title)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => reviveTask(device, row, title)),
+      fc
+        .tuple(deviceArb, rowArb, textArb, fc.integer({ min: 1, max: 90 }))
+        .map(([device, row, title, days]) => remakeTask(device, row, title, days)),
       fc
         .tuple(deviceArb, rowArb, rowArb, textArb)
         .map(([device, first, second, value]) => bulkEdit(device, first, second, value)),

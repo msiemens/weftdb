@@ -165,6 +165,14 @@ export class WeftClient {
    * holds under it now decides which of those the store performs.
    */
   readonly touchedRows = new Set<string>();
+  /**
+   * The highest `_weft_rev` each `table\0row` key has held, over every life of that key this client
+   * has seen. `RowIdentityCache` decides a row's identity by its revision alone (§8.2) and keeps
+   * its entry after the row leaves, so a life that restarted the count would be handed back as the
+   * frozen object from the life before as soon as an edit walked the revision up to a number the
+   * key had already used.
+   */
+  private readonly revCeiling = new Map<string, number>();
   /** Unsent ops per row, unsent creations per row, and the length those counts were taken at. */
   private readonly queuedByRow = new Map<string, number>();
   private readonly queuedCreatesByRow = new Map<string, number>();
@@ -194,7 +202,7 @@ export class WeftClient {
       tableName,
       created,
       fields: new Map(typedEntries(values)),
-      internals: emptyInternals(1, 1),
+      internals: emptyInternals(this.beginRev(key), 1),
     };
     this.rows.set(key, row);
     this.touch(key);
@@ -270,7 +278,7 @@ export class WeftClient {
         op.baseHash = stableHash(ancestor);
       }
       row.fields.set(field, value);
-      row.internals._weft_rev += 1;
+      this.bumpRev(localKey(tableName, rowId), row);
       this.touch(localKey(tableName, rowId));
       this.pushOutbox(op);
     }
@@ -285,6 +293,7 @@ export class WeftClient {
     this.rejectAppendClassLifecycle(tableName, "deleted");
     const hlc = this.clock.next();
     const row = this.rows.get(localKey(tableName, rowId));
+    this.retireRev(localKey(tableName, rowId));
     this.rows.delete(localKey(tableName, rowId));
     this.touch(localKey(tableName, rowId));
     this.tombstones.set(localKey(tableName, rowId), {
@@ -319,7 +328,7 @@ export class WeftClient {
       fields: new Map(typedEntries(values)),
       // The relay kept this row's field values through the delete (§5.9), so the ancestor the
       // tombstone carried is still the version it will compare the next prose edit against.
-      internals: { ...emptyInternals(1, 1), diff3Base: new Map(tombstone?.diff3Base ?? []) },
+      internals: { ...emptyInternals(this.beginRev(key), 1), diff3Base: new Map(tombstone?.diff3Base ?? []) },
     };
     this.rows.set(key, row);
     this.pushOutbox(this.rowOp(tableName, rowId, "restore", txnId));
@@ -374,6 +383,7 @@ export class WeftClient {
     // branch (§9.18), so an `append` leaves its row where it is.
     for (const op of discarded) {
       if (op.kind !== "create" && op.kind !== "restore") continue;
+      this.retireRev(localKey(op.tableName, op.rowId));
       this.rows.delete(localKey(op.tableName, op.rowId));
       this.touch(localKey(op.tableName, op.rowId));
     }
@@ -455,7 +465,7 @@ export class WeftClient {
     const row = this.rows.get(localKey(op.tableName, op.rowId));
     if (!row) return;
     row.fields.set(op.field, op.value);
-    row.internals._weft_rev += 1;
+    this.bumpRev(localKey(op.tableName, op.rowId), row);
     this.touch(localKey(op.tableName, op.rowId));
   }
 
@@ -582,6 +592,7 @@ export class WeftClient {
       if (!present.has(key) && !this.isEventLog(tableName)) {
         if (this.isDirty(tableName, rowId)) this.quarantineDirtyRow(tableName, rowId, "row_absent");
         else {
+          this.retireRev(key);
           this.rows.delete(key);
           this.touch(key);
         }
@@ -615,6 +626,7 @@ export class WeftClient {
         // what the scope says happened, and a row left live would be visible on this device
         // alone.
         if (this.isDirty(row.tableName, row.rowId)) this.quarantineDirtyRow(row.tableName, row.rowId, "row_absent");
+        this.retireRev(key);
         this.rows.delete(key);
         this.touch(key);
         this.tombstones.set(key, {
@@ -649,7 +661,7 @@ export class WeftClient {
               // exactly the ones that have a queued write of their own. A row brought back by
               // the scope while every one of its fields is shadowed locally would otherwise
               // land clean (§9.25).
-              ...emptyInternals(0, this.isDirty(row.tableName, row.rowId) ? 1 : 0),
+              ...emptyInternals(this.beginRev(key), this.isDirty(row.tableName, row.rowId) ? 1 : 0),
               _weft_first_synced_at: row.firstSeenAt,
             },
           });
@@ -679,7 +691,7 @@ export class WeftClient {
       fields: new Map<FieldName, WireValue>(),
       // Dirty for the same reason, and it matters more here, because the queued-write check
       // below returns before the recompute at the end of this function ever runs.
-      internals: emptyInternals(0, this.isDirty(field.tableName, field.rowId) ? 1 : 0),
+      internals: emptyInternals(this.beginRev(key), this.isDirty(field.tableName, field.rowId) ? 1 : 0),
     };
     if (!this.rows.has(key)) this.rows.set(key, row);
     // What the relay holds, recorded whether or not the value below is applied, because the next
@@ -738,7 +750,7 @@ export class WeftClient {
       row.fields.set(field.field, quarantined.value);
       row.internals.hlc.set(field.field, quarantined.hlc);
     }
-    row.internals._weft_rev += 1;
+    this.bumpRev(key, row);
     this.recomputeDirty(field.tableName, field.rowId);
   }
 
@@ -1118,6 +1130,31 @@ export class WeftClient {
     return row;
   }
 
+  /** The revision a life beginning under `key` starts at, above every revision the key has held. */
+  private beginRev(key: string): number {
+    const rev = (this.revCeiling.get(key) ?? 0) + 1;
+    this.revCeiling.set(key, rev);
+    return rev;
+  }
+
+  private noteRev(key: string, rev: number): void {
+    if ((this.revCeiling.get(key) ?? 0) < rev) this.revCeiling.set(key, rev);
+  }
+
+  private bumpRev(key: string, row: LocalRow): void {
+    row.internals._weft_rev += 1;
+    this.noteRev(key, row.internals._weft_rev);
+  }
+
+  /**
+   * Called before a row leaves `rows`. A row hydrated out of the store and deleted without being
+   * edited carries the only record of where its life reached, so the ceiling has to read it here.
+   */
+  private retireRev(key: string): void {
+    const row = this.rows.get(key);
+    if (row) this.noteRev(key, row.internals._weft_rev);
+  }
+
   private recomputeDirty(tableName: TableName, rowId: RowId): void {
     const row = this.rows.get(localKey(tableName, rowId));
     if (!row) return;
@@ -1127,7 +1164,7 @@ export class WeftClient {
     row.internals._weft_dirty = dirty;
     // Subscriptions treat the revision as the row's identity, so a dirty flag that moved
     // without it would leave every "unsent" marker in the UI showing the previous answer.
-    row.internals._weft_rev += 1;
+    this.bumpRev(localKey(tableName, rowId), row);
   }
 
   private isDirty(tableName: TableName, rowId: RowId): boolean {

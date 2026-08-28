@@ -12,13 +12,24 @@ import { openSqliteExecutor, type SqliteExecutor } from "weftdb/server/node-sqli
 import { SqliteWeftServer } from "weftdb/server/sqlite";
 import { snapshotDigest, snapshotFromNdjson, snapshotToNdjson, type SnapshotLine } from "weftdb/server/snapshot";
 import type { Snapshot } from "weftdb/server";
+import { deviceId, rowId, txnId } from "weftdb/core";
+import { WeftClient } from "weftdb/client";
 import {
+  AUTO_DELETE_DAYS,
+  BASE_NOTES,
+  CONSUMED_AT,
   deviceAt,
+  NOTES,
   propertySchema,
+  propertyScope,
   quiesce,
+  RANK,
   runWorld,
   SCENARIO_RUNS,
   serverRowFingerprints,
+  STATUS,
+  TASKS,
+  TITLE,
   worldCommands,
 } from "./property-model.ts";
 
@@ -73,6 +84,61 @@ test("§4.1 a client survives a save and hydrate cycle", async () => {
       assert.equal(hydrated.lastServerSeq, client.lastServerSeq, "the sync cursor was lost");
     }),
     { numRuns: Math.min(SCENARIO_RUNS, 40) },
+  );
+});
+
+test("§8.2 a life started after a hydrate begins above the revision the store carried", async () => {
+  // A client hydrated out of a store has seen no life of any key, so the revision on the row it
+  // loads is the only record of how far that key had gone. A life started at 1 under it is handed
+  // the identity cache's entry from before the delete, and that cache outlives the client (§8.2).
+  using database = temporaryDatabase();
+  const store = new SqliteClientStore(database.executor, propertySchema);
+  await store.installSchema();
+  const client = new WeftClient(propertyScope, deviceId("hydrate-device"), propertySchema);
+  const id = rowId("row-0");
+  const key = `${TASKS}\0${id}`;
+
+  await client.create(
+    TASKS,
+    id,
+    {
+      [TITLE]: "before",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:only",
+      [CONSUMED_AT]: 0,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    txnId("open"),
+  );
+  for (let index = 0; index < 6; index += 1) {
+    await client.update(TASKS, id, { [TITLE]: `before-${index}` }, txnId(`before-${index}`));
+  }
+  await store.save(client);
+  const carried = client.rows.get(key)?.internals._weft_rev ?? 0;
+  assert.equal(carried > 1, true, "the first life never left revision 1");
+
+  const hydrated = await store.hydrate(client.scopeId, client.deviceId);
+  assert.equal(hydrated.rows.get(key)?.internals._weft_rev, carried, "the revision did not survive the hydrate");
+  await hydrated.delete(TASKS, id, txnId("delete"));
+  await hydrated.restore(
+    TASKS,
+    id,
+    {
+      [TITLE]: "after",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:only",
+      [CONSUMED_AT]: 0,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    txnId("restore"),
+  );
+
+  assert.equal(
+    (hydrated.rows.get(key)?.internals._weft_rev ?? 0) > carried,
+    true,
+    `a life opened at ${hydrated.rows.get(key)?.internals._weft_rev} under a key the store had carried to ${carried}`,
   );
 });
 

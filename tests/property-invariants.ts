@@ -444,36 +444,25 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
   },
   {
     id: "§8.2.rev",
-    title: "a row's revision never runs backwards while the row stays put",
+    title: "a row's revision never runs backwards under a key, across every life of that key",
     check: (world) => {
-      // Subscriptions treat the revision as the row's identity, so one that decrements can land
-      // on a number the row already had, and a subscriber diffing on it sees no change at all.
-      //
-      // "Stays put" is the same row object. A delete drops it and a create or restore builds
-      // another, and each of those starts a life whose revisions begin again, which a mark held
-      // across them would read as a rollback. A history can delete and restore inside one command,
-      // so the row being absent when this last ran is not what says the life ended.
+      // `RowIdentityCache` keys a frozen row on `(table, id)` and its revision, and keeps the entry
+      // after the row leaves, so §8.2 binds the key across every life of it. A delete and a restore,
+      // or a purge and a create, hand the key to a new row. A revision that started over there lands
+      // back on a number the key already spent, and a subscriber holding that number is handed the
+      // row from before the delete.
       for (const device of [...world.devices, world.neighbour]) {
-        const seen = new Set<string>();
         for (const [key, row] of device.client.rows) {
           const trackingKey = `${device.client.deviceId}\0${key}`;
-          seen.add(trackingKey);
           const highest = world.trace.revHighWater.get(trackingKey);
-          if (highest !== undefined && highest.row === row) {
+          if (highest !== undefined) {
             assert.equal(
-              row.internals._weft_rev >= highest.rev,
+              row.internals._weft_rev >= highest,
               true,
-              `${device.client.deviceId} rolled ${key} back from revision ${highest.rev} to ${row.internals._weft_rev}`,
+              `${device.client.deviceId} rolled ${key} back from revision ${highest} to ${row.internals._weft_rev}`,
             );
           }
-          world.trace.revHighWater.set(trackingKey, { rev: row.internals._weft_rev, row });
-        }
-        // A row that has left this device is forgotten. The next life of that id starts over,
-        // and holding the old high-water mark against it would be comparing two different rows.
-        for (const trackingKey of [...world.trace.revHighWater.keys()]) {
-          if (trackingKey.startsWith(`${device.client.deviceId}\0`) && !seen.has(trackingKey)) {
-            world.trace.revHighWater.delete(trackingKey);
-          }
+          world.trace.revHighWater.set(trackingKey, row.internals._weft_rev);
         }
       }
     },

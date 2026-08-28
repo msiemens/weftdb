@@ -271,6 +271,88 @@ test("§9.39 an unchanged _weft_rev yields the identical row object", async () =
   );
 });
 
+/**
+ * Edits the row under `key` until its revision reaches `target`, without materializing on the way.
+ * `RowIdentityCache` holds one entry per key, so a read on every revision keeps refreshing it and
+ * meets no stale entry. The stale entry belongs to a reader that read a row, missed the delete, and
+ * read again once the key was back on a number it had already spent (§8.2).
+ */
+async function editUpTo(client: WeftClient, id: RowId, key: string, target: number): Promise<number> {
+  for (let step = 0; step < 200; step += 1) {
+    const rev = client.rows.get(key)?.internals._weft_rev ?? 0;
+    if (rev >= target) return rev;
+    await client.update(TASKS, id, { [TITLE]: `walk-${step}` }, txnId(`walk-${step}`));
+  }
+  throw new Error(`the revision under ${key} never reached ${target}`);
+}
+
+function assertCacheAgrees(cache: RowIdentityCache, client: WeftClient, key: string, message: string): void {
+  const row = client.rows.get(key);
+  if (row === undefined) throw new Error(`no row under ${key}`);
+  assert.equal(cache.materialize(row).fields.get(TITLE), row.fields.get(TITLE), message);
+}
+
+test("§8.2 a delete and a restore do not walk a key back onto a revision it has spent", async () => {
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 1, max: 12 }), async (edits) => {
+      const client = new WeftClient(propertyScope, deviceId("identity-device"), propertySchema);
+      const cache = new RowIdentityCache();
+      const id = rowId("recycled");
+      const key = localKey(TASKS, id);
+
+      await client.create(TASKS, id, taskValues("before"), txnId("open"));
+      for (let index = 0; index < edits; index += 1) {
+        await client.update(TASKS, id, { [TITLE]: `before-${index}` }, txnId(`before-${index}`));
+      }
+      // The last read before the delete, which is the entry the cache is left holding.
+      const spent = client.rows.get(key)?.internals._weft_rev ?? 0;
+      assertCacheAgrees(cache, client, key, "the cache disagreed before the delete");
+
+      await client.delete(TASKS, id, txnId("delete"));
+      await client.restore(TASKS, id, { [TITLE]: "after" }, txnId("restore"));
+      await editUpTo(client, id, key, spent);
+
+      assertCacheAgrees(
+        cache,
+        client,
+        key,
+        "the identity cache answered the restored row with the object from before its delete",
+      );
+    }),
+    { numRuns: SCENARIO_RUNS },
+  );
+});
+
+test("§8.2 an id purged and made again does not walk back onto a revision it has spent", async () => {
+  const world = createWorld(1);
+  const client = deviceAt(world, 0).client;
+  const cache = new RowIdentityCache();
+  const id = rowId("row-0");
+  const key = localKey(TASKS, id);
+
+  await client.create(TASKS, id, taskValues("before"), txnId("open"));
+  await client.update(TASKS, id, { [TITLE]: "edited" }, txnId("edit"));
+  const spent = client.rows.get(key)?.internals._weft_rev ?? 0;
+  assertCacheAgrees(cache, client, key, "the cache disagreed before the purge");
+
+  // The snapshot does not name the row, so every transaction queued for it is set aside, and
+  // discarding the one that made it takes the row and leaves no tombstone (§5.5). That is the id
+  // going absent with nothing linking the life before to the one a create opens next.
+  await client.applySnapshot(world.server.snapshot(world.scopeId));
+  await client.discardQuarantinedTxn(txnId("open"));
+  assert.equal(client.rows.has(key), false, "discarding the create left its row on the device");
+
+  await client.create(TASKS, id, taskValues("after"), txnId("remake"));
+  await editUpTo(client, id, key, spent);
+
+  assertCacheAgrees(
+    cache,
+    client,
+    key,
+    "the identity cache answered a remade id with the object from the life before it",
+  );
+});
+
 test("§9.39 row identity caching does not conflate equal ids from different collections", async () => {
   await fc.assert(
     fc.asyncProperty(textArb, textArb, async (title, status) => {
