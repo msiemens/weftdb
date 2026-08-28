@@ -148,6 +148,12 @@ export interface WorldTrace {
   /** Ops the server accepted, in acceptance order. */
   readonly accepted: WeftOp[];
   readonly acked: Set<TxnId>;
+  /**
+   * Transactions the person put back on the wire by hand. A repair sends what it can and leaves
+   * the rest set aside (§5.5), so a repaired transaction is the one thing allowed to have work on
+   * the relay and work in quarantine at once, which is what §9.14 otherwise forbids.
+   */
+  readonly repaired: Set<TxnId>;
   /** `table\0row\0field` for every field the application explicitly wrote. */
   readonly written: Set<string>;
   /**
@@ -163,10 +169,11 @@ export interface WorldTrace {
   /** Highest schema version the scope has reached, for the monotonicity invariant. */
   highestSchemaVersion: number;
   /**
-   * Highest `_weft_rev` seen per device and row, for the monotonicity invariant. Dropped when
-   * the row leaves a device, because the next life of a row starts its revisions again.
+   * Highest `_weft_rev` seen per device and row, for the monotonicity invariant, beside the row
+   * object it was read from. The next life of a row starts its revisions again, and the object
+   * is what tells one life from the next.
    */
-  readonly revHighWater: Map<string, number>;
+  readonly revHighWater: Map<string, { readonly rev: number; readonly row: object }>;
 }
 
 export interface PropertyWorld {
@@ -189,6 +196,7 @@ export function createWorld(deviceCount = 3, makeServer: ServerFactory = (now) =
     pushed: [],
     accepted: [],
     acked: new Set(),
+    repaired: new Set(),
     written: new Set(),
     lastWrites: new Map(),
     baseFields: new Map(),
@@ -306,6 +314,17 @@ function instrument(device: PropertyDevice, trace: WorldTrace): PropertyDevice {
     device.restampedAt.add(device.emittedHlcs.length);
     device.emittedHlcs.push(hlc);
     return hlc;
+  };
+
+  // Wrapped on the client, because two of the written-out histories retry a transaction directly
+  // and reach the invariants the same way.
+  const repairable = device.client as unknown as {
+    retryQuarantinedTxn(txn: TxnId): Promise<readonly unknown[]>;
+  };
+  const retry = repairable.retryQuarantinedTxn.bind(device.client);
+  repairable.retryQuarantinedTxn = async (txn: TxnId) => {
+    trace.repaired.add(txn);
+    return await retry(txn);
   };
 
   const client = device.client as unknown as { create: MutationCall; update: MutationCall; restore: MutationCall };
@@ -462,6 +481,37 @@ function restoreTask(device: number, row: number, title: string): WorldCommand {
   });
 }
 
+/**
+ * Edits two rows under one transaction id, which is where §5.5 makes the transaction the unit of
+ * rejection and §9.14 has it apply whole or not at all. Every other mutating command writes one
+ * row per transaction, so without this the rules that only bite across rows describe nothing a
+ * generated history does.
+ */
+function bulkEdit(device: number, first: number, second: number, value: string): WorldCommand {
+  return command(`bulkEdit(d${device}, r${first}+r${second})`, async (model, world) => {
+    const target = deviceAt(world, device);
+    const ids = [...new Set([rowAt(model.rows, first), rowAt(model.rows, second)])];
+    if (ids.length < 2 || ids.some((id) => localState(target.client, TASKS, id) !== "live")) return;
+    const transaction = nextTxn(world, "bulk");
+    for (const id of ids) await target.client.update(TASKS, id, { [STATUS]: value }, transaction);
+  });
+}
+
+/**
+ * Deletes a live row and brings it straight back. `restoreTask` needs the device to be locally
+ * tombstoned, which needs it to have pulled someone else's delete, and a census of a default run
+ * counted 20 restore-carrying row records in 19,238. §9.23a to §9.23c ride on that evidence.
+ */
+function reviveTask(device: number, row: number, title: string): WorldCommand {
+  return command(`revive(d${device}, r${row})`, async (model, world) => {
+    const target = deviceAt(world, device);
+    const id = rowAt(model.rows, row);
+    if (localState(target.client, TASKS, id) !== "live") return;
+    await target.client.delete(TASKS, id, nextTxn(world, "revive-delete"));
+    await target.client.restore(TASKS, id, { [TITLE]: title }, nextTxn(world, "revive-restore"));
+  });
+}
+
 function appendEvent(device: number, row: number, status: string): WorldCommand {
   return command(`append(d${device}, r${row})`, async (model, world) => {
     const target = deviceAt(world, device);
@@ -487,16 +537,20 @@ function createInvoiceWithLines(
     const target = deviceAt(world, device);
     const id = rowAt(model.invoices, invoice);
     if (localState(target.client, INVOICES, id) !== "absent") return;
-    await target.client.create(INVOICES, id, { [OVERRIDE]: override }, nextTxn(world, "invoice"));
+    // One transaction for the invoice and every line it opens with, which is what an application
+    // writing a parent and its children does, and the only way a generated history reaches a
+    // transaction spanning more than one row (§9.14).
+    const transaction = nextTxn(world, "invoice");
+    await target.client.create(INVOICES, id, { [OVERRIDE]: override }, transaction);
     for (let index = 0; index < children; index += 1) {
       await target.client.create(
         LINE_ITEMS,
-        rowId(`${id}-line-${world.txnCounter}`),
+        rowId(`${id}-line-${index}-${world.txnCounter}`),
         {
           [INVOICE_ID]: id,
           [AMOUNT]: 50 * (index + 1),
         },
-        nextTxn(world, "line"),
+        transaction,
       );
     }
   });
@@ -578,15 +632,16 @@ function opIdentity(op: WeftOp): string {
   return [op.txnId, op.tableName, op.rowId, op.kind, op.kind === "set" ? op.field : ""].join("\0");
 }
 
-export type InjectedRejectionKind = "foreign-scope" | "clock-skew" | "absent-row" | "half-valid";
+export type InjectedRejectionKind = "foreign-scope" | "clock-skew" | "absent-row" | "half-valid" | "append-class";
 
 function injectRejection(device: number, kind: InjectedRejectionKind, row: number): WorldCommand {
   return command(`injectRejection(${kind}, r${row})`, (model, world) => {
     const target = deviceAt(world, device);
     const before = serverRowFingerprints(world);
-    const result = world.server.push(world.scopeId, [
-      ...injectedRejection(world, target, kind, rowAt(model.rows, row)),
-    ]);
+    const ops = injectedRejection(world, target, kind, rowAt(model.rows, row));
+    // `append-class` has nothing to aim at until a history has appended something.
+    if (ops.length === 0) return;
+    const result = world.server.push(world.scopeId, [...ops]);
     if (result.ok) throw new Error(`an invalid ${kind} transaction was accepted`);
     if (JSON.stringify(serverRowFingerprints(world)) !== JSON.stringify(before)) {
       throw new Error(`a rejected ${kind} transaction changed server state`);
@@ -726,6 +781,10 @@ export function worldCommands(maxCommands = 100, replayPath?: string): fc.Arbitr
         .map(([device, row, line, mine, theirs]) => contendNotes(device, row, line, mine, theirs)),
       fc.tuple(deviceArb, rowArb).map(([device, row]) => deleteTask(device, row)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => restoreTask(device, row, title)),
+      fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => reviveTask(device, row, title)),
+      fc
+        .tuple(deviceArb, rowArb, rowArb, textArb)
+        .map(([device, first, second, value]) => bulkEdit(device, first, second, value)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, status]) => appendEvent(device, row, status)),
       fc
         .tuple(deviceArb, invoiceArb, fc.integer({ min: 0, max: 2 }), fc.option(fc.integer({ min: 0, max: 900 })))
@@ -740,7 +799,13 @@ export function worldCommands(maxCommands = 100, replayPath?: string): fc.Arbitr
       fc
         .tuple(
           deviceArb,
-          fc.constantFrom<InjectedRejectionKind[]>("foreign-scope", "clock-skew", "absent-row", "half-valid"),
+          fc.constantFrom<InjectedRejectionKind[]>(
+            "foreign-scope",
+            "clock-skew",
+            "absent-row",
+            "half-valid",
+            "append-class",
+          ),
           rowArb,
         )
         .map(([device, kind, row]) => injectRejection(device, kind, row)),
@@ -862,6 +927,21 @@ export function injectedRejection(
           txnId: transaction,
         },
       ];
+    case "append-class": {
+      // §9.23 holds "from any client", and the client refuses `set`, `delete` and `restore` on an
+      // event log before either reaches the wire, so the rule is only reachable by putting the op
+      // on the wire directly. The row has to be one an `append` really made, because the server
+      // reads the class off the stored row.
+      const logged = world.server
+        .snapshot(world.scopeId)
+        .rows.find((record) => record.class === "append" && record.tableName === EVENTS);
+      if (logged === undefined) return [];
+      const base = { scopeId: world.scopeId, tableName: EVENTS, rowId: logged.rowId, txnId: transaction };
+      // Both halves of the rule get attacked, chosen by the row the command drew.
+      return world.txnCounter % 2 === 0
+        ? [{ ...base, kind: "set", field: fieldName("status"), value: "rewritten", hlc: stamp(world.now) }]
+        : [{ ...base, kind: "delete", hlc: stamp(world.now) }];
+    }
   }
 }
 

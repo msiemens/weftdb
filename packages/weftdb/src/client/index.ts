@@ -873,9 +873,17 @@ export class WeftClient {
   private quarantineDirtyRow(tableName: TableName, rowId: RowId, reason: Rejection["reason"]): void {
     // Quarantine is a move rather than a copy. An op left in the outbox would be pushed on the
     // next flush, and quarantined work is never auto-retried, because the user decides (§5.5).
-    const diverged = this.outbox.filter((op) => op.tableName === tableName && op.rowId === rowId);
-    if (diverged.length === 0) return;
-    this.retainQueued((op) => op.tableName !== tableName || op.rowId !== rowId);
+    //
+    // Keyed on the transaction, because rejection's unit is the transaction (§5.5). A transaction
+    // that also touched another row moves whole; taking only this row's ops leaves the rest
+    // queued for the next flush to push alone, and the relay then applies the fragment of a
+    // transaction that §9.14 forbids.
+    const transactions = new Set(
+      this.outbox.filter((op) => op.tableName === tableName && op.rowId === rowId).map((op) => op.txnId),
+    );
+    if (transactions.size === 0) return;
+    const diverged = this.outbox.filter((op) => transactions.has(op.txnId));
+    this.retainQueued((op) => !transactions.has(op.txnId));
     for (const op of diverged) {
       this.outboxAttempts.delete(opKey(op));
       this.quarantine.push({
@@ -884,8 +892,8 @@ export class WeftClient {
         reason,
         rowIdentity: this.rowIdentityFor(op.tableName, op.rowId),
       });
+      this.recomputeDirty(op.tableName, op.rowId);
     }
-    this.recomputeDirty(tableName, rowId);
   }
 
   private rowOp(tableName: TableName, rowId: RowId, kind: "create" | "restore", txnId: TxnId): WeftOp {

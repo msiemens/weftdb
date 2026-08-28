@@ -20,6 +20,7 @@ import {
   type HlcString,
   type RowId,
   type TableName,
+  type TxnId,
   type WeftOp,
   type WireValue,
 } from "weftdb/core";
@@ -191,6 +192,56 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
             .map((field) => field.txnId),
         );
         assert.equal(txns.size <= 1, true, `append row ${row.rowId} holds fields from ${txns.size} transactions`);
+      }
+    },
+  },
+  {
+    id: "§9.14",
+    title: "a transaction is set aside whole, so the relay never applies a fragment of one",
+    check: (world) => {
+      // §5.5 makes the transaction the unit of rejection. Setting aside one row's ops and leaving
+      // the rest queued has the next flush push that remainder on its own, and the relay applies
+      // half of what the application asked for while the other half waits on a person.
+      //
+      // A repair is the exception the person asks for: `retryQuarantinedTxn` sends what it can and
+      // hands back the writes it could not, which stay set aside (§5.5).
+      for (const device of [...world.devices, world.neighbour]) {
+        for (const txn of new Set(device.client.quarantine.map((op) => op.txnId))) {
+          if (world.trace.repaired.has(txn)) continue;
+          const landed = world.trace.accepted.filter((op) => op.txnId === txn);
+          assert.deepEqual(
+            landed.map((op) => `${op.tableName}\0${op.rowId}\0${op.kind}`),
+            [],
+            `${device.client.deviceId} holds ${txn} in quarantine while the relay took part of it`,
+          );
+        }
+      }
+    },
+  },
+  {
+    id: "§9.23",
+    title: "the relay accepts no set or delete against an append-class row after its creating transaction",
+    check: (world) => {
+      // Read off the wire, because a later op can mask an accepted one in the snapshot and the
+      // rule is about what the relay took. The client refuses these locally, so only an injected
+      // op reaches this at all.
+      const appendRows = new Set<string>();
+      for (const op of world.trace.accepted) {
+        if (op.kind === "append") appendRows.add(`${op.scopeId}\0${op.tableName}\0${op.rowId}`);
+      }
+      const opening = new Map<string, TxnId>();
+      for (const op of world.trace.accepted) {
+        const key = `${op.scopeId}\0${op.tableName}\0${op.rowId}`;
+        if (op.kind === "append") opening.set(key, op.txnId);
+      }
+      for (const op of world.trace.accepted) {
+        const key = `${op.scopeId}\0${op.tableName}\0${op.rowId}`;
+        if (!appendRows.has(key) || op.kind === "append") continue;
+        assert.equal(
+          op.txnId,
+          opening.get(key),
+          `the relay accepted a ${op.kind} against append-class row ${op.rowId} outside its creating transaction`,
+        );
       }
     },
   },
@@ -397,20 +448,25 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
     check: (world) => {
       // Subscriptions treat the revision as the row's identity, so one that decrements can land
       // on a number the row already had, and a subscriber diffing on it sees no change at all.
+      //
+      // "Stays put" is the same row object. A delete drops it and a create or restore builds
+      // another, and each of those starts a life whose revisions begin again, which a mark held
+      // across them would read as a rollback. A history can delete and restore inside one command,
+      // so the row being absent when this last ran is not what says the life ended.
       for (const device of [...world.devices, world.neighbour]) {
         const seen = new Set<string>();
         for (const [key, row] of device.client.rows) {
           const trackingKey = `${device.client.deviceId}\0${key}`;
           seen.add(trackingKey);
           const highest = world.trace.revHighWater.get(trackingKey);
-          if (highest !== undefined) {
+          if (highest !== undefined && highest.row === row) {
             assert.equal(
-              row.internals._weft_rev >= highest,
+              row.internals._weft_rev >= highest.rev,
               true,
-              `${device.client.deviceId} rolled ${key} back from revision ${highest} to ${row.internals._weft_rev}`,
+              `${device.client.deviceId} rolled ${key} back from revision ${highest.rev} to ${row.internals._weft_rev}`,
             );
           }
-          world.trace.revHighWater.set(trackingKey, row.internals._weft_rev);
+          world.trace.revHighWater.set(trackingKey, { rev: row.internals._weft_rev, row });
         }
         // A row that has left this device is forgotten. The next life of that id starts over,
         // and holding the old high-water mark against it would be comparing two different rows.
