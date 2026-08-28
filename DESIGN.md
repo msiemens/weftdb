@@ -27,10 +27,15 @@ weftdb                      runtime
   /client/sqlite            the client store over the asynchronous port
   /client/wasm-sqlite       WebAssembly SQLite over an application-chosen VFS
   /client/worker-entry      the SharedWorker that holds every database an origin has open
+  /client/worker-host       WeftWorkerHost, the per-origin router behind that entry point
   /server                   field store, snapshot generation, skew + scope enforcement
+  /server/sqlite            the durable server store
+  /server/node-sqlite       a node:sqlite executor for it
+  /server/snapshot          NDJSON snapshot generation
   /server/relay             the HTTP surface as a Request -> Response handler
   /server/serve             a Node listener around it, plus its configuration
   /server/websocket         the sync socket hub
+  /server/websocket-frames  its frame codec
   /server/jwt               a TokenVerifier over signed JWTs
   /codegen                  client DDL, schema hash, typed row and mutator artifacts
 
@@ -47,10 +52,11 @@ All free unscoped on npm. A `@weft` scope is ambiguous from the registry API —
 the npm CLI before relying on it; `weftdb-*` unscoped avoids the question.
 
 Reserved identifiers, all `_weft_`-prefixed so no domain field can collide:
-`_weft_hlc_<field>`, `_weft_base_<field>`, `_weft_rev`, `_weft_dirty`,
-`_weft_first_synced_at`. The codegen lint rejects any schema field beginning `_weft_`.
-Framework-owned client tables are reserved: `outbox`, `outbox_quarantine`, `tombstones`,
-`sync_state`.
+`_weft_hlc_<field>`, `_weft_relay_<field>`, `_weft_relay_hlc_<field>`, `_weft_rev`,
+`_weft_dirty`, `_weft_first_synced_at`. The codegen lint rejects any schema field beginning `_weft_`.
+Framework-owned client tables are reserved: `outbox`, `outbox_quarantine`, `sync_state`.
+`defineSchema` refuses a collection named after one of them through `assertDistinctSqlNames`,
+which compares names as SQLite folds them, so `Outbox` is refused with `outbox`.
 
 Check GitHub org availability and search the local-first ecosystem for an existing `weft`
 project before committing publicly.
@@ -74,16 +80,16 @@ makes a device usable after six months without connectivity.
 generated DDL, and no knowledge of your schema. It is the convergence point and the
 durable backup: a single file, trivially self-hosted and backed up.
 
-|                                            | Client   | Server                              |
-| ------------------------------------------ | -------- | ----------------------------------- |
-| Typed domain tables                        | yes      | no                                  |
-| Generic `fields` store                     | no       | yes                                 |
-| `tombstones` table                         | yes      | no — deletion is `rows.deleted_hlc` |
-| `outbox`, `outbox_quarantine`              | yes      | —                                   |
-| `_weft_base_*`, `_weft_rev`, `_weft_dirty` | yes      | —                                   |
-| `first_seen_at`                            | mirrored | authoritative                       |
+|                                             | Client                         | Server             |
+| ------------------------------------------- | ------------------------------ | ------------------ |
+| Typed domain tables                         | yes                            | no                 |
+| Generic `fields` store                      | no                             | yes                |
+| Liveness register                           | `_weft_deleted_hlc` on the row | `rows.deleted_hlc` |
+| `outbox`, `outbox_quarantine`               | yes                            | —                  |
+| `_weft_relay_*`, `_weft_rev`, `_weft_dirty` | yes                            | —                  |
+| `first_seen_at`                             | mirrored                       | authoritative      |
 
-The client-only columns are local by intent. `_weft_base_notes` is _this device's_
+The client-only columns are local by intent. `_weft_relay_notes` is _this device's_
 last-synced value, so another device's ancestor is legitimately different. `_weft_rev` is
 a render-optimisation counter with no meaning off-device.
 
@@ -106,10 +112,9 @@ application hands `serveWeftStorageWorker`.
 the GitHub repository pinned to commit `2bf1c59d89eb6497535a4217bc62fec68a0bb994` (10 August
 2026), which is workable because that repository commits `dist/` — the build needs no
 emscripten toolchain. Pin the commit and never a tag or a branch: the whole device storage
-layer sits downstream of it. This repository installs it under the alias `wa-sqlite-master`
-because `bench/browser/vfs/` measures the published `wa-sqlite@1.0.0` beside it; an
-application depends on it as `wa-sqlite`. The author's own framing of what is being depended
-on, verbatim: "These examples are intended to help developers get started with writing
+layer sits downstream of it. The dependency is named `wa-sqlite`, and resolves to that
+commit rather than to the published version. The author's own framing of what is being
+depended on, verbatim: "These examples are intended to help developers get started with writing
 extensions, and to experiment with interesting approaches and techniques. Using them as-is in
 production is not prohibited but that isn't their primary purpose."
 
@@ -206,12 +211,13 @@ signatures. One source of truth, no generate step to forget.
 equivalents — see §1.3.) These are easier to debug than inference when something goes wrong
 on a 25-field nested record.
 
-**There are no migration files, on either side.** Client migrations were the original plan
-and were replaced by reconciliation at open: `SqliteClientStore.installSchema()` runs the
-generated DDL, then adds whatever columns the current schema declares and the local database
-lacks — the field itself, its `_weft_hlc_<field>` stamp, and `_weft_base_<field>` where the
-field merges with diff3. A device that skipped several schema versions while offline catches
-up in one pass, with no ordered list of steps to keep, no record of which have run, and
+**There are no migration files, on either side.** Reconciliation happens at open:
+`SqliteClientStore.installSchema()` runs the generated DDL, then adds whatever columns the current
+schema declares and the local database lacks — the field itself, its `_weft_hlc_<field>` stamp, and
+the `_weft_relay_<field>` and `_weft_relay_hlc_<field>` columns holding the relay's copy of it. The
+fixed per-row columns of §4.1 are reconciled the same way, so a database written by a build that
+predates one of them gains it here. A device that skipped several schema versions while offline
+catches up in one pass, with no ordered list of steps to keep, no record of which have run, and
 nothing to go wrong when two devices arrive at the same version by different routes.
 
 The cost is that reconciliation only ever _adds_. It decides what is missing by column name
@@ -223,10 +229,15 @@ it into its own build. §5.10 covers what this means for a deploy.
 Per-field annotations:
 
 - `merge:` — `lww` | `diff3` | `fracIndex` | `immutable` (§6)
-- `derived:` — a select fragment, so the field is always present in the entity type rather
-  than present-or-absent depending on the call site (§7)
 - relationship declarations — consumed to emit relation helpers (§3.3)
 - `retentionAnchor:` — marks the field a retention policy is measured from (§7)
+- `index:` — whether the generated DDL carries an index on the field
+- `jsonType:` — the TypeScript type a `json` field holds, so the generator writes a name where
+  it would otherwise write `unknown`
+
+`index:` and `jsonType:` stay out of the wire schema and out of the schema hash. An index is a
+fact about how one device reads its own file, and hashing either would make a device that set one
+look like a device on another schema (§5.10).
 
 ---
 
@@ -238,7 +249,7 @@ generated `Database` interface.
 ### 3.1 The generated interface
 
 `Database` exposes domain columns only and is what application queries see. The sync engine's
-own columns — `_weft_hlc_*`, `_weft_base_*`, `_weft_rev`, `_weft_dirty`, `_weft_null_fields` —
+own columns — `_weft_hlc_*`, `_weft_relay_*`, `_weft_rev`, `_weft_dirty`, `_weft_null_fields` —
 are typed inside the engine, so they never appear in autocomplete for an application's row.
 
 ### 3.2 Worker boundary
@@ -249,17 +260,23 @@ Kysely's `sql` template escape is lint-banned.
 
 ### 3.3 Relations
 
-Codegen emits relation helpers from the `relationships` declarations already in the schema
-— `q.tasks().withCategory()` — wrapping `jsonArrayFrom` / `jsonObjectFrom`. One
-round trip, fully typed. Joining in JS across two subscriptions is not an option: it
-doubles the invalidation paths.
+Codegen emits relation helpers from the `relationships` declarations already in the schema.
+`tasks_categoryRelation(categories)` indexes the target rows on the foreign field once and returns
+a function answering one source row from that index, so a join over rows the caller already holds
+costs a lookup per row rather than a filter over every target. `hasOne` answers `undefined` where
+the device has not synced the target; `hasMany` answers the same shared empty array.
+
+The generic parameter is bound to the joined field's type rather than fixed to the generated row
+type, so a caller holding a decorated row — one carrying a dirty flag, or a nested author — gets
+that same row back.
 
 ### 3.4 Nested record reassembly
 
-`view_settings` is 25 flat columns in storage and one nested object in the API.
-Reassembly happens in the row mapper — the same pass that strips `_weft_*` — typed by a
-generated `RowOf<T> → EntityOf<T>` mapping. The query surface filters on flat column names;
-only read results are nested.
+`view_settings` is 25 flat columns in storage and one nested object in the API. A field whose name
+carries `__` is a leaf of a nested record, and the generated `map<Table>Row` moves each such column
+to its path. It runs after the generated `decode<Table>`, which is the pass that reads a
+`MaterializedRow` into the typed row. The query surface filters on flat column names; only read
+results are nested.
 
 ### 3.5 Mutations
 
@@ -287,7 +304,7 @@ Codegen emits one HLC column per mergeable field, inline on the row.
 
 ```
 tasks
-  id                     TEXT PRIMARY KEY
+  id                     TEXT NOT NULL
   scope_id               TEXT NOT NULL          -- immutable after insert
   title                  TEXT
   status                 TEXT
@@ -301,58 +318,105 @@ tasks
   _weft_hlc_notes        TEXT
   _weft_hlc_category_id  TEXT
   ...
-  _weft_base_notes       TEXT      -- diff3 ancestor, LOCAL ONLY, never pushed
+  _weft_relay_title      TEXT      -- the relay's copy, LOCAL ONLY, never pushed
+  _weft_relay_hlc_title  TEXT      -- and the stamp the relay holds it under
+  ...
   _weft_first_synced_at  INTEGER   -- mirror of server first_seen_at; nullable
   _weft_rev              INTEGER NOT NULL DEFAULT 0
   _weft_dirty            INTEGER NOT NULL DEFAULT 0
-  _weft_deleted_hlc      TEXT      -- mirror of server deleted_hlc. NULL = live (§5.9)
+  _weft_deleted_hlc      TEXT      -- what this device shows. NULL = live (§5.9)
+  _weft_relay_deleted_hlc  TEXT    -- mirror of server deleted_hlc
+  _weft_relay_register_hlc TEXT    -- mirror of server register_hlc
   _weft_server_seq       INTEGER   -- the row record's server_seq; NULL until the scope names it
+  _weft_null_fields      TEXT      -- JSON array; which NULLs are values (§3.1)
+  PRIMARY KEY (scope_id, id)
 ```
+
+A declared field is stored in a column of its own type, so a field holding null and a field never
+written both read back as SQL `NULL`. `_weft_null_fields` lists the fields that hold null, which is
+what tells the two apart on hydrate. The `_weft_relay_<field>` columns stay wire-encoded, so a
+`NULL` there is the relay saying nothing about the field and a JSON `null` is the relay holding it
+as null.
+
+**A row is held twice: as the relay last reported it, and as this device shows it.** The
+`_weft_relay_*` columns are the first, written only where a relay record is applied — a pull, a
+snapshot, or a push acknowledgement. Every other column is the second, which is the first with this
+device's unsent and set-aside work replayed over it, and is the only one a query reads. The two
+part for exactly as long as a write to the row is unsent.
+
+Both are stored because neither derives from the other. The replay cannot be inverted, so the
+relay's copy of a field cannot be recovered from the value a queued write is showing over it, and
+the relay's register cannot be recovered from a register a local delete has already moved. Every
+reader has to name which of the two it wants: the floor purge and the diff3 ancestor read the
+relay's (§5.9, §5.4), and every query reads what the device shows.
 
 Nested records are **flattened into merge-addressable leaf columns** and reassembled at the
 API boundary (§3.4). Two devices changing `sort_order` and `column_width` must not conflict.
 
 `_weft_dirty` cannot distinguish never-synced from synced-then-edited, which is why
-`_weft_first_synced_at` exists separately. It is **server-authoritative** — written once
-from a push ack or a snapshot row, never generated locally. If each device stamped its own,
-devices would purge the same row on different days.
+`_weft_first_synced_at` exists separately. It is **server-authoritative**: it is taken from
+whatever the row's record last carried, over a push ack, a pull or a snapshot, and is never
+generated locally. If each device stamped its own, devices would purge the same row on different
+days. The client follows the server's value rather than keeping the first one it saw, because a
+purged id brought back by a later `create` is a new row with a new `first_seen_at` (§5.9), and a
+device holding the old one would expire it on a different day.
 
 `_weft_rev` increments on every local mutation and every applied remote field, and is what
 makes row identity stable across query re-execution (§8.2).
 
 ```
 outbox(seq INTEGER PK AUTOINCREMENT, scope_id, table_name, row_id,
-       field, value, hlc, base_hash, txn_id, kind, attempts)
+       field, value, hlc, base_hash, base_value, txn_id, kind)
        -- kind: create | set | delete | restore | append
+       -- base_value: the version a diff3 write was authored against (§5.4), SQL NULL
+       --   where the write claims no ancestor, which is a different claim from a JSON null
 
-outbox_quarantine(… same shape …, rejected_at, reason, server_value)
+outbox_quarantine(… same shape, seq not autoincrementing …,
+                  rejected_at, reason, server_value, row_identity)
+       -- row_identity: the first_seen_at of the row this write was made to (§5.8)
 
-sync_state(scope_id PK, last_server_seq, schema_hash, schema_version,
-           device_id, hlc_last, resync_required)
+sync_state(scope_id PK, last_server_seq, hlc_last, resync_required, server_epoch)
 ```
 
-`hlc_last` is the highest stamp the device has emitted or had accepted, and `resync_required`
-records that this device's cursor is below the scope's tombstone floor. Both are read back on
-hydrate: without the first, the next edit after a reload can carry a stamp below work still in
-the outbox; without the second, a restart resumes pulling incrementally from a point the relay
-has already purged.
+Retry counts live in memory, so the bounds in §5.4 and §5.5 are per session and a restart sends
+queued work again with its count at zero.
 
-**A client delete writes `_weft_deleted_hlc` and touches nothing else on the row**, mirroring what
-the relay does (§5.9). The field values, the `_weft_base_*` ancestors and `_weft_rev` stay where
-they are, so a restore is the register moving back and needs nothing carried anywhere. A separate
-client tombstone table would be a second copy of all three, and every divergence between it and the
-row was a bug.
+`HlcClock` holds two readings. One is the last stamp it emitted; the other is the highest stamp it
+has been told about, from another device or from one of its own writes the relay accepted.
+`observe` moves both, because a stamp that has arrived is one the next emitted stamp must clear.
+`acknowledge` moves the observed reading alone and emits nothing, which is what lets an accepted
+write floor the clock without manufacturing a stamp no write carries. `restampAfterSkew` computes
+from the observed reading alone, so a correction may drop the inflated wall clock it was rejected
+for and still cannot land under anything already accepted (§5.5). `highest()` is the greater of
+the two.
+
+`hlc_last` is `highest()`. `resync_required` records that this device's cursor is below the scope's
+tombstone floor, and `server_epoch` records which run of the scope's history `last_server_seq` was
+counted in (§5.1). All three are read back on hydrate: without the first, the next edit after a
+reload can carry a stamp below work still in the outbox; without the second, a restart resumes
+pulling incrementally from a point the relay has already purged; without the third, the first pull
+after a restart reads the cursor as counted in whatever history the server holds now. Hydrate
+`acknowledge`s `hlc_last` and every queued op's stamp rather than emitting from them, so a reload
+floors the clock without spending stamps.
+
+**A client delete queues a `delete` op and touches nothing else on the row.** The register the
+person sees moves because the replay reads that op, and `_weft_relay_deleted_hlc` moves when the
+relay says it has (§5.9). The field values and the `_weft_relay_*` copies stay where they are, so a
+restore is the register moving back and needs nothing carried anywhere, and discarding the delete is
+the op leaving the replay rather than a repair anything has to remember to make.
 
 Because the row stays in its typed table, **every read has to filter on the register**. Queries are
 built through `compileOnlyKysely`, which adds `<table>._weft_deleted_hlc is null` to each table a
 statement reads, so a query author never writes the predicate and cannot leave it out;
 `reactiveSqlQuery` refuses a compiled statement that arrived without one. `_weft_rev` is what makes
-row identity stable across query re-execution (§8.2), and since a delete no longer takes the key out
-of the row map, a key gets a second life only by being purged and created again.
+row identity stable across query re-execution (§8.2), and a delete leaves the key in the row map, so
+a key gets a second life only by being purged and created again.
 
 The register alone does not decide how long the row stays. A tombstone is dropped when the scope's
 floor reaches its `_weft_server_seq` (§5.9), which is what stops a locally deleted row living on a
-device for ever and blocking a `create` on its id.
+device for ever and blocking a `create` on its id. That rule reads `_weft_relay_deleted_hlc`,
+because the floor is a statement about the tombstones the relay has purged and a delete the relay
+has never been given is not one of them.
 
 Every domain table is keyed `(scope_id, id)`. A row id is unique within its scope and nowhere
 else, so one database holding two scopes has two rows legitimately sharing an id.
@@ -385,7 +449,8 @@ rows(scope_id, table_name, row_id, first_seen_at, class,
      --   but was stamped earlier would re-bury the row (§9.23b).
      -- server_seq: last row-level change — create, delete, or restore.
 
-scope_state(scope_id PK, server_seq, tombstone_floor_seq, schema_hash, schema_version)
+scope_state(scope_id PK, server_seq, tombstone_floor_seq, schema_hash, schema_version, epoch)
+     -- epoch: which run of this scope's history a server_seq belongs to (§5.1)
 devices(scope_id, device_id, last_seen, PRIMARY KEY (scope_id, device_id))
 ```
 
@@ -458,11 +523,18 @@ know exist.
 ### 5.1 Handshake
 
 ```
-client → { scope_id, device_id, schema_hash, schema_version, last_server_seq }
-server → { ok, server_seq }                     -- incremental
-       | { schema_mismatch }                    -- client must update
-       | { resync_required, snapshot_url }      -- last_server_seq < tombstone_floor_seq
+client → { scope_id, device_id, schema_hash, schema_version, last_server_seq, epoch? }
+server → { ok: true, epoch }                     -- incremental
+       | { ok: false, schema_mismatch, epoch }   -- client must update
+       | { ok: false, resync_required, epoch }   -- see below
 ```
+
+Every response carries the scope's `epoch`, minted when the server first sees the scope and stored
+on `scope_state` (§4.2). A device sends back the epoch its cursor was counted in; one that has
+never synced sends none. A sequence number means nothing across a server that lost what it held.
+
+`resync_required` answers three cursors an incremental pull cannot serve: below
+`tombstone_floor_seq` (§1.5), counted in another epoch, or above the scope's own `server_seq`.
 
 ### 5.2 Snapshot contents
 
@@ -476,9 +548,9 @@ breaks equivalence in a way that never reproduces. NDJSON, streamable, content-a
 - tombstoned rows surviving the floor appear as ordinary `rows` records with `deleted_hlc`
   set, and their fields are included — restore must be able to return the row whole. A
   client distinguishes live from tombstoned by `deleted_hlc IS NULL`, never by absence.
-- header: `server_seq` at snapshot instant, `tombstone_floor_seq`, `schema_hash`
+- header: `server_seq` at snapshot instant, `epoch`, `tombstone_floor_seq`, `schema_hash`
 - event-log collections in full
-- **no** client-only columns (`_weft_base_*`, `_weft_rev`, `_weft_dirty`)
+- **no** client-only columns (`_weft_relay_*`, `_weft_rev`, `_weft_dirty`)
 
 ### 5.3 Push
 
@@ -486,33 +558,64 @@ Ops batched by `txn_id` and applied atomically, so a parent row and its children
 appear half-created. Per op the server:
 
 1. rejects if `op.scope_id != token.scope_id`
-2. rejects if `hlc.wall_ms > server_now + SKEW_THRESHOLD`
+2. rejects `malformed_op` if `hlc` is not in canonical form (§4.4), then `clock_skew` if
+   `hlc.wall_ms > server_now + SKEW_THRESHOLD`
 3. rejects mutation of a base field on an existing row — `id`, `scope_id`, `created`,
-   the three framework-mandated fields (§1.3)
+   the three framework-mandated fields (§1.3). Within the transaction that creates the row
+   they may only restate what the `create` said, so a `set` of `id` must carry the row id and
+   a `set` of `scope_id` the token's scope.
 4. rejects `delete`, `restore`, or a _later-transaction_ `set` against a row whose
    `rows.class` is `append`; stamps `class` from the op kind when the row is new. `set` ops
    sharing the creating `txn_id` are accepted (§5.9).
    4b. rejects `set` against an absent row (`row_absent`) and `create` against a present one
    (`row_exists`) — see §5.9
-5. if `base_hash` is present, compares it to `hash(current value)`; mismatch → `merge_required`
+5. if `base_hash` is present, compares it to `hash(current value)`, where current is what an
+   earlier op of the same transaction left in the field where there is one; mismatch →
+   `merge_required`, carrying the server's value and the stamp on it
 6. otherwise applies field-wise by HLC comparison, assigns `server_seq`, sets
    `rows.first_seen_at` if absent, and returns it in the ack
 
 Steps 3–5 are all schema-blind: they compare opaque strings and hashes.
 
+The whole transaction is validated before any of it is applied, which is what makes the
+same-transaction comparison in step 5 necessary. A write whose ancestor is a value written two ops
+earlier would otherwise be compared against the field as it stood before the transaction began, and
+refused for merging with itself.
+
 ### 5.4 diff3 and the rebase protocol
 
 HLC cannot detect concurrency (§4.4), so server-side LWW on a `diff3` field would silently
 discard one of two concurrent prose edits. Instead, `diff3` fields carry a **base hash**:
-push sends `{value, hlc, base_hash}` where `base_hash = hash(_weft_base_notes)`.
+push sends `{value, hlc, base_hash}` where `base_hash = hash(ancestor)`.
 
-- **match** → fast-forward; accept and store the new value.
-- **mismatch** → reject `merge_required`, returning the current server value. The client
-  diff3-merges locally against its own `_weft_base_notes`, updates the base, and re-pushes.
+**The ancestor is per op, not per row.** Each queued `diff3` write holds the version it was authored
+against in `outbox.base_value` (§4.1), which the outbox entry carries and `toWireOp` strips before
+the push, so the relay is given the hash alone. The ancestor is the value the last write already
+queued for that field leaves in it where there is one, and `_weft_relay_<field>` otherwise. Two
+edits queued before a sync are pushed together, so basing the second on the relay's copy would earn
+a `merge_required` for an edit nobody else touched. On a row the scope has never named, the opening
+write's value is the ancestor whether that write is queued or set aside, because the relay takes a
+new row's opening writes only in the transaction that opens it (§9.24).
+
+- **match** → fast-forward; accept and store the new value, whatever its stamp says. The write has
+  already been compared against the value it claims to follow, so it is a certified successor and a
+  stamp comparison could only discard a write the server has told the client succeeded.
+- **mismatch** → reject `merge_required`, returning the current server value and its stamp. The
+  client merges `diff3(ancestor, local, server)`, folds the server's stamp into its clock so the
+  re-stamped merge lands above the write it merged with, records the server's value as both the new
+  ancestor and the relay's copy of the field, and re-pushes.
+
+An absent ancestor and an empty one are different claims, so `base_value` holds SQL `NULL` for the
+first and an encoded JSON `null` for the second. `diff3("", local, remote)` finds no common line
+between two versions that may share every one, and marks up prose that was never contended.
 
 This is `push --ff-only` with client-side rebase. The server never stores an ancestor,
 compares only two opaque hashes, and no edit can be discarded. Rebase retries are bounded
 at 3; beyond that the op is quarantined (§5.5) rather than looping.
+
+A keystroke landing while the push is in flight supersedes the write the relay is refusing, which
+leaves the merge nothing to rewrite. That write has diverged and is quarantined as
+`rebase_exhausted` rather than merged.
 
 ### 5.5 Rejection taxonomy
 
@@ -524,15 +627,29 @@ decidable.
 
 Local writes are already committed, so rejection needs defined handling per class.
 
-| Class          | Cause                                                                                                                       | Handling                                                                                       |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **Rebase**     | `merge_required`                                                                                                            | Automatic local diff3 merge, update base, retry. Bounded at 3, then quarantine.                |
-| **Retryable**  | clock skew                                                                                                                  | Re-stamp with corrected clock and retry. The op was never accepted anywhere, so no divergence. |
-| **Blocked**    | schema mismatch                                                                                                             | Whole session halts. Ops stay pending, untouched. Resolved by client update.                   |
-| **Quarantine** | scope mismatch, base-field violation, append-class violation, `row_absent`, `row_exists`, rebase exhaustion, `malformed_op` | Move to `outbox_quarantine`, surface in UI, never auto-retry.                                  |
+| Class          | Cause                                                                                                                       | Handling                                                                                                                                                |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Rebase**     | `merge_required`                                                                                                            | Automatic local diff3 merge, update the op's ancestor, retry. Bounded at 3, then quarantine as `rebase_exhausted`.                                      |
+| **Retryable**  | clock skew                                                                                                                  | Re-stamp the whole transaction with the corrected clock and retry. The op was never accepted anywhere, so no divergence. Bounded at 3, then quarantine. |
+| **Blocked**    | schema mismatch                                                                                                             | Whole session halts. Ops stay pending, untouched. Resolved by client update.                                                                            |
+| **Quarantine** | scope mismatch, base-field violation, append-class violation, `row_absent`, `row_exists`, rebase exhaustion, `malformed_op` | Move to `outbox_quarantine`, surface in UI, never auto-retry.                                                                                           |
 
 Quarantine means local state has permanently diverged from the server. The UI must offer
 repair — discard the local change and re-pull, or export it — and must never fail silently.
+
+Quarantine is a **move**, keyed on the transaction. A transaction that also touched another row
+moves whole, or the next flush pushes the fragment §9.14 forbids.
+
+A quarantined write keeps showing on screen, because §4.1's replay lays what is set aside under what
+is still queued. Each quarantined op carries `row_identity`, the `first_seen_at` of the row it was
+written to (§5.8), null until the scope names that row and filled in when it does. A write whose
+`row_identity` disagrees with what the row now carries belongs to an earlier life of the id and is
+left out of the replay, as is one this same device has since written over and had accepted.
+
+`discard` drops the transaction, drops any row that transaction opened, and marks the scope for
+re-pull. `retry` re-queues it, keeps a new row's opening writes with it (§9.24), and answers with
+the writes it could not send, which are the ones addressed to a life of the id the scope has since
+replaced.
 
 ### 5.6 Pull — incremental
 
@@ -543,17 +660,25 @@ fields  WHERE scope_id = ? AND server_seq > last_server_seq   -- value changes
 rows    WHERE scope_id = ? AND server_seq > last_server_seq   -- create / delete / restore
 ```
 
-Field changes apply by HLC comparison; higher wins. Row records carry `first_seen_at`,
-`class`, and `deleted_hlc`, and are the **only** way row-level state reaches a device that
-did not originate it — a row created on another device would otherwise arrive as fields with
-no `_weft_first_synced_at`, breaking retention (§7). `deleted_hlc` transitions are applied to
-the client's typed tables as delete or restore.
+Field changes apply by HLC comparison; higher wins. Row records carry `first_seen_at`, `class`,
+`deleted_hlc`, `register_hlc` and their own `server_seq`, and are the **only** way row-level state
+reaches a device that did not originate it — a row created on another device would otherwise arrive
+as fields with no `_weft_first_synced_at`, breaking retention (§7). A record lands in the row's
+`_weft_relay_*` columns (§4.1), and reaches what the person sees through the replay.
 
 Local unsent outbox entries are **not** overwritten — they replay on top.
 
-Applying a batch also folds its HLCs into the local clock. A device that pulled a value and
-then edited it must stamp the edit above what it just saw, or the edit loses the field-wise
-comparison while the push still reports success — silent, permanent divergence.
+Applying a batch also folds its stamps into the local clock, by the two routes §4.1 separates. A
+field record is `observe`d, because a device that pulled a value and then edited it must stamp the
+edit above what it just saw, or the edit loses the field-wise comparison while the push still
+reports success — silent, permanent divergence. A row record's `register_hlc` is `acknowledge`d,
+which floors the clock without emitting, so a `delete` or `restore` authored afterwards outranks the
+register it was authored against (§5.9).
+
+A batch also carries the scope's `epoch`. One counted in an epoch the device does not hold describes
+a history it has never had, and the sequence numbers name records that have nothing to do with the
+ones behind its cursor. The socket delivers batches with no handshake in front of them, so the check
+sits on the pull path as well as at §5.1.
 
 Every batch carries the scope's `tombstone_floor_seq`, and a client below it **must not
 apply the batch**: what it missed has been hard-purged, so the incremental stream cannot
@@ -570,11 +695,11 @@ Tombstoned rows are **present** in the snapshot with `deleted_hlc` set (§5.2), 
 read from that register, never inferred from absence. Three cases, split on liveness and
 dirtiness:
 
-| Snapshot row          | Clean local row                                                           | Dirty local row                                              |
-| --------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| `deleted_hlc IS NULL` | Server state wins wholesale.                                              | Apply, then replay outbox on top (step 4).                   |
-| `deleted_hlc` set     | Apply the delete locally: remove the typed row, write a client tombstone. | **Quarantine** — deleted remotely, edited locally.           |
-| absent entirely       | Delete: the row was hard-purged below the floor.                          | **Quarantine** — same reason, purged rather than tombstoned. |
+| Snapshot row          | Clean local row                                                            | Dirty local row                                              |
+| --------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `deleted_hlc IS NULL` | Relay record and fields adopted; the row is shown live.                    | Adopt, then replay outbox on top (step 4).                   |
+| `deleted_hlc` set     | The relay's register moves; the row keeps its place and its fields (§4.1). | **Quarantine** — deleted remotely, edited locally.           |
+| absent entirely       | The row leaves the device altogether.                                      | **Quarantine** — same reason, purged rather than tombstoned. |
 
 1. Apply the table above, row by row.
 2. Absence still means deletion, but now only for rows purged below the floor — a live/deleted
@@ -582,23 +707,50 @@ dirtiness:
 3. Every quarantined case surfaces in the UI with restore-or-discard (§7); nothing is
    silently dropped.
 4. Replay the local outbox on top as per-field ops, HLC-compared normally.
-5. Event-log collections are **exempt from all delete branches** — never removed by absence
-   or by a tombstone.
+5. Event-log rows the scope has named are **exempt from all delete branches** — never removed by
+   absence or by a tombstone. One this device appended and never had acknowledged goes with the
+   transaction that made it (§9.18).
 6. Emit a single notification on completion, never one per row.
 
 Step 4 is what prevents months-old unsynced edits from being discarded as stale. The
 outbox, not the clock, is the authority on unsent intent.
 
+A queued `delete` for a row the snapshot also reports tombstoned is agreement rather than
+divergence, so it is dropped instead of set aside. It has to be: a subscribed socket is told about
+the delete by the same relay that is still answering the push that carried it, so a device routinely
+hears about its own delete before that push has drained. Anything else queued for the row disagrees
+with the delete and goes to quarantine. The same rule runs on the incremental path, which reaches
+row records through §5.6.
+
 ### 5.8 Acknowledgment, `first_seen_at`, and dirty tracking
+
+**An ack carries the `rows` record of every row its transaction touched**, as the server holds it
+once the transaction has been applied. It is the same record a pull carries (§5.6), so a device
+takes the relay's state through one path whether it read it or wrote it.
+
+**An ack also carries the records that beat a `set` in its transaction.** A write that loses the
+field-wise comparison is still acknowledged, because it was valid and it arrived; the device drains
+it from the outbox and would otherwise keep the value it wrote. The record that beat it kept the
+`server_seq` it already had, below that device's cursor, where no incremental pull reaches it again.
+Carrying the winner back on the ack closes that gap, and it survives redelivery, because a second
+push of the same op loses to the same record and is answered with the same value.
 
 `first_seen_at` is **row-level and server-authoritative**. On the first op touching
 `(scope_id, table, row_id)`, the server stamps it from its own clock. Every op in the same
 `txn_id` that touches that row receives the _same_ value in the ack — it is a property of
 the row, not of any field.
 
-The client writes `_weft_first_synced_at` once, from a push ack or a snapshot row, and
-never rewrites it. It is never generated locally: if each device stamped its own, devices
-would compute different expiry dates for the same row (§7).
+**`first_seen_at` is also the row's identity.** A purged id brought back by a later `create` is a
+new row with a new one (§5.9), so comparing the two is how a device tells one life of an id from
+the next, which is what §5.5 sets aside a stale quarantined write on. Two lives stamped in the same
+millisecond would be indistinguishable, so the server holds each stamp strictly above the last one
+it issued. A burst of creations inside one millisecond therefore runs ahead of the wall clock by a
+millisecond per row; retention reads the higher of this and the anchor (§7), so the drift can only
+postpone an expiry.
+
+The client takes `_weft_first_synced_at` from whatever the row's record last carried and never
+generates it locally: if each device stamped its own, devices would compute different expiry dates
+for the same row (§7).
 
 Dirty tracking is a derived predicate, recomputed after every ack and every quarantine
 move:
@@ -614,6 +766,12 @@ erased.
 
 Because rejection is per-transaction (§5.5), a row is never left half-acknowledged: either
 the whole batch applied and its outbox entries drained, or none of it did.
+
+A push carrying several transactions can still half succeed, so a rejection comes back with the acks
+of the transactions applied before it. The client drains those too. Reporting the rejection alone
+would leave it re-sending work the server already has, which returns as `row_exists` for a create
+and `merge_required` for a prose edit competing with itself — a device manufacturing its own
+conflicts.
 
 ### 5.9 Delete, restore, and row lifecycle
 
@@ -634,7 +792,7 @@ Op kinds are `create | set | delete | restore | append`.
 | Op        | Server behaviour                                                                                                                                                                                                                                                                              |
 | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `create`  | Row must be absent. Inserts `rows`, stamps `first_seen_at` and `class`. `row_exists` if present, live or tombstoned.                                                                                                                                                                          |
-| `set`     | Row must be present. Applies field-wise by HLC. **Never clears `deleted_hlc`** — writing to a tombstoned row does not restore it. `row_absent` if the row is gone.                                                                                                                            |
+| `set`     | Row must be present. Applies field-wise by HLC, except that a write carrying a `base_hash` fast-forwards whatever its stamp says (§5.4). **Never clears `deleted_hlc`** — writing to a tombstoned row does not restore it. `row_absent` if the row is gone.                                   |
 | `delete`  | LWW on the register: applies only if `op.hlc > register_hlc`. Sets `deleted_hlc` and `register_hlc`, advances `rows.server_seq`. Fields untouched.                                                                                                                                            |
 | `restore` | LWW on the register: applies only if `op.hlc > register_hlc`. Clears `deleted_hlc`, stamps `register_hlc`, advances `rows.server_seq`, and re-stamps the retained fields' `server_seq`, which puts them above the cursor of a client that was offline across both the delete and the restore. |
 | `append`  | Creates a row with `class = 'append'`. Never deletable, never restorable (§6).                                                                                                                                                                                                                |
@@ -643,7 +801,7 @@ Op kinds are `create | set | delete | restore | append`.
 The rule is scoped by transaction: `set` ops are accepted against an `append`-class row
 **only within the same `txn_id` as its `append` op**. Afterwards every `set` is rejected. An
 event-log row is therefore written once, atomically, and is immutable from the next
-transaction onward — which is exactly the semantics `S.EventLog()` promises.
+transaction onward — which is exactly the semantics `S.eventLog()` promises.
 
 The two registers are independent, and that independence is the whole point:
 
@@ -659,14 +817,18 @@ The two registers are independent, and that independence is the whole point:
 
 **The register's stamp travels with the row, and a client folds it into its clock.** Every
 `rows` record carries `register_hlc`, so a `delete` or `restore` a device authors afterwards
-outranks the register it was authored against. The relay carries out a losing register op by
-doing nothing at all, advancing no `server_seq` and acknowledging the push, so a device that
-stamped one below the register has no record left coming to correct it and holds a row gone
-that the scope holds live, with an empty outbox. `deleted_hlc` alone cannot stand in for this,
+outranks the register it was authored against. `deleted_hlc` alone cannot stand in for this,
 because a restore leaves it null while putting its own stamp on the register. The skew
 correction in §5.5 re-stamps against the highest stamp the device has been told was accepted,
 and this is what keeps a corrected op above a register the device has already seen, which is
 §9.12.
+
+The relay carries out a losing register op by doing nothing at all, advancing no `server_seq` and
+acknowledging the push, so no later record reaches the device that sent it. **The ack is what tells
+an author what the register holds**, by carrying the row's record (§5.8), and until it lands the
+author's own op is unsent work like any other and moves only what that device shows. Without both
+halves a device that stamped a delete below the register holds a row gone that the scope holds live,
+with an empty outbox and nothing coming to correct it.
 
 **Prune.** At 30 days a tombstoned row is hard-purged: the `rows` entry and every field row
 for it are deleted, and `tombstone_floor_seq` advances to that row's `server_seq`. After
@@ -775,29 +937,13 @@ in the first alphabet character, which is what guarantees there is always room t
 between two neighbours. Sorting by `(rank, _weft_hlc_rank)` was rejected:
 rewriting a rank changes its HLC and can reshuffle ties.
 
-**Append-only collections** get a first-class `S.EventLog()` type rather than being an
+**Append-only collections** get a first-class `S.eventLog()` type rather than being an
 ordinary collection the app merely refrains from updating. Insert-only enforcement is
 checked server-side (§5.3 step 4) and makes convergence free.
 
 ---
 
-## 7. Derived values, deletion, retention
-
-**An aggregate over child rows is never stored.** Recomputing a stored aggregate on merge
-would require the merge layer to understand aggregations. It is a `derived` field — a select
-fragment evaluated at read:
-
-```
-COALESCE(total_override, SUM(children.amount))
-```
-
-Being `derived` in the DSL means it is always present in the entity type, never
-present-or-absent depending on which query produced the row.
-
-**An override is a nullable LWW field carrying the overriding value, never a boolean flag
-beside the value it qualifies.** One field carries both the value and the intent, so the two
-cannot converge out of step, and overriddenness becomes a consequence of the data rather than
-an independently settable flag.
+## 7. Deletion and retention
 
 **Deletion is delete-wins with read-time orphan filtering** — for clean rows. A tombstoned
 parent's children are dropped from reads and reaped lazily. Server-side, deletion is a
@@ -825,12 +971,6 @@ the same expiry date.
 
 **Tombstones prune at a fixed 30-day floor**, advancing `tombstone_floor_seq`. There is no
 op log to prune (§1.2).
-
-**Blob GC runs out of band via an S3 lifecycle rule** matching the retention window —
-declarative, runs without application code, cannot be broken by a sync bug. Full URLs are
-stored inline: the endpoint is self-hosted, re-homing is a one-time `UPDATE`, and since the
-capture path that produces a blob already requires the network, the "op references a
-not-yet-uploaded object" ordering problem does not arise.
 
 ---
 
@@ -879,14 +1019,11 @@ appears on cold open, which is also when a resync is running.
 where they go through the rebase path in §5.4. Applying remote updates live would move text
 under the cursor.
 
-The write must be debounced (~500ms) **and** flushed on blur, unmount, and
-`visibilitychange`, or a device backgrounded mid-sentence loses the sentence. The
-subscription must recognise self-originated cache updates so the editor does not re-render
-from its own writes.
-
-### 8.6 Sorted lists
-
-The query result is **frozen during an active drag**, pending updates applied on drop.
+`Diff3EditorBuffer` holds the focus and blur half. The rest is on the editor integration and
+weftdb supplies none of it: the write is debounced (~500ms) **and** flushed on blur, unmount
+and `visibilitychange`, or a device backgrounded mid-sentence loses the sentence, and the
+subscription recognises self-originated cache updates so the editor does not re-render from
+its own writes.
 
 ### 8.7 Multi-tab — required for MVP
 
@@ -920,7 +1057,9 @@ random interleaving of snapshot resync and incremental pull, random rejection in
 1. **Commutativity** — any delivery order of the same op set yields byte-identical state.
 2. **Idempotence** — duplicate delivery of any op is a no-op.
 3. **Partition tolerance** — any partition/merge schedule converges.
-4. **HLC monotonicity** — per device, emitted HLCs strictly increase.
+4. **HLC monotonicity** — per device, the stamps the clock has been told were accepted strictly
+   increase. A skew rejection re-stamps against server time from that value alone
+   (`restampAfterSkew`), so a stamp the device emitted and had rejected can be issued again lower.
 5. **Snapshot equivalence** — `snapshot(t) + outbox_replay ≡ incremental_pull(0..t) + outbox_replay`,
    over the union of the `fields` and `rows` streams.
 6. **Floor independence** — pruning tombstones never changes a live row on any device, and every
@@ -951,19 +1090,18 @@ random interleaving of snapshot resync and incremental pull, random rejection in
 
 14. A child row's `scope_id` equals its parent row's `scope_id`, always.
 15. No child row is ever _visible_ whose parent is tombstoned.
-16. Overriddenness is determined solely by `total_override IS NOT NULL`.
-17. A derived aggregate equals `COALESCE(total_override, SUM(children.amount))`.
-18. A `task_status_history` row the scope has named is removed by no path. One a device appended
+16. A `task_status_history` row the scope has named is removed by no path. One a device appended
     and never had acknowledged is in no log, and is dropped with the transaction that made it when
     that transaction is discarded; exempting it would strand a row nothing else holds (§9.3).
-19. Rank ordering is a **total** order under lexicographic `rank`; no two visible rows in a
+17. Rank ordering is a **total** order under lexicographic `rank`; no two visible rows in a
     scope compare equal.
-20. `_weft_base_notes` never appears in any outbox entry or push payload.
-21. No query answers with a row whose liveness register is set. A deleted row keeps its place in
+18. `_weft_relay_notes` never appears in a push payload. A queued write to a diff3 field carries
+    the ancestor it was authored against in `outbox.base_value`, and `toWireOp` strips it.
+19. No query answers with a row whose liveness register is set. A deleted row keeps its place in
     its typed table, so nothing about a query's subject says it is gone and only the filter does.
     Server-side, liveness is exactly `deleted_hlc IS NULL`.
-22. A dirty row deleted remotely appears in quarantine, never dropped.
-23. A row created by an `append` op never accepts a `set` or `delete`, from any client.
+20. A dirty row deleted remotely appears in quarantine, never dropped.
+21. A row created by an `append` op never accepts a `set` or `delete`, from any client.
     23a. A `set` op never clears `deleted_hlc`: no sequence of field writes resurrects a row.
     23b. Delete and restore converge by HLC on a single register, for any interleaving.
     23c. A restored row returns with every field it had at deletion, not a subset.
@@ -975,8 +1113,8 @@ random interleaving of snapshot resync and incremental pull, random rejection in
     23e. Fields of a tombstoned row survive until prune, and are purged with it atomically.
     23f. Every row reaching a client carries `first_seen_at`: no device ever holds a synced row
     with `_weft_first_synced_at IS NULL`.
-24. Base fields (`id`, `scope_id`, `created`) are immutable after insert, server-enforced.
-25. `_weft_dirty` equals `EXISTS(outbox) OR EXISTS(quarantine)` for that row, always.
+22. Base fields (`id`, `scope_id`, `created`) are immutable after insert, server-enforced.
+23. `_weft_dirty` equals `EXISTS(outbox) OR EXISTS(quarantine)` for that row, always.
 
 ### Retention
 
