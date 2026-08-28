@@ -70,6 +70,8 @@ test("the invariant registry covers the world-checkable §9 invariants", async (
     "§9.20",
     "§9.21",
     "§9.23",
+    "§9.23a",
+    "§9.23b",
     "§9.23c",
     "§9.23f",
     "§9.24",

@@ -50,6 +50,19 @@ function deletedKeys(client: WeftClient): readonly string[] {
     .sort();
 }
 
+/**
+ * The keys a query still answers with (§9.21). Two devices agree on these however differently they
+ * learned the history, while the deleted keys beside them can differ for good, because a purge takes
+ * the row off the relay and a device above the tombstone floor is never told. It keeps the register
+ * it already had, where one that resynced drops the key outright (§9.6).
+ */
+function liveKeys(client: WeftClient): readonly string[] {
+  return [...client.rows.entries()]
+    .filter(([, row]) => row.internals.deletedHlc === null)
+    .map(([key]) => key)
+    .sort();
+}
+
 async function seedRow(target: WeftClient, id: string, title: string, notes = "line one\nline two"): Promise<void> {
   await target.create(
     TODOS,
@@ -271,11 +284,7 @@ test("no history of edits and connection failures loses acknowledged work", asyn
         // device is allowed to differ, because its diverged work is waiting on a person.
         const [first, second] = running.clients;
         if (first?.listQuarantine().length === 0 && second?.listQuarantine().length === 0) {
-          assert.deepEqual(
-            [...first.rows.keys()].sort(),
-            [...second.rows.keys()].sort(),
-            "the devices disagree about which rows exist",
-          );
+          assert.deepEqual(liveKeys(first), liveKeys(second), "the devices disagree about which rows exist");
           assert.equal(
             first.getRow(TODOS, rowId("todo-1"))?.fields.get(TITLE),
             second.getRow(TODOS, rowId("todo-1"))?.fields.get(TITLE),

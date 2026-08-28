@@ -531,6 +531,26 @@ function reviveTask(device: number, row: number, title: string): WorldCommand {
 }
 
 /**
+ * Gets a field write accepted against a row the relay has already buried, which §5.9 has happen to
+ * a device that was offline across the delete, because `syncWith` flushes the outbox before the
+ * pull that would tell it the row is gone. A device that pulls first quarantines the write instead
+ * (§5.5), so every other path leaves the relay with no `set` against a deleted row and §9.23a with
+ * nothing to read.
+ */
+function writeIntoGrave(device: number, row: number, text: string): WorldCommand {
+  return command(`writeIntoGrave(d${device}, r${row})`, async (model, world) => {
+    const [buried, writer] = [0, 1].map((step) => deviceAt(world, device + step));
+    if (buried === undefined || writer === undefined || buried === writer) return;
+    const id = rowAt(model.rows, row);
+    if ([buried, writer].some((target) => localState(target.client, TASKS, id) !== "live")) return;
+    await writer.client.update(TASKS, id, { [STATUS]: text }, nextTxn(world, "grave-write"));
+    await buried.client.delete(TASKS, id, nextTxn(world, "grave-bury"));
+    await buried.client.syncWith(inProcessTransport(world.server), buried.schemaHash);
+    await writer.client.syncWith(inProcessTransport(world.server), writer.schemaHash);
+  });
+}
+
+/**
  * Purges a row from a device and makes the id again, which is the one way a key gets a second life.
  * A delete leaves the row in place behind its liveness register (§5.9), so the revision goes on
  * from where it was and `reviveTask` starts no new life. Here the id leaves `rows` outright,
@@ -897,6 +917,7 @@ export function worldCommands(maxCommands = 100, replayPath?: string): fc.Arbitr
       fc.tuple(deviceArb, rowArb).map(([device, row]) => deleteTask(device, row)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => restoreTask(device, row, title)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => reviveTask(device, row, title)),
+      fc.tuple(deviceArb, rowArb, textArb).map(([device, row, text]) => writeIntoGrave(device, row, text)),
       fc
         .tuple(deviceArb, rowArb, textArb, fc.integer({ min: 1, max: 90 }))
         .map(([device, row, title, days]) => remakeTask(device, row, title, days)),

@@ -73,6 +73,49 @@ function wireValuesByAuthor(world: PropertyWorld): Map<string, WireValue[]> {
   return sent;
 }
 
+interface RegisterFold {
+  hlc: HlcString | null;
+  deleted: boolean;
+  highestDelete: HlcString | null;
+  highestRestore: HlcString | null;
+}
+
+/**
+ * The liveness register each row of the scope would carry, folded from the ops the relay took.
+ * §5.9 makes delete and restore one LWW register, so the highest stamp decides and the order the
+ * two arrived in does not.
+ *
+ * Read from `trace.accepted` because that is the record of what the relay applied, and a fold that
+ * kept its own running copy across steps would be a second account of the same fact, free to drift
+ * from the relay the way the maps §9.23c and §9.24 have to prune already do.
+ *
+ * A `create` lands only against an id the relay holds nothing under (§5.9), so it opens a life whose
+ * register starts clear and owes nothing to the life a prune ended (§9.23d).
+ */
+function registerFold(world: PropertyWorld): Map<string, RegisterFold> {
+  const clear = (): RegisterFold => ({ hlc: null, deleted: false, highestDelete: null, highestRestore: null });
+  const folded = new Map<string, RegisterFold>();
+  for (const op of world.trace.accepted) {
+    if (op.scopeId !== world.scopeId) continue;
+    const key = localKey(op.tableName, op.rowId);
+    if (op.kind === "create" || op.kind === "append") {
+      folded.set(key, clear());
+      continue;
+    }
+    if (op.kind !== "delete" && op.kind !== "restore") continue;
+    const current = folded.get(key) ?? clear();
+    const next = { ...current };
+    if (op.kind === "delete" && compareHlc(op.hlc, current.highestDelete) > 0) next.highestDelete = op.hlc;
+    if (op.kind === "restore" && compareHlc(op.hlc, current.highestRestore) > 0) next.highestRestore = op.hlc;
+    if (compareHlc(op.hlc, current.hlc) > 0) {
+      next.hlc = op.hlc;
+      next.deleted = op.kind === "delete";
+    }
+    folded.set(key, next);
+  }
+  return folded;
+}
+
 export interface WorldInvariant {
   readonly id: string;
   readonly title: string;
@@ -363,6 +406,52 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
           row.deletedHlc === null || row.deletedHlc.length > 0,
           true,
           `${row.rowId} has a malformed liveness register`,
+        );
+      }
+    },
+  },
+  {
+    id: "§9.23a",
+    title: "a set never clears the liveness register, so no run of field writes brings a row back",
+    check: (world) => {
+      // §5.9 keeps liveness on an axis of its own and has a `set` leave every field value in place
+      // without touching the register, so the only thing that lifts a delete is a restore stamped
+      // above it. A row the relay holds live while the highest delete it accepted for that life has
+      // no restore over it has been resurrected by something that was never entitled to.
+      for (const row of world.server.snapshot(world.scopeId).rows) {
+        if (row.deletedHlc !== null) continue;
+        const life = registerFold(world).get(localKey(row.tableName, row.rowId));
+        if (life?.highestDelete == null) continue;
+        assert.equal(
+          compareHlc(life.highestRestore, life.highestDelete) > 0,
+          true,
+          `${row.tableName}/${row.rowId} is live under a delete at ${life.highestDelete} with no restore above it`,
+        );
+      }
+    },
+  },
+  {
+    id: "§9.23b",
+    title: "the relay's liveness register is the highest-stamped delete or restore it accepted",
+    check: (world) => {
+      // Delete and restore converge on the one register whatever order they arrive in (§5.9), so
+      // the relay's answer has to be the highest stamp it took and nothing about arrival order.
+      // Both halves are read: `deletedHlc` says which way the register reads, and `registerHlc`
+      // says what it was stamped, which is what keeps a delete that arrives late behind a restore
+      // from burying the row again.
+      const folded = registerFold(world);
+      for (const row of world.server.snapshot(world.scopeId).rows) {
+        const expected = folded.get(localKey(row.tableName, row.rowId));
+        if (expected === undefined) continue;
+        assert.equal(
+          row.deletedHlc,
+          expected.deleted ? expected.hlc : null,
+          `${row.tableName}/${row.rowId} reads ${row.deletedHlc ?? "live"} where the highest register op the relay took says ${expected.deleted ? expected.hlc : "live"}`,
+        );
+        assert.equal(
+          row.registerHlc,
+          expected.hlc,
+          `${row.tableName}/${row.rowId} stamped its register ${row.registerHlc ?? "never"} where the highest register op the relay took was ${expected.hlc ?? "none"}`,
         );
       }
     },
