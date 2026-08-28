@@ -273,7 +273,7 @@ VALUES (${entries.map(() => "?").join(", ")})`,
 
   private async loadTombstones(scopeIdValue: ScopeId): Promise<readonly Tombstone[]> {
     return this.executor.all({
-      sql: "SELECT scope_id, table_name, row_id, hlc, server_seq, diff3_base FROM tombstones WHERE scope_id = ?",
+      sql: "SELECT scope_id, table_name, row_id, hlc, server_seq, fields, diff3_base FROM tombstones WHERE scope_id = ?",
       parameters: [scopeIdValue],
       decode: decodeTombstone,
     });
@@ -309,15 +309,16 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 
   private async saveTombstone(tx: AsyncSqlTransaction, tombstone: Tombstone): Promise<void> {
     await tx.run({
-      sql: `INSERT INTO tombstones (scope_id, table_name, row_id, hlc, server_seq, diff3_base)
-VALUES (?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO tombstones (scope_id, table_name, row_id, hlc, server_seq, fields, diff3_base)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
       parameters: [
         tombstone.scopeId,
         tombstone.tableName,
         tombstone.rowId,
         tombstone.hlc,
         tombstone.serverSeq,
-        encodeDiff3Base(tombstone.diff3Base),
+        encodeFieldMap(tombstone.fields),
+        encodeFieldMap(tombstone.diff3Base),
       ],
     });
   }
@@ -463,25 +464,20 @@ function decodeTombstone(row: SqlRow): Tombstone {
     rowId: rowId(requiredString(column(row, "row_id"))),
     hlc: requiredString(column(row, "hlc")) as HlcString,
     serverSeq: requiredNumber(column(row, "server_seq")),
-    // `tombstones` has no column for the retained values, so a tombstone that has been through a
-    // reload restores a row holding its base fields and whatever the restore was handed. Against
-    // the generated DDL that fails the first `NOT NULL` field the row is missing, and `save` takes
-    // the outbox, quarantine and `sync_state` down with it. Closing this needs a `fields` column
-    // beside `diff3_base`, which regenerates every committed `client.sql`.
-    fields: new Map(),
-    diff3Base: decodeDiff3Base(column(row, "diff3_base")),
+    fields: decodeFieldMap(column(row, "fields")),
+    diff3Base: decodeFieldMap(column(row, "diff3_base")),
   };
 }
 
 /**
- * The diff3 ancestors a deleted row was holding, as one column, because `tombstones` is one table
- * for every collection and has no `_weft_base_<field>` column of its own to put them in.
+ * What a deleted row was holding, as one column each for its values and its diff3 ancestors, because
+ * `tombstones` is one table for every collection and has no per-field column to put either in.
  */
-function encodeDiff3Base(base: ReadonlyMap<FieldName, WireValue>): string | null {
+function encodeFieldMap(base: ReadonlyMap<FieldName, WireValue>): string | null {
   return base.size === 0 ? null : JSON.stringify(Object.fromEntries(base));
 }
 
-function decodeDiff3Base(raw: SqlValue | undefined): Map<FieldName, WireValue> {
+function decodeFieldMap(raw: SqlValue | undefined): Map<FieldName, WireValue> {
   if (typeof raw !== "string") return new Map();
   const parsed: unknown = JSON.parse(raw);
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return new Map();

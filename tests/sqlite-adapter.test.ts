@@ -306,6 +306,33 @@ test("client SQLite hydrate preserves a deleted row's diff3 ancestor", async () 
   );
 });
 
+test("client SQLite hydrate preserves the fields a deleted row is holding for its restore", async () => {
+  using db = TempSqlite.open();
+  const store = new SqliteClientStore(db.executor, schema);
+  const tasks = tableName("tasks");
+  const notes = fieldName("notes");
+  const row = rowId("task-1");
+  const server = new WeftServer(() => 1_000);
+  const client = await store.attach(new WeftClient(scopeId("fields-scope"), deviceId("device"), schema, () => 1_000));
+  await client.create(tasks, row, { [fieldName("title")]: "kept", [notes]: "alpha\nbravo" }, txnId("create"));
+  await client.syncWith(inProcessTransport(server), schemaHash(schema));
+  await client.delete(tasks, row, txnId("delete"));
+
+  // §9.23c has a restored row come back with every field it had at deletion. The relay is holding
+  // them (§5.9) and the device is not, so the tombstone carries them across a reload, and a restore
+  // that has to write the row through before its next pull has something to write.
+  const hydrated = await new SqliteClientStore(db.executor, schema).hydrate(
+    scopeId("fields-scope"),
+    deviceId("device"),
+  );
+  await hydrated.restore(tasks, row, {}, txnId("restore"));
+  assert.deepEqual(
+    [...(hydrated.getRow(tasks, row)?.fields.keys() ?? [])].sort(),
+    ["created", "id", "notes", "scope_id", "title"],
+    "a reload left the tombstone unable to bring its row back whole",
+  );
+});
+
 test("client SQLite hydrate preserves the version a queued diff3 write was authored against", async () => {
   using db = TempSqlite.open();
   const store = new SqliteClientStore(db.executor, schema);
