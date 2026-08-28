@@ -11,6 +11,7 @@ import {
   createWorld,
   deviceAt,
   disagreements,
+  EVENTS,
   NOTES,
   propertySchemaHash,
   quiesce,
@@ -477,6 +478,74 @@ test("a pull does not settle a field a set-aside write of this device's is still
   await assertWorldInvariants(world, "pulling a field a set-aside write is holding");
   if (author.getRow(TASKS, row)?.fields.get(NOTES) !== edited) {
     throw new Error(`the pull settled the row on ${JSON.stringify(author.getRow(TASKS, row)?.fields.get(NOTES))}`);
+  }
+});
+
+test("an append stamps the row it names when a create shares its transaction", async () => {
+  // A `create` and an `append` threaded through one transaction, which is what the generated
+  // mutators invite by taking a caller's `transaction`. The relay stamps `rows.class` from the kind
+  // of the op that opened the row (§5.3), and an append-class row is refused every `set`, `delete`
+  // and `restore` from every device for the rest of its life (§9.23), so a class landing on the
+  // wrong row of a transaction closes a task to editing and leaves the event log open to it.
+  const world = createWorld(1);
+  const device = deviceAt(world, 0).client;
+  const task = rowId("row-0");
+  const event = rowId("event-0");
+  const shared = txnId("bulk");
+
+  await device.create(
+    TASKS,
+    task,
+    {
+      [TITLE]: "a task",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:only",
+      [CONSUMED_AT]: world.now,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    shared,
+  );
+  await device.append(EVENTS, event, { [fieldName("task_id")]: task, [STATUS]: "open" }, shared);
+  await device.syncWith(inProcessTransport(world.server), propertySchemaHash);
+
+  const stamped = world.server.snapshot(world.scopeId).rows;
+  const eventClass = stamped.find((record) => record.tableName === EVENTS && record.rowId === event)?.class;
+  const taskClass = stamped.find((record) => record.tableName === TASKS && record.rowId === task)?.class;
+  if (eventClass !== "append") throw new Error(`the relay holds the event log row as class ${eventClass}`);
+  if (taskClass !== "row") throw new Error(`the relay holds the task as class ${taskClass}`);
+
+  // What the misplaced class costs. A task stamped append-class is closed to every later write, so
+  // the edit comes back as a rejection instead of reaching the scope.
+  await device.update(TASKS, task, { [STATUS]: "done" }, txnId("later-edit"));
+  await device.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  if (device.quarantine.length !== 0) {
+    throw new Error(`a later edit to the task was set aside as ${device.quarantine[0]?.reason}`);
+  }
+
+  await quiesce(world);
+  await assertSettledInvariants(world);
+});
+
+test("every save of an appended row describes it as append-class", async () => {
+  // A save that describes the row's opening op as a `create` is a crash window. The outbox on disk
+  // would open the row as an ordinary row on the relay, and the kind of the op that opens a row is
+  // what stamps its class for the rest of its life (§5.3, §9.23).
+  const world = createWorld(1);
+  const device = deviceAt(world, 0).client;
+  const event = rowId("event-0");
+  const saved: string[][] = [];
+  device.persistence = {
+    save: async (client) => {
+      saved.push(client.outbox.filter((op) => op.tableName === EVENTS && op.rowId === event).map((op) => op.kind));
+    },
+  };
+
+  await device.append(EVENTS, event, { [fieldName("task_id")]: rowId("row-0"), [STATUS]: "open" }, txnId("append"));
+
+  if (saved.length === 0) throw new Error("appending a row never reached the store");
+  for (const kinds of saved) {
+    if (kinds.includes("create")) throw new Error(`a save described the event log row's outbox as ${kinds.join(",")}`);
   }
 });
 

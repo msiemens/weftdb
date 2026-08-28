@@ -192,6 +192,30 @@ export class WeftClient {
     values: Record<FieldName, WireValue>,
     txnId = randomTxnId(),
   ): Promise<void> {
+    await this.insertRow(tableName, rowId, values, "create", txnId);
+  }
+
+  /**
+   * Opens an append-class row (§9.23). The relay stamps `rows.class` from the kind of the op that
+   * opened the row (§5.3), so the class rides on that op and a device that crashes between the
+   * queue and the push still opens the row as an event log.
+   */
+  async append(
+    tableName: TableName,
+    rowId: RowId,
+    values: Record<FieldName, WireValue>,
+    txnId = randomTxnId(),
+  ): Promise<void> {
+    await this.insertRow(tableName, rowId, values, "append", txnId);
+  }
+
+  private async insertRow(
+    tableName: TableName,
+    rowId: RowId,
+    values: Record<FieldName, WireValue>,
+    kind: "create" | "append",
+    txnId: TxnId,
+  ): Promise<void> {
     const key = localKey(tableName, rowId);
     if (this.rows.has(key) || this.tombstones.has(key))
       throw new Error(`local row already exists: ${tableName}/${rowId}`);
@@ -206,7 +230,7 @@ export class WeftClient {
     };
     this.rows.set(key, row);
     this.touch(key);
-    this.pushOutbox(this.rowOp(tableName, rowId, "create", txnId));
+    this.pushOutbox(this.rowOp(tableName, rowId, kind, txnId));
     const initialValues: Array<[FieldName, WireValue]> = [
       [fieldName("id"), rowId],
       [fieldName("scope_id"), this.scopeId],
@@ -227,22 +251,6 @@ export class WeftClient {
       if (this.schema.collections[tableName]?.fields[field]?.merge === "diff3")
         row.internals.diff3Base.set(field, value);
       this.pushOutbox(this.setOp(tableName, rowId, field, value, txnId));
-    }
-    await this.persist();
-  }
-
-  async append(
-    tableName: TableName,
-    rowId: RowId,
-    values: Record<FieldName, WireValue>,
-    txnId = randomTxnId(),
-  ): Promise<void> {
-    await this.create(tableName, rowId, values, txnId);
-    const op = this.outbox.find((candidate) => candidate.txnId === txnId && candidate.kind === "create");
-    if (op) {
-      this.outboxAttempts.delete(opKey(op));
-      op.kind = "append";
-      this.outboxAttempts.set(opKey(op), 0);
     }
     await this.persist();
   }
@@ -403,7 +411,7 @@ export class WeftClient {
     const retrying = this.quarantine.filter((op) => op.txnId === txnId);
     this.quarantine.splice(0, this.quarantine.length, ...this.quarantine.filter((op) => op.txnId !== txnId));
     // A transaction that makes the row keeps its opening writes however long it has been set
-    // aside, because the server takes a new row's base fields there and nowhere else (§9.23).
+    // aside, because the server takes a new row's base fields there and nowhere else (§9.24).
     const opening = new Set(
       retrying
         .filter((op) => op.kind === "create" || op.kind === "append")
@@ -872,6 +880,12 @@ export class WeftClient {
    * Removes unsent work for a row that the scope has already carried out. Only a write whose
    * outcome is now certain belongs here. Quarantine is where anything a person still has to
    * decide about goes.
+   *
+   * Keyed on the row and the kind, where `quarantineDirtyRow` is keyed on the transaction. The
+   * caller has watched the scope carry this op out, so its effect is realised and the rest of its
+   * transaction still describes work the scope has not done. A caller passing `matches` for an op
+   * the scope has not carried out drops a write nobody is ever told about, and §5.5 has divergence
+   * surfaced.
    */
   private dropQueued(tableName: TableName, rowId: RowId, matches: (op: WeftOp) => boolean): void {
     const satisfied = this.outbox.filter((op) => op.tableName === tableName && op.rowId === rowId && matches(op));
@@ -908,7 +922,7 @@ export class WeftClient {
     }
   }
 
-  private rowOp(tableName: TableName, rowId: RowId, kind: "create" | "restore", txnId: TxnId): WeftOp {
+  private rowOp(tableName: TableName, rowId: RowId, kind: "create" | "append" | "restore", txnId: TxnId): WeftOp {
     return { scopeId: this.scopeId, tableName, rowId, kind, hlc: this.clock.next(), txnId };
   }
 
@@ -994,7 +1008,7 @@ export class WeftClient {
    * Drops an unsent write that this one replaces. It stops at the row's lifecycle ops. Writes
    * before a delete or restore belong to a different life of the row, and the values a row is
    * created with stay in the transaction that created it, because the server only accepts a
-   * new row's opening writes there (§9.23).
+   * new row's opening writes there (§9.24).
    */
   private supersedeQueuedSet(tableName: TableName, rowId: RowId, field: FieldName): void {
     if (this.queuedForRow(tableName, rowId) === 0) return;
@@ -1012,7 +1026,7 @@ export class WeftClient {
     }
   }
 
-  /** Whether this write is one of the values its row was created with (§9.23). */
+  /** Whether this write is one of the values its row was created with (§9.24). */
   private isOpeningWrite(op: WeftOp): boolean {
     // Only a row whose creation is still queued can have opening writes, and that is the rare
     // case (a row made on this device and not yet pushed). Everywhere else the answer is no
@@ -1055,7 +1069,7 @@ export class WeftClient {
    * device still shows.
    *
    * A base field is never one of these. It is the row's identity, immutable once the row exists
-   * (§9.23), so a write to one that reached quarantine describes a row nobody else can be holding.
+   * (§9.24), so a write to one that reached quarantine describes a row nobody else can be holding.
    * Neither is a write from the transaction that makes the row, which belongs to a life the scope
    * never took.
    */

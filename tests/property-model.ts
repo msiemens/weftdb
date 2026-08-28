@@ -323,8 +323,16 @@ function instrument(device: PropertyDevice, trace: WorldTrace): PropertyDevice {
     return await retry(txn);
   };
 
-  const client = device.client as unknown as { create: MutationCall; update: MutationCall; restore: MutationCall };
-  for (const name of ["create", "update", "restore"] as const) {
+  const client = device.client as unknown as {
+    create: MutationCall;
+    append: MutationCall;
+    update: MutationCall;
+    restore: MutationCall;
+  };
+  // Every mutator that opens a row is wrapped here. `append` opens one the same way `create` does,
+  // down to the base fields it puts on the wire, so a history that reaches it through anything but
+  // this wrapper leaves §9.8 reading the event log's opening writes as fields nobody asked for.
+  for (const name of ["create", "append", "update", "restore"] as const) {
     const original = client[name].bind(device.client);
     // The wrapper hands back the mutator's own promise, so a caller that awaits a write is
     // waiting on the write and a refusal reaches the caller as its own rejection.
