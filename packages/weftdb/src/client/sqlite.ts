@@ -463,6 +463,12 @@ function decodeTombstone(row: SqlRow): Tombstone {
     rowId: rowId(requiredString(column(row, "row_id"))),
     hlc: requiredString(column(row, "hlc")) as HlcString,
     serverSeq: requiredNumber(column(row, "server_seq")),
+    // `tombstones` has no column for the retained values, so a tombstone that has been through a
+    // reload restores a row holding its base fields and whatever the restore was handed. Against
+    // the generated DDL that fails the first `NOT NULL` field the row is missing, and `save` takes
+    // the outbox, quarantine and `sync_state` down with it. Closing this needs a `fields` column
+    // beside `diff3_base`, which regenerates every committed `client.sql`.
+    fields: new Map(),
     diff3Base: decodeDiff3Base(column(row, "diff3_base")),
   };
 }

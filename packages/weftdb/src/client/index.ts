@@ -88,6 +88,18 @@ export interface Tombstone {
   hlc: HlcString;
   serverSeq: number;
   /**
+   * Every field value the row held when it went. A delete leaves them in place on the relay
+   * (§5.9), and the client hard-deletes the row from its typed table (§4.2), so this is the only
+   * thing carrying them on this device. `restore` lays the values it is handed over these, which
+   * is what makes a restored row come back with every field it had at deletion (§9.23c).
+   *
+   * A row rebuilt from a restore's own values alone holds those and the base fields. The generated
+   * DDL declares a non-nullable field `NOT NULL`, so persisting one fails the constraint, and
+   * `SqliteClientStore.save` writes rows, outbox, quarantine and `sync_state` in one transaction,
+   * which rolls the lot back together.
+   */
+  fields: Map<FieldName, WireValue>;
+  /**
    * The diff3 ancestors the row held when it went. A delete leaves every field value in place on
    * the relay (§5.9), so the version this device last synced is still the version the next write
    * to a restored row will be compared against, and the tombstone is the only thing that survives
@@ -310,6 +322,7 @@ export class WeftClient {
       rowId,
       hlc,
       serverSeq: this.lastServerSeq,
+      fields: new Map(row?.fields ?? []),
       diff3Base: new Map(row?.internals.diff3Base ?? []),
     });
     this.pushOutbox({ scopeId: this.scopeId, tableName, rowId, kind: "delete", hlc, txnId });
@@ -324,8 +337,11 @@ export class WeftClient {
   ): Promise<void> {
     this.rejectAppendClassLifecycle(tableName, "restored");
     const key = localKey(tableName, rowId);
-    const created = wireText(values[fieldName("created")] ?? new Date(this.now()).toISOString());
     const tombstone = this.tombstones.get(key);
+    // The row the relay is holding kept the `created` it was inserted with, and a write to a base
+    // field of a row the relay already has is refused (§9.24), so the tombstone's copy is the one
+    // value this row can carry.
+    const created = wireText(values[CREATED] ?? tombstone?.fields.get(CREATED) ?? new Date(this.now()).toISOString());
     this.tombstones.delete(key);
     this.touch(key);
     const row: LocalRow = {
@@ -333,7 +349,10 @@ export class WeftClient {
       scopeId: this.scopeId,
       tableName,
       created,
-      fields: new Map(typedEntries(values)),
+      // What the row held at deletion, under what this restore was handed. The relay kept every
+      // field value through the delete (§5.9) and sends none of them back until the next pull, so
+      // rebuilding from `values` alone is what leaves a restored row holding a subset (§9.23c).
+      fields: new Map([...(tombstone?.fields ?? []), ...typedEntries(values)]),
       // The relay kept this row's field values through the delete (§5.9), so the ancestor the
       // tombstone carried is still the version it will compare the next prose edit against.
       internals: { ...emptyInternals(this.beginRev(key), 1), diff3Base: new Map(tombstone?.diff3Base ?? []) },
@@ -621,6 +640,11 @@ export class WeftClient {
     for (const row of batch.rows) {
       const key = localKey(row.tableName, row.rowId);
       const local = this.rows.get(key);
+      // A device hears about its own delete from the relay it pushed to, so a row record can
+      // arrive for a key this device has already tombstoned. The row has left `rows` by then, and
+      // the tombstone is what holds the field values and the diff3 ancestors the delete captured.
+      // A live row and a tombstone never coexist (§9.21), so at most one of these two answers.
+      const buried = this.tombstones.get(key);
       if (row.deletedHlc) {
         this.clock.observe(row.deletedHlc);
         // A queued delete for a row the scope also reports deleted is agreement rather than
@@ -643,7 +667,8 @@ export class WeftClient {
           rowId: row.rowId,
           hlc: row.deletedHlc,
           serverSeq: row.serverSeq,
-          diff3Base: new Map(local?.internals.diff3Base ?? []),
+          fields: new Map(local?.fields ?? buried?.fields ?? []),
+          diff3Base: new Map(local?.internals.diff3Base ?? buried?.diff3Base ?? []),
         });
       } else {
         // A live row record is the only protocol event that can clear a local tombstone.

@@ -69,6 +69,7 @@ test("the invariant registry covers the world-checkable §9 invariants", async (
     "§9.20",
     "§9.21",
     "§9.23",
+    "§9.23c",
     "§9.23f",
     "§9.24",
     "§9.25",
@@ -547,6 +548,114 @@ test("every save of an appended row describes it as append-class", async () => {
   for (const kinds of saved) {
     if (kinds.includes("create")) throw new Error(`a save described the event log row's outbox as ${kinds.join(",")}`);
   }
+});
+
+test("a restore handed no values at all comes back holding every field the row had", async () => {
+  // The only restore path a browser tab has. `WorkerHost` reads a restore off the wire as a row id
+  // and nothing else, so the values the row comes back holding are entirely the tombstone's.
+  //
+  // §5.9 has the delete leave every field value in place, and the relay re-stamps them on the
+  // restore so an incrementally-pulling client gets the row back whole. That pull is what used to
+  // cover this, and it happens after `restore` has already awaited `persist()`, so a row rebuilt
+  // from the restore's own values reaches the store holding its base fields alone.
+  const world = createWorld(1);
+  const row = rowId("row-0");
+  const device = deviceAt(world, 0).client;
+  const values = {
+    [TITLE]: "a task",
+    [STATUS]: "open",
+    [NOTES]: BASE_NOTES,
+    [RANK]: "a:only",
+    [CONSUMED_AT]: world.now,
+    [AUTO_DELETE_DAYS]: 30,
+  };
+
+  await device.create(TASKS, row, values, txnId("create"));
+  await device.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  const held = [...(device.getRow(TASKS, row)?.fields.keys() ?? [])].sort();
+  const createdAt = device.getRow(TASKS, row)?.fields.get(fieldName("created"));
+
+  // A millisecond, so a `created` invented here reads as a different string from the relay's.
+  world.now += 1;
+  await device.delete(TASKS, row, txnId("delete"));
+  await device.restore(TASKS, row, {}, txnId("restore"));
+
+  // §9.24 has the relay refuse a write to a base field of a row it is holding, so the value the
+  // row was inserted with is the only one it can carry, and a restore that stamps `created` from
+  // this device's clock shows a date the scope will never agree with.
+  if (device.getRow(TASKS, row)?.fields.get(fieldName("created")) !== createdAt) {
+    throw new Error(
+      `the row was created at ${JSON.stringify(createdAt)} and came back created at ` +
+        `${JSON.stringify(device.getRow(TASKS, row)?.fields.get(fieldName("created")))}`,
+    );
+  }
+  if (device.rows.get(`${TASKS}\0${row}`)?.created !== createdAt) {
+    throw new Error("the row's created column and its created field disagree after a restore");
+  }
+
+  await assertWorldInvariants(world, "restoring a row without naming a field");
+  const back = [...(device.getRow(TASKS, row)?.fields.keys() ?? [])].sort();
+  if (back.join(",") !== held.join(",")) {
+    throw new Error(`the row held ${held.join(",")} at deletion and came back holding ${back.join(",")}`);
+  }
+  for (const [field, value] of Object.entries(values)) {
+    if (device.getRow(TASKS, row)?.fields.get(fieldName(field)) !== value) {
+      throw new Error(
+        `${field} came back as ${JSON.stringify(device.getRow(TASKS, row)?.fields.get(fieldName(field)))}`,
+      );
+    }
+  }
+
+  await quiesce(world);
+  await assertSettledInvariants(world);
+});
+
+test("a device that has heard its own delete back from the relay still restores the row whole", async () => {
+  // A subscribed socket is told about a delete by the same relay that is still answering the push
+  // that carried it, so a row record for a key this device has already tombstoned is routine. The
+  // row is gone from `rows` by then, and rebuilding the tombstone from it captures nothing.
+  //
+  // The generated histories reach this as create, delete, sync, restore, which is what the §9.23c
+  // registration first shrank to.
+  const world = createWorld(1);
+  const row = rowId("row-0");
+  const device = deviceAt(world, 0).client;
+  const transport = () => inProcessTransport(world.server);
+
+  await device.create(
+    TASKS,
+    row,
+    {
+      [TITLE]: "a task",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:only",
+      [CONSUMED_AT]: world.now,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    txnId("create"),
+  );
+  await device.syncWith(transport(), propertySchemaHash);
+  const held = [...(device.getRow(TASKS, row)?.fields.keys() ?? [])].sort();
+
+  await device.delete(TASKS, row, txnId("delete"));
+  // The push drains the delete and the pull behind it hands the same delete back as a row record.
+  await device.syncWith(transport(), propertySchemaHash);
+  if (device.tombstones.get(`${TASKS}\0${row}`) === undefined) throw new Error("the delete left no tombstone");
+
+  await device.restore(TASKS, row, { [TITLE]: "brought back" }, txnId("restore"));
+
+  await assertWorldInvariants(world, "restoring after the relay reported the delete back");
+  const back = [...(device.getRow(TASKS, row)?.fields.keys() ?? [])].sort();
+  if (back.join(",") !== held.join(",")) {
+    throw new Error(`the row held ${held.join(",")} at deletion and came back holding ${back.join(",")}`);
+  }
+  if (device.getRow(TASKS, row)?.fields.get(NOTES) !== BASE_NOTES) {
+    throw new Error("the prose the relay kept through the delete did not come back");
+  }
+
+  await quiesce(world);
+  await assertSettledInvariants(world);
 });
 
 test("a settled world reports no disagreements for a trivially empty history", async () => {

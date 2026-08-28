@@ -306,6 +306,36 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
     },
   },
   {
+    id: "§9.23c",
+    title: "a restored row comes back holding every field it had at deletion",
+    check: (world) => {
+      // §5.9 has a delete leave every field value in place, which is what makes a restore
+      // complete. The relay sends the retained fields back on the next pull, so this is read in
+      // the window before the restore has drained, where a resync that sets the transaction aside
+      // can hold a row for the rest of a history.
+      for (const device of [...world.devices, world.neighbour]) {
+        for (const [key, row] of device.client.rows) {
+          const { tableName: table, rowId: id } = parseLocalKey(key);
+          const trackingKey = `${device.client.deviceId}\0${key}`;
+          const held = world.trace.liveFields.get(trackingKey);
+          // A life this device opened with a restore. A `create` names a life that starts from
+          // its own values, since the relay refuses one against a row it still holds (§5.9), so
+          // nothing it holds is owed to the life before it.
+          const opened = pendingOps(device.client, table, id).map((op) => op.kind);
+          if (held !== undefined && opened.includes("restore") && !opened.includes("create")) {
+            const back = new Set(row.fields.keys());
+            assert.deepEqual(
+              [...held].filter((field) => !back.has(field)),
+              [],
+              `${device.client.deviceId} restored ${key} without every field it held at deletion`,
+            );
+          }
+          world.trace.liveFields.set(trackingKey, new Set(row.fields.keys()));
+        }
+      }
+    },
+  },
+  {
     id: "§9.23f",
     title: "no device holds a synced row without a server-stamped first_synced_at",
     check: (world) => {

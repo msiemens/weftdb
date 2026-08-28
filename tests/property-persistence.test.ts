@@ -12,7 +12,7 @@ import { openSqliteExecutor, type SqliteExecutor } from "weftdb/server/node-sqli
 import { SqliteWeftServer } from "weftdb/server/sqlite";
 import { snapshotDigest, snapshotFromNdjson, snapshotToNdjson, type SnapshotLine } from "weftdb/server/snapshot";
 import type { Snapshot } from "weftdb/server";
-import { deviceId, rowId, txnId } from "weftdb/core";
+import { deviceId, fieldName, rowId, txnId } from "weftdb/core";
 import { WeftClient } from "weftdb/client";
 import {
   AUTO_DELETE_DAYS,
@@ -140,6 +140,42 @@ test("§8.2 a life started after a hydrate begins above the revision the store c
     true,
     `a life opened at ${hydrated.rows.get(key)?.internals._weft_rev} under a key the store had carried to ${carried}`,
   );
+});
+
+test("§9.23c a restore against a store commits, and the row it writes is whole", async () => {
+  // The generated DDL declares every non-nullable field `NOT NULL`, so a row rebuilt from a
+  // restore's own values fails the constraint on the first field it is missing. `save` writes rows,
+  // outbox, quarantine and `sync_state` in one transaction, so that failure rolls the whole write
+  // back and every later save rethrows with it.
+  //
+  // `WorkerHost` hands `restore` no values, which is the shape a browser tab reaches this in.
+  using database = temporaryDatabase();
+  const store = new SqliteClientStore(database.executor, propertySchema);
+  await store.installSchema();
+  const client = await store.attach(new WeftClient(propertyScope, deviceId("store-device"), propertySchema));
+  const id = rowId("row-0");
+  const values = {
+    [TITLE]: "a task",
+    [STATUS]: "open",
+    [NOTES]: BASE_NOTES,
+    [RANK]: "a:only",
+    [CONSUMED_AT]: 0,
+    [AUTO_DELETE_DAYS]: 30,
+  };
+
+  await client.create(TASKS, id, values, txnId("create"));
+  await client.delete(TASKS, id, txnId("delete"));
+  await client.restore(TASKS, id, {}, txnId("restore"));
+
+  for (const [field, value] of Object.entries(values)) {
+    assert.deepEqual(
+      client.getRow(TASKS, id)?.fields.get(fieldName(field)),
+      value,
+      `${field} did not come back on the restored row`,
+    );
+  }
+  const hydrated = await store.hydrate(client.scopeId, client.deviceId);
+  assert.equal(hydrated.getRow(TASKS, id)?.fields.get(TITLE), "a task", "the restored row did not reach the store");
 });
 
 test("§5.2 the snapshot format round-trips every record", async () => {

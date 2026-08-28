@@ -170,6 +170,12 @@ export interface WorldTrace {
   highestSchemaVersion: number;
   /** Highest `_weft_rev` seen per device and row key, for the monotonicity invariant. */
   readonly revHighWater: Map<string, number>;
+  /**
+   * The fields each device's copy of a row held while it was last live, keyed `device\0table\0row`.
+   * Read by §9.23c once the row comes back. It is taken from the live row, so a delete that
+   * captured nothing falsifies the invariant as readily as a restore that dropped what it held.
+   */
+  readonly liveFields: Map<string, ReadonlySet<FieldName>>;
 }
 
 export interface PropertyWorld {
@@ -198,6 +204,7 @@ export function createWorld(deviceCount = 3, makeServer: ServerFactory = (now) =
     baseFields: new Map(),
     highestSchemaVersion: 0,
     revHighWater: new Map(),
+    liveFields: new Map(),
   };
   const server = recordPushes(makeServer(clock), trace);
   const devices = Array.from({ length: deviceCount }, (_, index) =>

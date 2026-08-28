@@ -553,8 +553,8 @@ export class WeftWorkerHost {
       case "delete":
         return client.delete(tableName, rowId, txnId);
       case "restore":
-        // No values on the wire, so none here. The row still exists in the scope and its fields
-        // come back on the next pull.
+        // A restore names a row and writes no field of its own, so the values the row comes back
+        // holding are the ones its tombstone kept through the delete (§5.9, §9.23c).
         return client.restore(tableName, rowId, {}, txnId);
     }
   }
