@@ -3,7 +3,7 @@
 // asserted after each command and again once the history has settled.
 import { test } from "vitest";
 import fc from "fast-check";
-import { rowId, txnId } from "weftdb/core";
+import { fieldName, rowId, txnId } from "weftdb/core";
 import {
   AUTO_DELETE_DAYS,
   BASE_NOTES,
@@ -260,6 +260,48 @@ test("a row the relay rebuilds comes back carrying the writes this device has ye
 
   await quiesce(world);
   await assertSettledInvariants(world);
+});
+
+test("a row's created column is the created field it carries, while its own create is queued", async () => {
+  // The arrangement a generated history shrank to at seed -1206986825, written out because a seed
+  // stops naming this one the next time a command is added to the generator's list.
+  //
+  // A device makes a row under an id the relay already holds. Its create is refused as
+  // `row_exists`, and the write to `created` behind it would be refused as a base field on a row
+  // the relay already has (§9.24), so the value the scope holds is the only one this row can carry.
+  // A row that shows the queued write in its field map and the scope's value in the column a store
+  // writes from disagrees with itself, and the disagreement surfaces as a hydrate that looks like
+  // it lost a write.
+  const world = createWorld(2);
+  const row = rowId("row-0");
+  const first = deviceAt(world, 0).client;
+  const late = deviceAt(world, 1);
+  const values = (rank: string) => ({
+    [TITLE]: "a task",
+    [STATUS]: "open",
+    [NOTES]: BASE_NOTES,
+    [RANK]: rank,
+    [CONSUMED_AT]: world.now,
+    [AUTO_DELETE_DAYS]: 30,
+  });
+
+  await first.create(TASKS, row, values("a:first"), txnId("first-create"));
+  await first.syncWith(inProcessTransport(world.server), propertySchemaHash);
+
+  // A millisecond of skew is what makes the two copies differ as strings. Stamped in the same
+  // millisecond they disagree invisibly.
+  late.skewMs = 1;
+  await late.client.create(TASKS, row, values("a:late"), txnId("late-create"));
+  await late.client.applyPull(world.server.pull(world.scopeId, late.client.lastServerSeq));
+
+  const held = late.client.rows.get(`${TASKS}\0${row}`);
+  if (held === undefined) throw new Error("the late device lost the row");
+  if (held.created !== held.fields.get(fieldName("created"))) {
+    throw new Error(
+      `the row's created column is ${JSON.stringify(held.created)} and its created field is ` +
+        `${JSON.stringify(held.fields.get(fieldName("created")))}`,
+    );
+  }
 });
 
 test("a set-aside edit is not demanded of a life of the row it was never made to", async () => {

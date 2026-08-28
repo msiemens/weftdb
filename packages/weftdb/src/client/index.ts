@@ -1021,6 +1021,13 @@ export class WeftClient {
    * field rather than queueing both, so the last entry is the whole of what this device has to say.
    */
   private queuedWrite(tableName: TableName, rowId: RowId, field: FieldName): SetOp | undefined {
+    // A base field is the row's identity, immutable once the row exists and refused by the relay
+    // against one it already has (§9.24), so the only value it can ever hold is the one the scope
+    // has. A queued write to it belongs to a create the relay is going to refuse, and showing it
+    // would put a value on the row that nothing will ever agree with. The row-level copy of
+    // `created` is read from the relay's record, so letting one through also has a row disagree
+    // with itself, which a hydrate then reports as a store that lost the write.
+    if (BASE_FIELDS.has(field)) return undefined;
     if (this.queuedForRow(tableName, rowId) === 0) return undefined;
     for (let index = this.outbox.length - 1; index >= 0; index -= 1) {
       const op = this.outbox[index];
