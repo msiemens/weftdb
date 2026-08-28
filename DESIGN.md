@@ -471,7 +471,8 @@ transaction** so it is a consistent point-in-time cut — a snapshot straddling 
 breaks equivalence in a way that never reproduces. NDJSON, streamable, content-addressed.
 
 - every `fields` row for the scope: table, row_id, field, value, hlc
-- every `rows` record: table, row_id, `first_seen_at`, `class`, `deleted_hlc`
+- every `rows` record: table, row_id, `first_seen_at`, `class`, `deleted_hlc`, `register_hlc`,
+  `server_seq`
 - tombstoned rows surviving the floor appear as ordinary `rows` records with `deleted_hlc`
   set, and their fields are included — restore must be able to return the row whole. A
   client distinguishes live from tombstoned by `deleted_hlc IS NULL`, never by absence.
@@ -655,6 +656,17 @@ The two registers are independent, and that independence is the whole point:
   necessarily greater than `deleted_hlc`, therefore winning.
 - **Concurrent delete and restore** converge by HLC on the single register, like any LWW
   field. There is no ordering ambiguity because there is only one register.
+
+**The register's stamp travels with the row, and a client folds it into its clock.** Every
+`rows` record carries `register_hlc`, so a `delete` or `restore` a device authors afterwards
+outranks the register it was authored against. The relay carries out a losing register op by
+doing nothing at all, advancing no `server_seq` and acknowledging the push, so a device that
+stamped one below the register has no record left coming to correct it and holds a row gone
+that the scope holds live, with an empty outbox. `deleted_hlc` alone cannot stand in for this,
+because a restore leaves it null while putting its own stamp on the register. The skew
+correction in §5.5 re-stamps against the highest stamp the device has been told was accepted,
+and this is what keeps a corrected op above a register the device has already seen, which is
+§9.12.
 
 **Prune.** At 30 days a tombstoned row is hard-purged: the `rows` entry and every field row
 for it are deleted, and `tombstone_floor_seq` advances to that row's `server_seq`. After

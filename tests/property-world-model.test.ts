@@ -87,6 +87,8 @@ test("the invariant registry covers the world-checkable §9 invariants", async (
     // The kind a device queues to open a row, and the class the relay stamps from it.
     "§5.3.kind",
     "§5.3.class",
+    // A row's liveness, where the device has been told everything the relay has to say about it.
+    "§5.9.register",
   ];
   for (const id of expected) {
     if (!covered.has(id)) throw new Error(`the world model no longer checks ${id}`);
@@ -815,6 +817,69 @@ test("a snapshot keeps the event rows the scope has named and sets aside the one
     throw new Error("an unsent append against a row the scope never had was left queued");
   }
 
+  await quiesce(world);
+  await assertSettledInvariants(world);
+});
+
+test("a delete restamped for skew lands above the register a restore left behind", async () => {
+  // The arrangement the generated history at seed -37007993 shrank to, written out so it does not
+  // depend on a seed. `skewClock(d0, 300001ms)` is one millisecond over the relay's threshold, so
+  // the push is refused for skew and re-stamped, which is the whole of what makes the two stamps
+  // meet.
+  //
+  // `restampAfterSkew` re-stamps to one above the highest stamp the device has been told was
+  // accepted, and the relay's liveness register is not among them unless the row record's
+  // `registerHlc` is read. A restore leaves `deletedHlc` null, so a device reading the stamp off
+  // that folds in nothing and re-stamps onto the register's own wall clock and counter, losing the
+  // comparison on device id alone. The relay applies a losing register op by doing nothing at all,
+  // so no `serverSeq` advances, the push is acknowledged, and this device's cursor is already past
+  // the row: it holds the row gone, the scope and every peer hold it live, and nothing is queued
+  // to say so (§9.3).
+  const world = createWorld(3);
+  const row = rowId("row-0");
+  const buryer = deviceAt(world, 0);
+  const restorer = deviceAt(world, 1);
+  const transport = () => inProcessTransport(world.server);
+
+  await buryer.client.create(
+    TASKS,
+    row,
+    {
+      [TITLE]: "a task",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:buryer",
+      [CONSUMED_AT]: world.now,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    txnId("create"),
+  );
+  await buryer.client.syncWith(transport(), buryer.schemaHash);
+  await restorer.client.syncWith(transport(), restorer.schemaHash);
+
+  // The register ends up standing at the restore's stamp while the row reads live, which is the
+  // one state a device cannot read off `deletedHlc`.
+  await restorer.client.delete(TASKS, row, txnId("bury"));
+  await restorer.client.restore(TASKS, row, { [TITLE]: "brought back" }, txnId("back"));
+  await restorer.client.syncWith(transport(), restorer.schemaHash);
+
+  // Caught up to the row's head, so a record the relay does not send is a record that never comes.
+  await buryer.client.applyPull(world.server.pull(world.scopeId, buryer.client.lastServerSeq));
+  if (localState(buryer.client, TASKS, row) !== "live") throw new Error("the restore never reached the buryer");
+
+  buryer.skewMs = 300_001;
+  await buryer.client.delete(TASKS, row, txnId("gone"));
+  await buryer.client.syncWith(transport(), buryer.schemaHash);
+
+  if (buryer.client.outbox.length !== 0 || buryer.client.quarantine.length !== 0) {
+    throw new Error("the re-stamped delete was neither sent nor set aside");
+  }
+  const record = world.server.snapshot(world.scopeId).rows.find((held) => held.rowId === row);
+  if (record?.deletedHlc === null) {
+    throw new Error("the relay dropped a delete stamped after every register move the device had seen");
+  }
+
+  await assertWorldInvariants(world, "burying a row the relay's register was restored under");
   await quiesce(world);
   await assertSettledInvariants(world);
 });

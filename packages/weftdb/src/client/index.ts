@@ -661,8 +661,18 @@ export class WeftClient {
         this.rows.set(key, local);
         this.touch(key);
       }
+      // Where the relay's liveness register stands, which a delete or restore authored after this
+      // has to outrank for the relay to move it (§5.9). A restore leaves `deletedHlc` null and puts
+      // its own stamp on the register, so reading the stamp off `deletedHlc` folds in nothing for
+      // the row records that most need it.
+      //
+      // The relay carries out a losing register op by doing nothing. No field moves, no `serverSeq`
+      // advances, and the push is acknowledged, so a device whose cursor is already at the row's
+      // head has no record left to come and holds a row gone that the scope and every peer hold
+      // live, with an empty outbox (§9.3). `restampAfterSkew` is floored on this same value, so a
+      // skew correction lands above the register instead of tying it and losing on device id.
+      if (row.registerHlc) this.clock.acknowledge(row.registerHlc);
       if (row.deletedHlc) {
-        this.clock.observe(row.deletedHlc);
         // A queued delete for a row the scope also reports deleted is agreement rather than
         // divergence. What this device asked for has happened, so it is dropped instead of set
         // aside. It has to be, because a subscribed socket is told about the delete by the same

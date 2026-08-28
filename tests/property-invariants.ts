@@ -715,6 +715,35 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
       }
     },
   },
+  {
+    id: "§5.9.register",
+    title: "a device caught up to a row's head agrees with the relay on whether the row is there",
+    check: (world) => {
+      // The relay carries out a delete or restore that loses the register's comparison by doing
+      // nothing (§5.9). No field moves, no `serverSeq` advances, and the push is acknowledged, so a
+      // device whose cursor is already past the row's sequence has no record left to come and no
+      // sync repairs the disagreement. §9.3 reports it only once the history has settled, by which
+      // point the command that caused it is many steps back.
+      //
+      // The cursor is what says the device has been told: it advances only over a batch, and a
+      // batch carries every row whose sequence the cursor is behind.
+      for (const record of world.server.snapshot(world.scopeId).rows) {
+        for (const device of world.devices) {
+          const held = device.client.rows.get(localKey(record.tableName, record.rowId));
+          if (held === undefined || device.client.lastServerSeq < record.serverSeq) continue;
+          if (pendingOps(device.client, record.tableName, record.rowId).length > 0) continue;
+          const heldLive = held.internals.deletedHlc === null;
+          assert.equal(
+            heldLive,
+            record.deletedHlc === null,
+            `${device.client.deviceId} holds ${record.tableName}/${record.rowId} ${heldLive ? "live" : "gone"} ` +
+              `where the scope holds it ${record.deletedHlc === null ? "live" : "gone"}, with nothing queued ` +
+              `for it and its cursor at the row's head`,
+          );
+        }
+      }
+    },
+  },
 ];
 
 /** Holds once every device has come back online and caught up. */

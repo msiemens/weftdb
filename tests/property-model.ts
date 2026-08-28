@@ -551,6 +551,40 @@ function writeIntoGrave(device: number, row: number, text: string): WorldCommand
 }
 
 /**
+ * Buries a row on one device against a restore another has just had accepted, with the buryer
+ * caught up to the relay first, so the delete is stamped against a register a restore is holding
+ * and the two are decided by §5.9's LWW comparison.
+ *
+ * Left to chance a restore needs a device already holding the row tombstoned, which needs it to
+ * have pulled someone else's delete, and the register then moves once per push with nothing to
+ * compare against. Catching the buryer up is what puts its cursor at the row's head, where a
+ * delete the relay drops leaves no record behind to correct the device with.
+ */
+function contendLiveness(device: number, row: number, title: string): WorldCommand {
+  return command(`contendLiveness(d${device}, r${row})`, async (model, world) => {
+    const [buryer, restorer] = [0, 1].map((step) => deviceAt(world, device + step));
+    if (buryer === undefined || restorer === undefined || buryer === restorer) return;
+    const id = rowAt(model.rows, row);
+    const transport = () => inProcessTransport(world.server);
+    // Both devices have to be holding the row live before either touches the register, which is
+    // the create reaching the relay and the peer pulling it.
+    for (const target of [buryer, restorer]) await target.client.syncWith(transport(), target.schemaHash);
+    if ([buryer, restorer].some((target) => localState(target.client, TASKS, id) !== "live")) return;
+    // One device buries the row and brings it straight back, which leaves the register standing at
+    // the restore's stamp while the row reads live.
+    await restorer.client.delete(TASKS, id, nextTxn(world, "contend-bury"));
+    await restorer.client.restore(TASKS, id, { [TITLE]: title }, nextTxn(world, "contend-back"));
+    await restorer.client.syncWith(transport(), restorer.schemaHash);
+    // The buryer reads the row back live and buries it again, so its delete is authored against a
+    // register that has already moved and its cursor is at the row's head when the push is refused.
+    await buryer.client.applyPull(world.server.pull(world.scopeId, buryer.client.lastServerSeq));
+    if (localState(buryer.client, TASKS, id) !== "live") return;
+    await buryer.client.delete(TASKS, id, nextTxn(world, "contend-gone"));
+    await buryer.client.syncWith(transport(), buryer.schemaHash);
+  });
+}
+
+/**
  * Purges a row from a device and makes the id again, which is the one way a key gets a second life.
  * A delete leaves the row in place behind its liveness register (§5.9), so the revision goes on
  * from where it was and `reviveTask` starts no new life. Here the id leaves `rows` outright,
@@ -918,6 +952,7 @@ export function worldCommands(maxCommands = 100, replayPath?: string): fc.Arbitr
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => restoreTask(device, row, title)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => reviveTask(device, row, title)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, text]) => writeIntoGrave(device, row, text)),
+      fc.tuple(deviceArb, rowArb, textArb).map(([device, row, title]) => contendLiveness(device, row, title)),
       fc
         .tuple(deviceArb, rowArb, textArb, fc.integer({ min: 1, max: 90 }))
         .map(([device, row, title, days]) => remakeTask(device, row, title, days)),
