@@ -154,7 +154,11 @@ export interface WorldTrace {
    * the relay and work in quarantine at once, which is what §9.14 otherwise forbids.
    */
   readonly repaired: Set<TxnId>;
-  /** `table\0row\0field` for every field the application explicitly wrote. */
+  /**
+   * `device\0table\0row\0field` for every field an application explicitly wrote through that
+   * device. §9.8 reads it by the stamp's author, so a field one device wrote does not answer for
+   * another device pushing it.
+   */
   readonly written: Set<string>;
   /**
    * The value each device's application last put in a field, keyed `device\0table\0row\0field`.
@@ -174,6 +178,8 @@ export interface WorldTrace {
    * The fields each device's copy of a row held while it was last live, keyed `device\0table\0row`.
    * Read by §9.23c once the row comes back. It is taken from the live row, so a delete that
    * captured nothing falsifies the invariant as readily as a restore that dropped what it held.
+   * §9.23c drops an entry once the device holds the key neither live nor tombstoned, which is
+   * where the life the entry records ended.
    */
   readonly liveFields: Map<string, ReadonlySet<FieldName>>;
 }
@@ -345,7 +351,8 @@ function instrument(device: PropertyDevice, trace: WorldTrace): PropertyDevice {
     // waiting on the write and a refusal reaches the caller as its own rejection.
     client[name] = async (table, row, values, txn) => {
       const fields = name === "update" ? Object.keys(values) : [...Object.keys(values), "id", "scope_id", "created"];
-      for (const field of fields) trace.written.add(writeKey(table, row, fieldName(field)));
+      for (const field of fields)
+        trace.written.add(`${device.client.deviceId}\0${writeKey(table, row, fieldName(field))}`);
       await original(table, row, values, txn);
       // Read back from the row after the call, because `create` fills in `created` itself, and
       // what the row ends up holding is what the application asked for either way.
@@ -654,10 +661,15 @@ function duplicateDelivery(device: number): WorldCommand {
     // changed during the sync, traffic no transport ever saw.
     const alreadySent = world.trace.pushed.length;
     await target.client.syncWith(inProcessTransport(world.server), target.schemaHash);
-    const stillPending = new Set(target.client.outbox.map(opIdentity));
+    // Narrowed to what the relay took, because re-delivering an accepted op is the whole
+    // question. Absence from the outbox does not answer it. §5.8 makes `_weft_dirty` an outbox
+    // entry or a quarantine entry, so a transaction the relay set aside has left the outbox too,
+    // and replaying one here would put work on the relay that the client is holding back for a
+    // person to decide about (§9.14).
+    const accepted = new Set(world.trace.accepted.map(opIdentity));
     const delivered = world.trace.pushed
       .slice(alreadySent)
-      .filter((op) => op.kind === "set" && !stillPending.has(opIdentity(op)))
+      .filter((op) => op.kind === "set" && accepted.has(opIdentity(op)))
       .map((op) => ({ ...op }));
     if (delivered.length === 0) return;
 

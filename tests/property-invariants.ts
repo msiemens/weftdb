@@ -158,9 +158,9 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
           continue;
         }
         assert.equal(
-          world.trace.written.has(writeKey(op.tableName, op.rowId, op.field)),
+          world.trace.written.has(`${parseHlc(op.hlc).deviceId}\0${writeKey(op.tableName, op.rowId, op.field)}`),
           true,
-          `pushed unwritten field ${op.tableName}.${op.field}`,
+          `${parseHlc(op.hlc).deviceId} pushed unwritten field ${op.tableName}.${op.field}`,
         );
       }
     },
@@ -313,6 +313,21 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
       // complete. The relay sends the retained fields back on the next pull, so this is read in
       // the window before the restore has drained, where a resync that sets the transaction aside
       // can hold a row for the rest of a history.
+      //
+      // A key the device holds neither live nor tombstoned has left it, taking the tombstone that
+      // carried the values with it (§5.5). The next life of that key opens from what the relay
+      // hands back, so a restore into it is owed nothing the ended life held.
+      const clients = new Map(
+        [...world.devices, world.neighbour].map((device) => [String(device.client.deviceId), device.client]),
+      );
+      for (const trackingKey of world.trace.liveFields.keys()) {
+        const split = trackingKey.indexOf("\0");
+        const client = clients.get(trackingKey.slice(0, split));
+        const key = trackingKey.slice(split + 1);
+        if (client !== undefined && !client.rows.has(key) && !client.tombstones.has(key)) {
+          world.trace.liveFields.delete(trackingKey);
+        }
+      }
       for (const device of [...world.devices, world.neighbour]) {
         for (const [key, row] of device.client.rows) {
           const { tableName: table, rowId: id } = parseLocalKey(key);
