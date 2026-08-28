@@ -76,11 +76,6 @@ test("§4.1 a client survives a save and hydrate cycle", async () => {
       assert.deepEqual(localState(hydrated), localState(client), "rows did not survive the round trip");
       assert.deepEqual(hydrated.outbox, client.outbox, "the outbox did not survive the round trip");
       assert.deepEqual(hydrated.quarantine, client.quarantine, "quarantine did not survive the round trip");
-      assert.deepEqual(
-        [...hydrated.tombstones.keys()].sort(),
-        [...client.tombstones.keys()].sort(),
-        "tombstones were lost",
-      );
       assert.equal(hydrated.lastServerSeq, client.lastServerSeq, "the sync cursor was lost");
     }),
     { numRuns: Math.min(SCENARIO_RUNS, 40) },
@@ -90,7 +85,11 @@ test("§4.1 a client survives a save and hydrate cycle", async () => {
 test("§8.2 a life started after a hydrate begins above the revision the store carried", async () => {
   // A client hydrated out of a store has seen no life of any key, so the revision on the row it
   // loads is the only record of how far that key had gone. A life started at 1 under it is handed
-  // the identity cache's entry from before the delete, and that cache outlives the client (§8.2).
+  // the identity cache's entry from the life before, and that cache outlives the client (§8.2).
+  //
+  // A purge and a fresh create, because that is the one way a key gets a second life. A delete
+  // leaves the row in `rows` behind its liveness register (§5.9), so a restore carries the same
+  // row's revision forward and starts no new life to get wrong.
   using database = temporaryDatabase();
   const store = new SqliteClientStore(database.executor, propertySchema);
   await store.installSchema();
@@ -120,8 +119,23 @@ test("§8.2 a life started after a hydrate begins above the revision the store c
 
   const hydrated = await store.hydrate(client.scopeId, client.deviceId);
   assert.equal(hydrated.rows.get(key)?.internals._weft_rev, carried, "the revision did not survive the hydrate");
-  await hydrated.delete(TASKS, id, txnId("delete"));
-  await hydrated.restore(
+  // The row's unsent work goes first, so the snapshot below purges it instead of quarantining it,
+  // which is the state a device reaches by falling below the tombstone floor (§1.5).
+  for (const op of [...hydrated.quarantine, ...hydrated.outbox]) {
+    if (op.kind === "create") await hydrated.discardQuarantinedTxn(op.txnId);
+  }
+  hydrated.outbox.splice(0, hydrated.outbox.length);
+  hydrated.quarantine.splice(0, hydrated.quarantine.length);
+  await hydrated.applySnapshot({
+    serverSeq: 0,
+    epoch: "epoch-0",
+    tombstoneFloorSeq: 0,
+    fields: [],
+    rows: [],
+  });
+  assert.equal(hydrated.rows.has(key), false, "the snapshot left a row the scope does not hold");
+
+  await hydrated.create(
     TASKS,
     id,
     {
@@ -132,7 +146,7 @@ test("§8.2 a life started after a hydrate begins above the revision the store c
       [CONSUMED_AT]: 0,
       [AUTO_DELETE_DAYS]: 30,
     },
-    txnId("restore"),
+    txnId("remade"),
   );
 
   assert.equal(
@@ -323,6 +337,7 @@ function localState(client: import("weftdb/client").WeftClient): readonly string
         fields,
         firstSyncedAt: row.internals._weft_first_synced_at,
         dirty: row.internals._weft_dirty,
+        deletedHlc: row.internals.deletedHlc,
         hlc: [...row.internals.hlc.entries()].sort(([left], [right]) => left.localeCompare(right)),
         diff3Base: [...row.internals.diff3Base.entries()].sort(([left], [right]) => left.localeCompare(right)),
       });

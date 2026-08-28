@@ -531,11 +531,11 @@ function reviveTask(device: number, row: number, title: string): WorldCommand {
 }
 
 /**
- * Purges a row from a device and makes the id again. `reviveTask` reaches the other way a key gets
- * a second life, where a tombstone survives the delete and §5.9 has the relay keep the field values
- * through it. Here the id leaves with no tombstone behind it, so nothing links the two lives, and
- * `RowIdentityCache` keeps its entry for the key across both (§8.2). A default run of the generated
- * histories reached this at 1 seed in 6 without the command.
+ * Purges a row from a device and makes the id again, which is the one way a key gets a second life.
+ * A delete leaves the row in place behind its liveness register (§5.9), so the revision goes on
+ * from where it was and `reviveTask` starts no new life. Here the id leaves `rows` outright,
+ * nothing links the two lives, and `RowIdentityCache` keeps its entry for the key across both
+ * (§8.2). A default run of the generated histories reached this at 1 seed in 6 without the command.
  */
 function remakeTask(device: number, row: number, title: string, days: number): WorldCommand {
   return command(`remake(d${device}, r${row})`, async (model, world) => {
@@ -1068,10 +1068,9 @@ function syncFingerprint(world: PropertyWorld): string {
 export type LocalRowState = "live" | "tombstoned" | "absent";
 
 export function localState(client: WeftClient, table: TableName, row: RowId): LocalRowState {
-  const key = localKey(table, row);
-  if (client.rows.has(key)) return "live";
-  if (client.tombstones.has(key)) return "tombstoned";
-  return "absent";
+  const held = client.rows.get(localKey(table, row));
+  if (held === undefined) return "absent";
+  return held.internals.deletedHlc === null ? "live" : "tombstoned";
 }
 
 export function localKey(table: TableName, row: RowId): string {
@@ -1095,7 +1094,6 @@ export function settledRowKeys(world: PropertyWorld): readonly string[] {
   const keys = new Set<string>();
   for (const device of world.devices) {
     for (const key of device.client.rows.keys()) keys.add(key);
-    for (const key of device.client.tombstones.keys()) keys.add(key);
   }
   return [...keys]
     .filter((key) => {
@@ -1107,7 +1105,9 @@ export function settledRowKeys(world: PropertyWorld): readonly string[] {
 
 export function rowFingerprint(device: PropertyDevice, key: string): string {
   const local = device.client.rows.get(key);
-  if (local === undefined) return "gone";
+  // A deleted row keeps its fields (§5.9), and `serverRowFingerprintsByKey` fingerprints only the
+  // rows the relay says are live, so the two agree on "gone" for a row either of them has buried.
+  if (local === undefined || local.internals.deletedHlc !== null) return "gone";
   return JSON.stringify([...local.fields.entries()].sort(([left], [right]) => left.localeCompare(right)));
 }
 

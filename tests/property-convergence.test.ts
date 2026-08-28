@@ -271,19 +271,28 @@ function freshClient(world: PropertyWorld): WeftClient {
 
 /** The same local writes on top of either sync path, standing in for an undrained outbox. */
 async function replayOutbox(client: WeftClient, value: string): Promise<void> {
-  const target = [...client.rows.keys()].filter((key) => key.startsWith(`${TASKS}\0`)).sort()[0];
+  // A deleted row keeps its key in `rows` (§5.9) and refuses a write like an absent one, so the
+  // replay has to name a live row for the two sync paths to be given the same writes.
+  const target = [...client.rows.entries()]
+    .filter(([key, row]) => key.startsWith(`${TASKS}\0`) && row.internals.deletedHlc === null)
+    .map(([key]) => key)
+    .sort()[0];
   if (target === undefined) return;
   await client.update(TASKS, target.slice(`${TASKS}\0`.length) as RowId, { [TITLE]: value }, txnId("replayed"));
 }
 
 function clientState(client: WeftClient): readonly string[] {
-  return [
-    ...[...client.rows.entries()].map(
+  // The liveness register is part of the converged state, not a second structure beside it (§5.9),
+  // so two devices that agree on every field and disagree about whether the row is gone are not
+  // converged and this has to say so.
+  return [...client.rows.entries()]
+    .map(
       ([key, row]) =>
-        `row:${key}:${JSON.stringify([...row.fields.entries()].sort(([left], [right]) => left.localeCompare(right)))}`,
-    ),
-    ...[...client.tombstones.keys()].map((key) => `tombstone:${key}`),
-  ].sort();
+        `row:${key}:${row.internals.deletedHlc === null ? "live" : "deleted"}:${JSON.stringify(
+          [...row.fields.entries()].sort(([left], [right]) => left.localeCompare(right)),
+        )}`,
+    )
+    .sort();
 }
 
 function taskValues(label: string): Record<string, string> {

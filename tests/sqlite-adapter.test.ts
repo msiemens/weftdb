@@ -190,9 +190,15 @@ test("client SQLite hydrate only restores state for the requested scope", async 
           "outbox ops from another scope were hydrated into this client",
         );
         assert.deepEqual(
-          [...new Set([...hydrated.tombstones.values()].map((record) => record.scopeId))],
+          [
+            ...new Set(
+              [...hydrated.rows.values()]
+                .filter((record) => record.internals.deletedHlc !== null)
+                .map((record) => record.scopeId),
+            ),
+          ],
           [scopeId(targetScope)],
-          "tombstones from another scope were hydrated into this client",
+          "deleted rows from another scope were hydrated into this client",
         );
         assert.deepEqual(
           [...new Set(hydrated.quarantine.map((op) => op.scopeId))],
@@ -228,8 +234,7 @@ test("client SQLite hydrate filters framework tables for the requested scope", a
       txnId(`create-${scope}`),
     );
     // Remove the row state so this assertion isolates framework tables, because outbox,
-    // quarantine, tombstones and sync_state must still be scoped even when no domain rows are
-    // involved.
+    // quarantine and sync_state must still be scoped even when no domain rows are involved.
     client.rows.clear();
     client.drainTouchedRows();
     await store.save(client);
@@ -290,8 +295,8 @@ test("client SQLite hydrate preserves a deleted row's diff3 ancestor", async () 
   await client.syncWith(inProcessTransport(server), schemaHash(schema));
   await client.delete(tasks, row, txnId("delete"));
 
-  // A delete leaves the relay holding the row's field values (§5.9), so the ancestor has to come
-  // back with the tombstone or the first prose edit after a restore claims one the relay never had.
+  // A delete leaves the relay holding the row's field values (§5.9), so the ancestor has to survive
+  // the reload or the first prose edit after a restore claims one the relay never had.
   const hydrated = await new SqliteClientStore(db.executor, schema).hydrate(
     scopeId("ancestor-scope"),
     deviceId("device"),
@@ -318,9 +323,9 @@ test("client SQLite hydrate preserves the fields a deleted row is holding for it
   await client.syncWith(inProcessTransport(server), schemaHash(schema));
   await client.delete(tasks, row, txnId("delete"));
 
-  // §9.23c has a restored row come back with every field it had at deletion. The relay is holding
-  // them (§5.9) and the device is not, so the tombstone carries them across a reload, and a restore
-  // that has to write the row through before its next pull has something to write.
+  // §9.23c has a restored row come back with every field it had at deletion. The delete moves the
+  // liveness register and leaves the row's columns alone (§5.9), so the values are in the file, and
+  // a restore that has to write the row through before its next pull has something to write.
   const hydrated = await new SqliteClientStore(db.executor, schema).hydrate(
     scopeId("fields-scope"),
     deviceId("device"),
@@ -329,7 +334,7 @@ test("client SQLite hydrate preserves the fields a deleted row is holding for it
   assert.deepEqual(
     [...(hydrated.getRow(tasks, row)?.fields.keys() ?? [])].sort(),
     ["created", "id", "notes", "scope_id", "title"],
-    "a reload left the tombstone unable to bring its row back whole",
+    "a reload left the deleted row unable to come back whole",
   );
 });
 

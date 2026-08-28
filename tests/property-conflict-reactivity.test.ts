@@ -187,7 +187,10 @@ test("§9.37 removing the markers by hand clears the conflict with no residue", 
 test("§9.38 a change re-runs every registered statement, whatever it reads", async () => {
   const query = reactiveSqlQuery({
     tableName: TASKS,
-    query: { sql: `select id from tasks where scope_id = ?`, parameters: [propertyScope] },
+    query: {
+      sql: `select id from tasks where scope_id = ? and _weft_deleted_hlc is null`,
+      parameters: [propertyScope],
+    },
   });
   await fc.assert(
     fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 20 }), async (changes) => {
@@ -336,8 +339,9 @@ test("§8.2 an id purged and made again does not walk back onto a revision it ha
   assertCacheAgrees(cache, client, key, "the cache disagreed before the purge");
 
   // The snapshot does not name the row, so every transaction queued for it is set aside, and
-  // discarding the one that made it takes the row and leaves no tombstone (§5.5). That is the id
-  // going absent with nothing linking the life before to the one a create opens next.
+  // discarding the one that made it takes the row out of `rows` altogether (§5.5). That is the id
+  // going absent with nothing linking the life before to the one a create opens next, which a
+  // delete does not do: it leaves the row in place behind its liveness register (§5.9).
   await client.applySnapshot(world.server.snapshot(world.scopeId));
   await client.discardQuarantinedTxn(txnId("open"));
   assert.equal(client.rows.has(key), false, "discarding the create left its row on the device");
@@ -473,6 +477,7 @@ function localRow(id: RowId, fields: readonly (readonly [FieldName, WireValue])[
       _weft_first_synced_at: null,
       _weft_rev: 1,
       _weft_dirty: 0,
+      deletedHlc: null,
       hlc: new Map(),
       diff3Base: new Map(),
     },

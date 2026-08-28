@@ -101,11 +101,6 @@ test("everything a device holds is everything its database holds", async () => {
 
       const hydrated = await store.hydrate(source.scopeId, source.deviceId);
       assert.deepEqual(rowsOf(hydrated), rowsOf(source), "the stored rows are not the rows the device holds");
-      assert.deepEqual(
-        [...hydrated.tombstones.keys()].sort(),
-        [...source.tombstones.keys()].sort(),
-        "the stored tombstones are not the ones the device holds",
-      );
       assert.deepEqual(hydrated.outbox, source.outbox, "the stored outbox is not the one the device holds");
     }),
     { numRuns: Math.min(SCENARIO_RUNS, 40) },
@@ -115,8 +110,11 @@ test("everything a device holds is everything its database holds", async () => {
 /** Edits made after the store is attached, so every one of them takes the incremental path. */
 const REPLAY: readonly ((client: WeftClient) => Promise<void>)[] = [
   async (client) => {
-    // A task, because that is the collection with a title to edit.
-    const key = [...client.rows.keys()].find((candidate) => candidate.startsWith(`${TASKS}\0`));
+    // A task, because that is the collection with a title to edit, and a live one, because a
+    // deleted row keeps its key in `rows` (§5.9) and refuses a write like an absent one.
+    const key = [...client.rows.entries()].find(
+      ([candidate, row]) => candidate.startsWith(`${TASKS}\0`) && row.internals.deletedHlc === null,
+    )?.[0];
     const row = key?.split("\0")[1];
     if (row === undefined) return;
     await client.update(TASKS, rowId(row), { [TITLE]: "edited after attach" }, txnId("replay-edit"));
@@ -153,6 +151,7 @@ function rowsOf(client: WeftClient): readonly string[] {
         diff3Base: [...row.internals.diff3Base.entries()].sort(),
         dirty: row.internals._weft_dirty,
         firstSyncedAt: row.internals._weft_first_synced_at,
+        deletedHlc: row.internals.deletedHlc,
       }),
     )
     .sort();

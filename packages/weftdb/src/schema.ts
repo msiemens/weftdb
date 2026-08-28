@@ -483,7 +483,7 @@ function sqlIdentity(name: string): string {
 }
 
 /** The tables the client DDL creates whatever the schema says, alongside every collection. */
-const FRAMEWORK_TABLES: ReadonlySet<string> = new Set(["outbox", "outbox_quarantine", "tombstones", "sync_state"]);
+const FRAMEWORK_TABLES: ReadonlySet<string> = new Set(["outbox", "outbox_quarantine", "sync_state"]);
 
 /**
  * Every name a schema hands SQLite, held to what SQLite can tell apart.

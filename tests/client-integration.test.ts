@@ -30,7 +30,12 @@ test("a Kysely builder reaches a reactive query as the statement it compiled to"
     tableName: tableName("tasks"),
     query: db.selectFrom("tasks").select("id").where("scope_id", "=", "scope-1").where("done", "=", false),
   });
-  assert.equal(query.compiled.sql, 'select "id" from "tasks" where "scope_id" = ? and "done" = ?');
+  // The liveness filter is the caller's statement plus one clause the caller never wrote (§5.9),
+  // ANDed last so `limit` and `offset` count what survived it.
+  assert.equal(
+    query.compiled.sql,
+    'select "id" from "tasks" where "scope_id" = ? and "done" = ? and "tasks"."_weft_deleted_hlc" is null',
+  );
   assert.deepEqual(query.compiled.parameters, ["scope-1", false]);
   assert.equal(query.cacheKey, queryCacheKey(query.compiled));
 });

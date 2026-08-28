@@ -32,8 +32,7 @@ namespaces and scopes differ stay distinct however those strings are written.
 
 The worker holds one `WeftClient` per namespace and scope, each with the sync session that keeps it
 in touch with the relay. Every read a client makes is filtered by scope, so a client that read the
-whole file would load another scope's rows, outbox, and tombstones, and push them on its next
-flush.
+whole file would load another scope's rows and outbox, and push them on its next flush.
 
 The database itself is SQLite compiled to WebAssembly over `IDBMirrorVFS`, which holds an open
 database in memory and mirrors it into IndexedDB. Storage reached that way is asynchronous, and

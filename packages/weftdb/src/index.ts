@@ -140,7 +140,6 @@ export type {
   SocketTransport,
   SocketTransportOptions,
   StorageLike,
-  Tombstone,
   TypedQueryKey,
   WebSocketFactory,
   WeftDatabase,

@@ -19,7 +19,7 @@ The table below lists what each side stores, grouped by purpose:
 | Typed columns per collection | `id`, `scope_id`, `created`, and the fields the schema declares            | none                                                |
 | Field values                 | one column per field, one row per record                                   | one row per `(scope_id, table_name, row_id, field)` |
 | Pending writes               | `outbox`, `outbox_quarantine`                                              | none                                                |
-| Deletion record              | `tombstones` table                                                         | `deleted_hlc` and `register_hlc` columns on `rows`  |
+| Deletion record              | `_weft_deleted_hlc` column                                                 | `deleted_hlc` and `register_hlc` columns on `rows`  |
 | Per-field clock reading      | `_weft_hlc_<field>` column                                                 | `hlc` column on `fields`                            |
 | diff3 ancestor value         | `_weft_base_<field>` column, only where a field is marked `merge: "diff3"` | none                                                |
 | First-seen timestamp         | `_weft_first_synced_at`, copied from the relay                             | `first_seen_at`, source of truth                    |
@@ -51,11 +51,15 @@ is the field's current state.
 
 Tombstones are the one historical record either database retains, and necessarily so: deleting a
 record is a fact that current-state storage on its own cannot express. A row that is missing does
-not say whether it was deleted or never existed. A device deletes by writing a row to
-`tombstones`; the relay deletes by setting `deleted_hlc` on the row's entry in `rows`, without
-removing the row record. The relay keeps a deleted row's field values in place after an ordinary
-delete, so a restore can bring them back, until a separate prune step removes the row and its
+not say whether it was deleted or never existed. Both sides record the deletion on the record
+itself, leaving the record in place. A device sets `_weft_deleted_hlc` on the row in its typed
+table; the relay sets `deleted_hlc` on the row's entry in `rows`. Both keep a deleted row's field
+values, so a restore can bring them back, until a separate prune step removes the row and its
 fields together.
+
+Because a deleted row stays in the table it was queried from, every read filters on the deletion
+column. The query builder adds that predicate to each table a statement reads, so a query written
+against a collection never returns a record that was deleted.
 
 ## Incremental pull and snapshot
 

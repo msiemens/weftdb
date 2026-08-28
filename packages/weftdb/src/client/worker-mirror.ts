@@ -415,6 +415,9 @@ function toLocalRow(row: WireRow): LocalRow {
       // `WireRow.rev`.
       _weft_rev: row.rev,
       _weft_dirty: row.dirty,
+      // A deleted row crosses the port as a removal (`WeftWorkerHost.#moved`), so every row that
+      // reaches this thread is one the register says is live.
+      deletedHlc: null,
       hlc: new Map(),
       diff3Base: new Map(),
     },

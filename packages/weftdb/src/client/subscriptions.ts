@@ -2,6 +2,7 @@ import { fieldName, rowId, tableName, wireText, type FieldName, type RowId, type
 import type { SchemaDefinition } from "weftdb/schema";
 import type { AsyncSqlExecutor, SqlStatement, SqlValue } from "weftdb/shared";
 import { queryCacheKey, type CompiledQuery, type QueryBuilderLike } from "./query.ts";
+import { DELETED_HLC_COLUMN } from "./kysely.ts";
 import type { LocalRow, MaterializedRow } from "./index.ts";
 
 export interface QueryKey {
@@ -86,6 +87,7 @@ export interface ReactiveSqlQueryOptions {
 export function reactiveSqlQuery(options: ReactiveSqlQueryOptions): ReactiveSqlQuery {
   const compiled = "compile" in options.query ? options.query.compile() : options.query;
   assertScoped(compiled);
+  assertLive(compiled);
   return {
     tableName: options.tableName,
     compiled,
@@ -103,6 +105,19 @@ export function reactiveSqlQuery(options: ReactiveSqlQueryOptions): ReactiveSqlQ
 function assertScoped(query: CompiledQuery): void {
   if (!/\bscope_id\b/u.test(query.sql)) {
     throw new Error("a reactive SQL query must constrain scope_id");
+  }
+}
+
+/**
+ * A deleted row keeps its place in the table (§5.9), so a statement that says nothing about the
+ * liveness register matches it and the person is shown a row they deleted. `compileOnlyKysely` puts
+ * the predicate on every statement it compiles; this refuses one that reached here without it,
+ * which is the case `WeftWorkerHost` meets, since it rebuilds a statement out of SQL a page sent
+ * over a port. This is a guard, not a SQL parser.
+ */
+function assertLive(query: CompiledQuery): void {
+  if (!new RegExp(`\\b${DELETED_HLC_COLUMN}\\b`, "u").test(query.sql)) {
+    throw new Error(`a reactive SQL query must constrain ${DELETED_HLC_COLUMN}`);
   }
 }
 
@@ -204,7 +219,9 @@ export class SubscriptionEngine {
       const row = rows.get(`${query.tableName}\0${id}`);
       // A row the statement matched that this client does not hold is dropped rather than
       // reported. The database outlives any one hydrate, and a scope holds only its own rows.
-      if (row !== undefined) nextRows.push(this.#rowCache.materialize(row));
+      // A deleted one is dropped for the reason `rowMatches` drops it: the statement ran against
+      // the file, and the client's own map is where a write that has not reached the file yet is.
+      if (row !== undefined && isLive(row)) nextRows.push(this.#rowCache.materialize(row));
     }
 
     if (cached !== undefined && sameRows(cached.rows, nextRows)) return cached;
@@ -307,7 +324,15 @@ function sameRows(left: readonly MaterializedRow[], right: readonly Materialized
 function rowMatches(row: LocalRow, key: QueryKey): boolean {
   // The table first. Two collections can declare the same field names, and a query that only
   // asks which fields a row carries would return rows from every one of them.
-  return row.tableName === key.tableName && key.fields.every((field) => row.fields.has(field));
+  return isLive(row) && row.tableName === key.tableName && key.fields.every((field) => row.fields.has(field));
+}
+
+/**
+ * Whether a row's liveness register is clear (§5.9). A deleted row keeps its fields and its place
+ * in `rows`, so every read path has to ask, and this is the one that answers for both of them.
+ */
+function isLive(row: LocalRow): boolean {
+  return row.internals.deletedHlc === null;
 }
 
 /**

@@ -12,6 +12,7 @@ import {
   deviceAt,
   disagreements,
   EVENTS,
+  localState,
   NOTES,
   propertySchemaHash,
   quiesce,
@@ -183,7 +184,7 @@ test("a prose edit after a restore rebases against the version the relay kept th
   //
   // A delete leaves every field value in place on the relay (§5.9), so the version this device
   // last synced is still the one the relay compares the next write against once the row is back,
-  // and the tombstone is the only thing that survives the delete to carry it. An edit that claims
+  // and the row's own `_weft_base_notes` is what holds it through the delete. An edit that claims
   // an absent ancestor instead earns `merge_required` against prose the same device wrote, and
   // with the row deleted here again there is nothing left to merge from, so the edit is set aside
   // for good and the relay keeps the text it was typed over.
@@ -612,8 +613,8 @@ test("a restore handed no values at all comes back holding every field the row h
 
 test("a device that has heard its own delete back from the relay still restores the row whole", async () => {
   // A subscribed socket is told about a delete by the same relay that is still answering the push
-  // that carried it, so a row record for a key this device has already tombstoned is routine. The
-  // row is gone from `rows` by then, and rebuilding the tombstone from it captures nothing.
+  // that carried it, so a row record for a key this device has already tombstoned is routine, and
+  // applying it must move the register and leave the fields where they are (§5.9).
   //
   // The generated histories reach this as create, delete, sync, restore, which is what the §9.23c
   // registration first shrank to.
@@ -641,7 +642,7 @@ test("a device that has heard its own delete back from the relay still restores 
   await device.delete(TASKS, row, txnId("delete"));
   // The push drains the delete and the pull behind it hands the same delete back as a row record.
   await device.syncWith(transport(), propertySchemaHash);
-  if (device.tombstones.get(`${TASKS}\0${row}`) === undefined) throw new Error("the delete left no tombstone");
+  if (localState(device, TASKS, row) !== "tombstoned") throw new Error("the delete left the row live");
 
   await device.restore(TASKS, row, { [TITLE]: "brought back" }, txnId("restore"));
 
@@ -652,6 +653,114 @@ test("a device that has heard its own delete back from the relay still restores 
   }
   if (device.getRow(TASKS, row)?.fields.get(NOTES) !== BASE_NOTES) {
     throw new Error("the prose the relay kept through the delete did not come back");
+  }
+
+  await quiesce(world);
+  await assertSettledInvariants(world);
+});
+
+test("discarding the transaction that appended an event row takes the row with it", async () => {
+  // §9.18 protects an event-log row the scope has named. A row this device appended and never had
+  // acknowledged is in no log, and exempting it from the discard leaves the device holding a row
+  // the relay has never had and no sync can take away, which §9.3 has converging.
+  //
+  // The relay refuses a `set` against an append-class row outside its creating transaction (§5.9),
+  // so a second append under the same id is what puts the opening transaction in quarantine.
+  const world = createWorld(1);
+  const device = deviceAt(world, 0).client;
+  const acknowledged = rowId("event-acknowledged");
+  const abandoned = rowId("event-abandoned");
+  const contended = rowId("row-contended");
+  const shared = txnId("one-transaction");
+
+  await device.append(
+    EVENTS,
+    acknowledged,
+    { [fieldName("task_id")]: rowId("row-0"), [STATUS]: "open" },
+    txnId("append-acknowledged"),
+  );
+  await device.syncWith(inProcessTransport(world.server), propertySchemaHash);
+
+  // The scope takes the task id first, so this device's `create` of it comes back `row_exists`.
+  // Rejection's unit is the transaction (§5.5), so the append beside it is set aside too, and the
+  // event row's own id is one the scope has never seen.
+  world.server.push(world.scopeId, [
+    {
+      scopeId: world.scopeId,
+      tableName: TASKS,
+      rowId: contended,
+      kind: "create",
+      hlc: device.clock.next(),
+      txnId: txnId("elsewhere"),
+    },
+    {
+      scopeId: world.scopeId,
+      tableName: TASKS,
+      rowId: contended,
+      kind: "set",
+      field: TITLE,
+      value: "made elsewhere",
+      hlc: device.clock.next(),
+      txnId: txnId("elsewhere"),
+    },
+  ]);
+
+  await device.create(
+    TASKS,
+    contended,
+    {
+      [TITLE]: "made here",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:one",
+      [CONSUMED_AT]: world.now,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    shared,
+  );
+  await device.append(EVENTS, abandoned, { [fieldName("task_id")]: contended, [STATUS]: "open" }, shared);
+  await device.syncWith(inProcessTransport(world.server), propertySchemaHash);
+
+  if (!device.quarantine.some((op) => op.txnId === shared)) {
+    throw new Error("the refused transaction never reached quarantine");
+  }
+  await device.discardQuarantinedTxn(shared);
+
+  if (device.rows.has(`${EVENTS}\0${abandoned}`)) {
+    throw new Error("a discarded append left an event row the scope has never named");
+  }
+  // And the other direction. An acknowledged event row is what §9.18 is for, and no path takes it.
+  if (!device.rows.has(`${EVENTS}\0${acknowledged}`)) throw new Error("an acknowledged event row was removed");
+
+  await quiesce(world);
+  await assertSettledInvariants(world);
+  if (disagreements(world).length !== 0) {
+    throw new Error(`a discarded append left the device disagreeing: ${disagreements(world).join("; ")}`);
+  }
+});
+
+test("a snapshot keeps the event rows the scope has named and sets aside the ones it has not", async () => {
+  // The same exemption one step over. §9.18 is what stops a snapshot omitting an old event row
+  // from removing it, and applying that by collection kind exempts a row this device appended and
+  // never pushed, which the scope has no record of and no later snapshot can settle.
+  const world = createWorld(1);
+  const device = deviceAt(world, 0).client;
+  const named = rowId("event-named");
+  const unsent = rowId("event-unsent");
+  const fields = { [fieldName("task_id")]: rowId("row-0"), [STATUS]: "open" };
+
+  await device.append(EVENTS, named, fields, txnId("append-named"));
+  await device.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  await device.append(EVENTS, unsent, fields, txnId("append-unsent"));
+
+  await device.applySnapshot(world.server.snapshot(world.scopeId));
+
+  // The acknowledged row survives a snapshot that names it, which is what §9.18 protects.
+  if (!device.rows.has(`${EVENTS}\0${named}`)) throw new Error("a snapshot removed an acknowledged event row");
+  // The unsent one is the person's work against a row the scope has never held, so §5.5 has it
+  // surfaced rather than left queued against an absence nothing will resolve.
+  if (!device.quarantine.some((op) => op.rowId === unsent)) {
+    throw new Error("an unsent append against a row the scope never had was left queued");
   }
 
   await quiesce(world);

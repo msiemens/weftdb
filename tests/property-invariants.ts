@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import {
   compareHlc,
+  fieldName,
   parseHlc,
   type FieldName,
   type HlcString,
@@ -24,7 +25,7 @@ import {
   type WeftOp,
   type WireValue,
 } from "weftdb/core";
-import { planRetentionDeletes } from "weftdb/client";
+import { planRetentionDeletes, SubscriptionEngine } from "weftdb/client";
 import {
   at,
   disagreements,
@@ -267,7 +268,8 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
         assert.equal(row.deletedHlc, null, `event row ${row.rowId} was tombstoned`);
       }
       for (const device of world.devices) {
-        for (const key of device.client.tombstones.keys()) {
+        for (const [key, row] of device.client.rows) {
+          if (row.internals.deletedHlc === null) continue;
           assert.notEqual(parseLocalKey(key).tableName, EVENTS, `${device.client.deviceId} tombstoned an event row`);
         }
       }
@@ -289,11 +291,35 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
   },
   {
     id: "§9.21",
-    title: "a live row and a client tombstone never coexist, and server liveness is the register",
+    title: "no query answers with a row whose liveness register is set, and server liveness is the register",
     check: (world) => {
+      // §5.9 keeps a deleted row in the table beside the live ones, so nothing about a query's
+      // subject says the row is gone and only the filter does. This reads every device through the
+      // surfaces an application has: the subscription engine a compiled statement materializes
+      // through, and the client's own row accessors.
+      //
+      // The key names `id` alone, so every row of the collection matches it and a filter that
+      // stopped working is answered for by the first deleted row rather than by whichever one
+      // happens to carry a full complement of fields.
       for (const device of world.devices) {
-        for (const key of device.client.rows.keys()) {
-          assert.equal(device.client.tombstones.has(key), false, `${key} is live and tombstoned at once`);
+        for (const table of [...new Set([...device.client.rows.keys()].map((key) => parseLocalKey(key).tableName))]) {
+          const key = { tableName: table, fields: [fieldName("id")] };
+          const answered = [
+            ...new SubscriptionEngine().getSnapshot(key, device.client.rows.values()).rows,
+            ...device.client.listRows(table),
+          ];
+          for (const row of answered) {
+            assert.equal(
+              device.client.rows.get(localKey(table, row.id))?.internals.deletedHlc ?? null,
+              null,
+              `${device.client.deviceId} answered a query with deleted row ${table}/${row.id}`,
+            );
+          }
+        }
+        for (const [key, row] of device.client.rows) {
+          if (row.internals.deletedHlc === null) continue;
+          const { tableName: table, rowId: id } = parseLocalKey(key);
+          assert.equal(device.client.getRow(table, id), undefined, `${key} is deleted and still readable`);
         }
       }
       for (const row of world.server.snapshot(world.scopeId).rows) {
@@ -324,9 +350,10 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
         const split = trackingKey.indexOf("\0");
         const client = clients.get(trackingKey.slice(0, split));
         const key = trackingKey.slice(split + 1);
-        if (client !== undefined && !client.rows.has(key) && !client.tombstones.has(key)) {
-          world.trace.liveFields.delete(trackingKey);
-        }
+        // Absence from `rows` is the whole test now that a deleted row stays there behind its
+        // liveness register (§5.9). A key leaves only on a purge or a discarded creation, which are
+        // the two ways a life ends owing the next one nothing.
+        if (client !== undefined && !client.rows.has(key)) world.trace.liveFields.delete(trackingKey);
       }
       for (const device of [...world.devices, world.neighbour]) {
         for (const [key, row] of device.client.rows) {
@@ -492,10 +519,9 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
     title: "a row's revision never runs backwards under a key, across every life of that key",
     check: (world) => {
       // `RowIdentityCache` keys a frozen row on `(table, id)` and its revision, and keeps the entry
-      // after the row leaves, so §8.2 binds the key across every life of it. A delete and a restore,
-      // or a purge and a create, hand the key to a new row. A revision that started over there lands
-      // back on a number the key already spent, and a subscriber holding that number is handed the
-      // row from before the delete.
+      // after the row leaves, so §8.2 binds the key across every life of it. A purge and a create
+      // hand the key to a new row. A revision that started over there lands back on a number the key
+      // already spent, and a subscriber holding that number is handed the row from the life before.
       for (const device of [...world.devices, world.neighbour]) {
         for (const [key, row] of device.client.rows) {
           const trackingKey = `${device.client.deviceId}\0${key}`;
@@ -547,13 +573,6 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
       for (const device of [...world.devices, world.neighbour]) {
         for (const row of device.client.rows.values()) {
           assert.equal(row.scopeId, device.client.scopeId, `a foreign row reached ${device.client.deviceId}`);
-        }
-        for (const tombstone of device.client.tombstones.values()) {
-          assert.equal(
-            tombstone.scopeId,
-            device.client.scopeId,
-            `a foreign tombstone reached ${device.client.deviceId}`,
-          );
         }
       }
     },

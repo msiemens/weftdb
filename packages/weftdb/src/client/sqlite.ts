@@ -26,14 +26,7 @@ import {
 import { generateClientAddMissingColumnDdl, generateClientDdl } from "weftdb/codegen";
 import type { FieldDefinition, SchemaDefinition } from "weftdb/schema";
 import { splitSql } from "../sql.ts";
-import {
-  WeftClient,
-  type LocalRow,
-  type LocalRowInternals,
-  type OutboxOp,
-  type QuarantinedOp,
-  type Tombstone,
-} from "./index.ts";
+import { WeftClient, type LocalRow, type LocalRowInternals, type OutboxOp, type QuarantinedOp } from "./index.ts";
 
 export class SqliteClientStore {
   readonly executor: AsyncSqlExecutor;
@@ -80,8 +73,8 @@ export class SqliteClientStore {
   /**
    * The client for one scope, out of a database that may hold several. Every read is filtered by
    * it. One origin holds one database, a person can be signed into more than one scope from it,
-   * and a hydrate that read the lot would load another scope's rows, another scope's unsent
-   * outbox and another scope's tombstones into this client, and push them on the next flush.
+   * and a hydrate that read the lot would load another scope's rows and another scope's unsent
+   * outbox into this client, and push them on the next flush.
    */
   async hydrate(scopeIdValue: ScopeId, deviceIdValue: import("weftdb/core").DeviceId): Promise<WeftClient> {
     await this.ensureSchema();
@@ -93,9 +86,6 @@ export class SqliteClientStore {
     }
     client.outbox.push(...(await this.loadOutbox(scopeIdValue)));
     client.quarantine.push(...(await this.loadQuarantine(scopeIdValue)));
-    for (const tombstone of await this.loadTombstones(scopeIdValue)) {
-      client.tombstones.set(localKey(tombstone.tableName, tombstone.rowId), tombstone);
-    }
     const syncState = await this.executor.get(syncStateStatement(scopeIdValue));
     if (syncState !== undefined) {
       client.lastServerSeq = syncState.lastServerSeq;
@@ -116,10 +106,10 @@ export class SqliteClientStore {
   }
 
   /**
-   * Writes the client through. Rows and tombstones are written per row that changed, because
-   * this runs on every keystroke and rewriting the dataset would make one edit cost the size of
-   * the list. The outbox and quarantine are rewritten whole. They hold unsent work, so their
-   * size is what a device has yet to push rather than what it has ever written.
+   * Writes the client through. Rows are written per row that changed, because this runs on every
+   * keystroke and rewriting the dataset would make one edit cost the size of the list. The outbox
+   * and quarantine are rewritten whole. They hold unsent work, so their size is what a device has
+   * yet to push rather than what it has ever written.
    */
   async save(client: WeftClient): Promise<void> {
     await this.ensureSchema();
@@ -172,26 +162,20 @@ ON CONFLICT(scope_id) DO UPDATE SET
   private async saveChangedRows(tx: AsyncSqlTransaction, client: WeftClient, keys: readonly string[]): Promise<void> {
     for (const key of keys) {
       const { tableName: tableNameValue, rowId: rowIdValue } = parseLocalKey(key);
-      // A key is either a live row, a tombstone, or neither; clearing both first means one path
-      // covers a write, a delete, a restore and a prune alike.
+      // Cleared first, so one path covers a write, a delete, a restore and a purge alike. A
+      // deleted row is written back like any other; what a key no longer in `rows` names is a row
+      // the device has stopped holding at all.
       await tx.run({
         sql: `DELETE FROM ${quoteIdent(tableNameValue)} WHERE scope_id = ? AND id = ?`,
         parameters: [client.scopeId, rowIdValue],
       });
-      await tx.run({
-        sql: "DELETE FROM tombstones WHERE scope_id = ? AND table_name = ? AND row_id = ?",
-        parameters: [client.scopeId, tableNameValue, rowIdValue],
-      });
       const row = client.rows.get(key);
       if (row !== undefined) await this.saveRow(tx, tableNameValue, row);
-      const tombstone = client.tombstones.get(key);
-      if (tombstone !== undefined) await this.saveTombstone(tx, tombstone);
     }
   }
 
   /** The first save against a database this store has not established agreement with. */
   private async saveEveryRow(tx: AsyncSqlTransaction, client: WeftClient): Promise<void> {
-    await tx.run({ sql: "DELETE FROM tombstones WHERE scope_id = ?", parameters: [client.scopeId] });
     for (const tableNameValue of Object.keys(this.schema.collections).map(tableName)) {
       await tx.run({
         sql: `DELETE FROM ${quoteIdent(tableNameValue)} WHERE scope_id = ?`,
@@ -201,7 +185,6 @@ ON CONFLICT(scope_id) DO UPDATE SET
     for (const [key, row] of client.rows) {
       await this.saveRow(tx, parseLocalKey(key).tableName, row);
     }
-    for (const tombstone of client.tombstones.values()) await this.saveTombstone(tx, tombstone);
   }
 
   private async loadRows(
@@ -239,6 +222,7 @@ ON CONFLICT(scope_id) DO UPDATE SET
       ["_weft_first_synced_at", row.internals._weft_first_synced_at],
       ["_weft_rev", row.internals._weft_rev],
       ["_weft_dirty", row.internals._weft_dirty],
+      ["_weft_deleted_hlc", row.internals.deletedHlc],
       // A column holds one NULL for two different facts: a field written as null, and a field
       // never written at all. They are not the same (the first mirrors a field record the
       // scope holds and the second mirrors the absence of one), and losing the difference on
@@ -271,14 +255,6 @@ VALUES (${entries.map(() => "?").join(", ")})`,
     });
   }
 
-  private async loadTombstones(scopeIdValue: ScopeId): Promise<readonly Tombstone[]> {
-    return this.executor.all({
-      sql: "SELECT scope_id, table_name, row_id, hlc, server_seq, fields, diff3_base FROM tombstones WHERE scope_id = ?",
-      parameters: [scopeIdValue],
-      decode: decodeTombstone,
-    });
-  }
-
   private async clearFrameworkTables(tx: AsyncSqlTransaction, scopeIdValue: ScopeId): Promise<void> {
     for (const table of ["outbox", "outbox_quarantine", "sync_state"]) {
       await tx.run({ sql: `DELETE FROM ${table} WHERE scope_id = ?`, parameters: [scopeIdValue] });
@@ -303,22 +279,6 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         op.reason,
         op.serverValue === undefined ? null : encodeWireValue(op.serverValue),
         op.rowIdentity,
-      ],
-    });
-  }
-
-  private async saveTombstone(tx: AsyncSqlTransaction, tombstone: Tombstone): Promise<void> {
-    await tx.run({
-      sql: `INSERT INTO tombstones (scope_id, table_name, row_id, hlc, server_seq, fields, diff3_base)
-VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      parameters: [
-        tombstone.scopeId,
-        tombstone.tableName,
-        tombstone.rowId,
-        tombstone.hlc,
-        tombstone.serverSeq,
-        encodeFieldMap(tombstone.fields),
-        encodeFieldMap(tombstone.diff3Base),
       ],
     });
   }
@@ -402,10 +362,14 @@ function decodeLocalRow(
     const rawHlc = row[`_weft_hlc_${field}`];
     if (typeof rawHlc === "string") hlc.set(field, rawHlc as HlcString);
   }
+  const deletedHlc = nullableString(column(row, "_weft_deleted_hlc"));
   const internals: LocalRowInternals = {
     _weft_first_synced_at: nullableNumber(column(row, "_weft_first_synced_at")),
     _weft_rev: requiredNumber(column(row, "_weft_rev")),
     _weft_dirty: requiredNumber(column(row, "_weft_dirty")),
+    // A row whose register holds something that is not a stamp would read as live, and the row a
+    // person deleted would be back on screen after a reload.
+    deletedHlc: deletedHlc !== null && isHlcString(deletedHlc) ? deletedHlc : null,
     hlc,
     diff3Base,
   };
@@ -455,35 +419,6 @@ function decodeQuarantineOp(row: SqlRow): QuarantinedOp {
     rowIdentity: nullableNumber(column(row, "row_identity")),
     ...(serverValue === null ? {} : { serverValue: decodeWireValue(serverValue) }),
   };
-}
-
-function decodeTombstone(row: SqlRow): Tombstone {
-  return {
-    scopeId: scopeId(requiredString(column(row, "scope_id"))),
-    tableName: tableName(requiredString(column(row, "table_name"))),
-    rowId: rowId(requiredString(column(row, "row_id"))),
-    hlc: requiredString(column(row, "hlc")) as HlcString,
-    serverSeq: requiredNumber(column(row, "server_seq")),
-    fields: decodeFieldMap(column(row, "fields")),
-    diff3Base: decodeFieldMap(column(row, "diff3_base")),
-  };
-}
-
-/**
- * What a deleted row was holding, as one column each for its values and its diff3 ancestors, because
- * `tombstones` is one table for every collection and has no per-field column to put either in.
- */
-function encodeFieldMap(base: ReadonlyMap<FieldName, WireValue>): string | null {
-  return base.size === 0 ? null : JSON.stringify(Object.fromEntries(base));
-}
-
-function decodeFieldMap(raw: SqlValue | undefined): Map<FieldName, WireValue> {
-  if (typeof raw !== "string") return new Map();
-  const parsed: unknown = JSON.parse(raw);
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return new Map();
-  return new Map(
-    Object.entries(parsed as Record<string, WireValue>).map(([field, value]) => [fieldName(field), value]),
-  );
 }
 
 function encodeOutboxParameters(op: OutboxOp): readonly (string | number | null)[] {

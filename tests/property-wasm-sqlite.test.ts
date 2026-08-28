@@ -313,13 +313,13 @@ function state(client: WeftClient): string {
         [...row.internals.diff3Base.entries()].sort(compareKeys),
         row.internals._weft_first_synced_at,
         row.internals._weft_dirty,
+        row.internals.deletedHlc,
       ])
       .sort(compareKeys),
     // Key order is an artifact of how an op was built, and the two stores build theirs from
     // different column orders.
     outbox: client.outbox.map(canonical),
     quarantine: client.quarantine.map(canonical),
-    tombstones: [...client.tombstones.entries()].sort(compareKeys),
     lastServerSeq: client.lastServerSeq,
   });
 }

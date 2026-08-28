@@ -480,8 +480,8 @@ test("names SQLite folds together are refused where the schema declares them", a
     /collection "Outbox" collides with the framework's own outbox table/u,
   );
   assert.throws(
-    () => defineSchema({ tombstones: S.collection({ title: S.string() }) }),
-    /collection "tombstones" collides with the framework's own tombstones table/u,
+    () => defineSchema({ SYNC_state: S.collection({ title: S.string() }) }),
+    /collection "SYNC_state" collides with the framework's own sync_state table/u,
   );
 
   // The fold stops where SQLite's does. `Ä` and `ä` are two columns to the database, and a rule

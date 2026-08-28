@@ -305,6 +305,7 @@ tasks
   _weft_first_synced_at  INTEGER   -- mirror of server first_seen_at; nullable
   _weft_rev              INTEGER NOT NULL DEFAULT 0
   _weft_dirty            INTEGER NOT NULL DEFAULT 0
+  _weft_deleted_hlc      TEXT      -- mirror of server deleted_hlc. NULL = live (§5.9)
 ```
 
 Nested records are **flattened into merge-addressable leaf columns** and reassembled at the
@@ -325,9 +326,6 @@ outbox(seq INTEGER PK AUTOINCREMENT, scope_id, table_name, row_id,
 
 outbox_quarantine(… same shape …, rejected_at, reason, server_value)
 
-tombstones(scope_id, table_name, row_id, hlc, server_seq, diff3_base,
-           PRIMARY KEY (scope_id, table_name, row_id))
-
 sync_state(scope_id PK, last_server_seq, schema_hash, schema_version,
            device_id, hlc_last, resync_required)
 ```
@@ -338,11 +336,18 @@ hydrate: without the first, the next edit after a reload can carry a stamp below
 the outbox; without the second, a restart resumes pulling incrementally from a point the relay
 has already purged.
 
-`tombstones.diff3_base` carries what the row's `_weft_base_*` columns held when it went, as one
-JSON column because the table serves every collection. A delete leaves field values in place on the
-relay (§5.9), so a restore takes those ancestors back onto the row, and the first prose edit after
-it is compared against the version the relay is still holding (§5.4). Claiming an absent ancestor
-there earns a `merge_required` against the device's own last-synced text.
+**A client delete writes `_weft_deleted_hlc` and touches nothing else on the row**, mirroring what
+the relay does (§5.9). The field values, the `_weft_base_*` ancestors and `_weft_rev` stay where
+they are, so a restore is the register moving back and needs nothing carried anywhere. A separate
+client tombstone table would be a second copy of all three, and every divergence between it and the
+row was a bug.
+
+Because the row stays in its typed table, **every read has to filter on the register**. Queries are
+built through `compileOnlyKysely`, which adds `<table>._weft_deleted_hlc is null` to each table a
+statement reads, so a query author never writes the predicate and cannot leave it out;
+`reactiveSqlQuery` refuses a compiled statement that arrived without one. `_weft_rev` is what makes
+row identity stable across query re-execution (§8.2), and since a delete no longer takes the key out
+of the row map, a key gets a second life only by being purged and created again.
 
 Every domain table is keyed `(scope_id, id)`. A row id is unique within its scope and nowhere
 else, so one database holding two scopes has two rows legitimately sharing an id.
@@ -384,9 +389,8 @@ advances on value changes, `rows.server_seq` on row-level changes. The two toget
 complete change stream (§5.6). `tombstone_floor_seq` is the highest `server_seq` of any
 tombstoned row that has been hard-purged — a client below it must resync (§1.5).
 
-There is no separate server `tombstones` table: deletion is a row-level register on `rows`
-(§5.9). The client keeps one, because it hard-deletes rows from its typed domain tables and
-needs somewhere to remember that it did.
+There is no `tombstones` table on either side. Deletion is a row-level register (§5.9), held here on
+`rows` and on the client as the `_weft_deleted_hlc` column of the row itself (§4.1).
 
 All primary keys carry `scope_id`, because server storage is multi-scope and row ids are
 only unique within a scope. The client is partitioned per scope and does not strictly need
@@ -621,13 +625,13 @@ purged only at prune (below).
 
 Op kinds are `create | set | delete | restore | append`.
 
-| Op        | Server behaviour                                                                                                                                                                                                                                                                                                    |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create`  | Row must be absent. Inserts `rows`, stamps `first_seen_at` and `class`. `row_exists` if present, live or tombstoned.                                                                                                                                                                                                |
-| `set`     | Row must be present. Applies field-wise by HLC. **Never clears `deleted_hlc`** — writing to a tombstoned row does not restore it. `row_absent` if the row is gone.                                                                                                                                                  |
-| `delete`  | LWW on the register: applies only if `op.hlc > register_hlc`. Sets `deleted_hlc` and `register_hlc`, advances `rows.server_seq`. Fields untouched.                                                                                                                                                                  |
-| `restore` | LWW on the register: applies only if `op.hlc > register_hlc`. Clears `deleted_hlc`, stamps `register_hlc`, advances `rows.server_seq`, and re-stamps the retained fields' `server_seq` so an incrementally-pulling client — which dropped them when the delete arrived — gets the row back whole rather than empty. |
-| `append`  | Creates a row with `class = 'append'`. Never deletable, never restorable (§6).                                                                                                                                                                                                                                      |
+| Op        | Server behaviour                                                                                                                                                                                                                                                                              |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create`  | Row must be absent. Inserts `rows`, stamps `first_seen_at` and `class`. `row_exists` if present, live or tombstoned.                                                                                                                                                                          |
+| `set`     | Row must be present. Applies field-wise by HLC. **Never clears `deleted_hlc`** — writing to a tombstoned row does not restore it. `row_absent` if the row is gone.                                                                                                                            |
+| `delete`  | LWW on the register: applies only if `op.hlc > register_hlc`. Sets `deleted_hlc` and `register_hlc`, advances `rows.server_seq`. Fields untouched.                                                                                                                                            |
+| `restore` | LWW on the register: applies only if `op.hlc > register_hlc`. Clears `deleted_hlc`, stamps `register_hlc`, advances `rows.server_seq`, and re-stamps the retained fields' `server_seq`, which puts them above the cursor of a client that was offline across both the delete and the restore. |
+| `append`  | Creates a row with `class = 'append'`. Never deletable, never restorable (§6).                                                                                                                                                                                                                |
 
 **Append rows still need values**, which the `set` rejection in §5.3 would otherwise forbid.
 The rule is scoped by transaction: `set` ops are accepted against an `append`-class row
@@ -907,12 +911,15 @@ random interleaving of snapshot resync and incremental pull, random rejection in
 15. No child row is ever _visible_ whose parent is tombstoned.
 16. Overriddenness is determined solely by `total_override IS NOT NULL`.
 17. A derived aggregate equals `COALESCE(total_override, SUM(children.amount))`.
-18. `task_status_history` rows are never removed by any path.
+18. A `task_status_history` row the scope has named is removed by no path. One a device appended
+    and never had acknowledged is in no log, and is dropped with the transaction that made it when
+    that transaction is discarded; exempting it would strand a row nothing else holds (§9.3).
 19. Rank ordering is a **total** order under lexicographic `rank`; no two visible rows in a
     scope compare equal.
 20. `_weft_base_notes` never appears in any outbox entry or push payload.
-21. Client-side, a live typed row and a client tombstone never coexist for the same
-    `(scope_id, table, id)`. Server-side, liveness is exactly `deleted_hlc IS NULL`.
+21. No query answers with a row whose liveness register is set. A deleted row keeps its place in
+    its typed table, so nothing about a query's subject says it is gone and only the filter does.
+    Server-side, liveness is exactly `deleted_hlc IS NULL`.
 22. A dirty row deleted remotely appears in quarantine, never dropped.
 23. A row created by an `append` op never accepts a `set` or `delete`, from any client.
     23a. A `set` op never clears `deleted_hlc`: no sequence of field writes resurrects a row.

@@ -117,10 +117,14 @@ async function check(universe: Universe, history: readonly Action[]): Promise<vo
   for (const client of universe.clients) {
     for (const row of ROWS) {
       const key = localKey(TASKS, row);
+      const held = client.rows.get(key);
+      if (held === undefined) continue;
+      // §9.21. A deleted row keeps its place in `rows` and is answered for by the register alone,
+      // so a read path that returns one is showing a row the person deleted.
       assert.equal(
-        client.rows.has(key) && client.tombstones.has(key),
-        false,
-        `${trail()}: live row and tombstone coexist for ${row}`,
+        client.getRow(TASKS, row) !== undefined,
+        held.internals.deletedHlc === null,
+        `${trail()}: a read disagreed with the liveness register for ${row}`,
       );
     }
     for (const [key, row] of client.rows) {
@@ -292,7 +296,7 @@ type RowView = { readonly liveness: "absent" | "tomb" } | { readonly liveness: "
 function clientRowView(client: WeftClient, row: RowId): RowView {
   const materialized = client.getRow(TASKS, row);
   if (materialized !== undefined) return { liveness: "live", title: wireText(materialized.fields.get(TITLE) ?? "") };
-  return { liveness: client.tombstones.has(localKey(TASKS, row)) ? "tomb" : "absent" };
+  return { liveness: client.rows.has(localKey(TASKS, row)) ? "tomb" : "absent" };
 }
 
 function serverRowView(snapshot: Snapshot, row: RowId): RowView {

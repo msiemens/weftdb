@@ -15,10 +15,12 @@ import { MessageChannel } from "node:worker_threads";
 import { test } from "vitest";
 import { deviceId, fieldName, rowId, scopeId, tableName, txnId } from "weftdb/core";
 import {
+  executorRowSelect,
   serveWeftWorker,
   WeftClient,
   WeftClientMirror,
   WorkerPortTransport,
+  type ReactiveSqlQuery,
   type WeftWorkerHost,
   type MutationTarget,
   type WorkerMessage,
@@ -29,7 +31,7 @@ import { asyncSqlExecutor, type AsyncSqlExecutor } from "weftdb/shared";
 import { schemaHash } from "weftdb/schema";
 import { openSqliteExecutor } from "weftdb/server/node-sqlite";
 import { schema } from "weftdb-demo-todo/schema";
-import { todoEventsMutators, todosMutators } from "weftdb-demo-todo/bindings";
+import { todoEventsMutators, todosMutators, todosSqlQuery } from "weftdb-demo-todo/bindings";
 import { PortEndpoint } from "./multitab-fixtures.ts";
 
 const SCOPE = scopeId("scope-1");
@@ -87,10 +89,16 @@ test("§8.7 a generated update and delete move the same row in both places", asy
   assert.equal((await bridge.stored("todos", "todo-1"))?.["done"], 1);
 
   // A delete crosses back as a removed key, so a mirror that only applied `rows` would keep
-  // rendering a row the worker and the database have both dropped.
+  // rendering a row the page can no longer show.
   await todos.delete("todo-1");
   await bridge.settle(() => !bridge.mirror.rows.has("todos\0todo-1"));
-  assert.equal(await bridge.stored("todos", "todo-1"), undefined, "the row survived a generated delete in SQLite");
+  // The row stays in the file with its values and its register set (§5.9), which is what a restore
+  // brings back. What says it is gone is the register, so that is what is read here, and a
+  // statement compiled through the generated bindings answers with nothing.
+  const buried = await bridge.stored("todos", "todo-1");
+  assert.equal(typeof buried?.["_weft_deleted_hlc"], "string", "a generated delete left the row live in SQLite");
+  assert.equal(buried?.["title"], "alpha prime", "the delete destroyed the values a restore needs");
+  assert.deepEqual(await bridge.ids(todosSqlQuery("scope-1")), [], "a compiled query answered with a deleted row");
 });
 
 test("§8.7 an event log's generated create appends rather than opening a mutable row", async () => {
@@ -201,6 +209,11 @@ class Bridge {
       parameters: [SCOPE, id],
       decode: (row) => ({ ...row }),
     });
+  }
+
+  /** The ids a generated statement matches, run against the file the worker writes. */
+  async ids(query: ReactiveSqlQuery): Promise<readonly string[]> {
+    return executorRowSelect(this.#executor)(query);
   }
 
   /**

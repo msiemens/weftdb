@@ -42,6 +42,14 @@ function values(input: Record<string, WireValue>): Record<FieldName, WireValue> 
   return input;
 }
 
+/** The keys whose liveness register is set (§5.9), which is where a delete leaves a row. */
+function deletedKeys(client: WeftClient): readonly string[] {
+  return [...client.rows.entries()]
+    .filter(([, row]) => row.internals.deletedHlc !== null)
+    .map(([key]) => key)
+    .sort();
+}
+
 async function seedRow(target: WeftClient, id: string, title: string, notes = "line one\nline two"): Promise<void> {
   await target.create(
     TODOS,
@@ -329,8 +337,8 @@ test("a session over the socket lands where the same session over HTTP does", as
             "the two transports disagree about which rows exist",
           );
           assert.deepEqual(
-            [...overSocket.tombstones.keys()].sort(),
-            [...overHttp.tombstones.keys()].sort(),
+            deletedKeys(overSocket),
+            deletedKeys(overHttp),
             "the two transports disagree about what was deleted",
           );
         } finally {

@@ -18,9 +18,13 @@ number forward. It never touches the field values stored for that row. This is w
 complete: if a delete purged fields immediately, a device that reconnects and pushes one changed
 field would bring the row back holding only that field.
 
+A device deletes the same way, by setting `_weft_deleted_hlc` on the row in its typed table and
+leaving the field values in place. The row stops appearing in reads, because every query filters on
+that column, and a restore brings it back holding what it held.
+
 When a device pulls a row that was deleted elsewhere, delete wins outright if the device has no
-unsent edits to that row: the local copy is dropped and replaced with a tombstone, a record that
-the row was deleted rather than merely absent. If the device does have unsent edits to that row,
+unsent edits to that row. The local copy is tombstoned, which records that the row was deleted
+rather than merely absent. If the device does have unsent edits to that row,
 they are moved to [quarantine](/guides/handling-conflicts/) instead of being discarded; that guide
 covers what the interface offers for a quarantined edit.
 

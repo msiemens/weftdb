@@ -30,6 +30,9 @@ export function planRetentionDeletes(
     const tableNameValue = tableNameText as TableName;
     for (const [key, row] of client.rows) {
       if (!key.startsWith(`${tableNameText}\0`)) continue;
+      // A deleted row keeps its place in `rows` (§5.9), and naming one here would have the sweep
+      // push a second `delete` for a row the scope has already carried one out on.
+      if (row.internals.deletedHlc !== null) continue;
       const firstSyncedAt = row.internals._weft_first_synced_at;
       if (firstSyncedAt === null) continue;
       const anchorMs = Math.max(toEpochMs(row.fields.get(retentionAnchor as FieldName)), firstSyncedAt);

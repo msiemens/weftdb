@@ -55,6 +55,7 @@ export function generateClientAddMissingColumnDdl(
   addColumn("_weft_first_synced_at", `${quoteIdent("_weft_first_synced_at")} INTEGER`);
   addColumn("_weft_rev", `${quoteIdent("_weft_rev")} INTEGER NOT NULL DEFAULT 0`);
   addColumn("_weft_dirty", `${quoteIdent("_weft_dirty")} INTEGER NOT NULL DEFAULT 0`);
+  addColumn("_weft_deleted_hlc", `${quoteIdent("_weft_deleted_hlc")} TEXT`);
   addColumn("_weft_null_fields", `${quoteIdent("_weft_null_fields")} TEXT`);
   return statements;
 }
@@ -158,16 +159,6 @@ export function generateClientDdl(schema: SchemaDefinition): string {
   server_value TEXT,
   row_identity INTEGER
 );`,
-    `CREATE TABLE IF NOT EXISTS tombstones (
-  scope_id TEXT NOT NULL,
-  table_name TEXT NOT NULL,
-  row_id TEXT NOT NULL,
-  hlc TEXT NOT NULL,
-  server_seq INTEGER NOT NULL,
-  fields TEXT,
-  diff3_base TEXT,
-  PRIMARY KEY (scope_id, table_name, row_id)
-);`,
     `CREATE TABLE IF NOT EXISTS sync_state (
   scope_id TEXT PRIMARY KEY,
   last_server_seq INTEGER NOT NULL DEFAULT 0,
@@ -245,6 +236,10 @@ ${[
   "  _weft_first_synced_at INTEGER",
   "  _weft_rev INTEGER NOT NULL DEFAULT 0",
   "  _weft_dirty INTEGER NOT NULL DEFAULT 0",
+  // The liveness register (§5.9). NULL is live, an HLC is the stamp the delete carries. A deleted
+  // row keeps its columns, so the field values, the diff3 ancestors and the revision a restore
+  // needs are still on the row rather than copied somewhere that has to be kept in step.
+  "  _weft_deleted_hlc TEXT",
   // A declared field is stored as its column's own type, so a null field and a field that was
   // never written both read back as SQL NULL. `_weft_null_fields` records which of the two a
   // NULL is, and only the client store reads it, since nothing compiled against the generated

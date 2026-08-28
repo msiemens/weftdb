@@ -554,7 +554,7 @@ export class WeftWorkerHost {
         return client.delete(tableName, rowId, txnId);
       case "restore":
         // A restore names a row and writes no field of its own, so the values the row comes back
-        // holding are the ones its tombstone kept through the delete (§5.9, §9.23c).
+        // holding are the ones the delete left on it (§5.9, §9.23c).
         return client.restore(tableName, rowId, {}, txnId);
     }
   }
@@ -692,10 +692,11 @@ export class WeftWorkerHost {
     const removed: string[] = [];
     for (const key of keys) {
       const row = client.rows.get(key);
-      // A touched key the client no longer holds was deleted, or purged, or superseded by a
-      // tombstone. Either way the page has to be told to drop it, and the key is the only handle
-      // left to name it by.
-      if (row === undefined) removed.push(key);
+      // A touched key the client no longer holds was purged, or belonged to a creation the person
+      // discarded. A key it holds with the liveness register set was deleted (§5.9). The page can
+      // show none of the three, so each crosses as a removal, and the key is the only handle left
+      // to name the first two by.
+      if (row === undefined || row.internals.deletedHlc !== null) removed.push(key);
       else rows.push(toWireRow(row));
     }
     return { rows, removed };

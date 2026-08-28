@@ -279,10 +279,10 @@ test("applyRetentionDeletes deletes exactly the rows the planner returned, and q
   assert.equal(client.getRow(entries, expired), undefined, "the expired row was not deleted locally");
   assert.notEqual(client.getRow(entries, fresh), undefined, "a row that had not expired was deleted");
 
-  // A local delete is a tombstone plus a queued op (§4.1); both are how the caller can tell the
-  // driver did more than plan.
+  // A local delete sets the row's liveness register and queues an op (§5.9); both are how the
+  // caller can tell the driver did more than plan.
   assert.equal(
-    [...client.tombstones.values()].some((tombstone) => tombstone.tableName === entries && tombstone.rowId === expired),
+    client.rows.get(`${entries}\0${expired}`)?.internals.deletedHlc !== null,
     true,
     "the expired row was not tombstoned",
   );

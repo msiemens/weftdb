@@ -181,6 +181,14 @@ function client(device: string): WeftClient {
   return new WeftClient(SCOPE, deviceId(device), schema);
 }
 
+/** The keys whose liveness register is set (§5.9), which is where a delete leaves a row. */
+function deletedKeys(target: WeftClient): readonly string[] {
+  return [...target.rows.entries()]
+    .filter(([, row]) => row.internals.deletedHlc !== null)
+    .map(([key]) => key)
+    .sort();
+}
+
 /** Resolves on the next wake-up, so a test never sleeps waiting for one. */
 function nextWake(): {
   readonly promise: Promise<ScopeAdvanced | undefined>;
@@ -539,8 +547,8 @@ test("the socket transport ends where the HTTP one does", async (t) => {
   assert.equal(overHttp.outbox.length, 0);
   assert.equal(overSocket.listQuarantine().length, overHttp.listQuarantine().length);
   assert.deepEqual(
-    [...overSocket.tombstones.keys()].sort(),
-    [...overHttp.tombstones.keys()].sort(),
+    deletedKeys(overSocket),
+    deletedKeys(overHttp),
     "the two transports disagree about what was deleted",
   );
   assert.deepEqual(

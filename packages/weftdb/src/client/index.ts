@@ -57,6 +57,12 @@ export interface LocalRowInternals {
   _weft_first_synced_at: number | null;
   _weft_rev: number;
   _weft_dirty: number;
+  /**
+   * The row-level liveness register (§5.9). Null is live, an HLC is the stamp of the delete that
+   * holds it. A delete sets it and leaves everything else on the row alone, which is what makes a
+   * restore complete: the field values, the diff3 ancestors and the revision are where they were.
+   */
+  deletedHlc: HlcString | null;
   hlc: Map<FieldName, HlcString>;
   /**
    * The relay's copy of each diff3 field as this device last saw it, which is what a write authored
@@ -79,35 +85,6 @@ export interface LocalRow {
   created: string;
   fields: Map<FieldName, WireValue>;
   internals: LocalRowInternals;
-}
-
-export interface Tombstone {
-  scopeId: ScopeId;
-  tableName: TableName;
-  rowId: RowId;
-  hlc: HlcString;
-  serverSeq: number;
-  /**
-   * Every field value the row held when it went. A delete leaves them in place on the relay
-   * (§5.9), and the client hard-deletes the row from its typed table (§4.2), so this is the only
-   * thing carrying them on this device. `restore` lays the values it is handed over these, which
-   * is what makes a restored row come back with every field it had at deletion (§9.23c).
-   *
-   * A row rebuilt from a restore's own values alone holds those and the base fields. The generated
-   * DDL declares a non-nullable field `NOT NULL`, so persisting one fails the constraint, and
-   * `SqliteClientStore.save` writes rows, outbox, quarantine and `sync_state` in one transaction,
-   * which rolls the lot back together.
-   */
-  fields: Map<FieldName, WireValue>;
-  /**
-   * The diff3 ancestors the row held when it went. A delete leaves every field value in place on
-   * the relay (§5.9), so the version this device last synced is still the version the next write
-   * to a restored row will be compared against, and the tombstone is the only thing that survives
-   * the delete to carry it. Without it a restore starts from no ancestor at all, and the first
-   * prose edit after it claims `stableHash(null)` against a value the relay is still holding
-   * (§5.4).
-   */
-  diff3Base: Map<FieldName, WireValue>;
 }
 
 /**
@@ -151,8 +128,12 @@ export class WeftClient {
   readonly scopeId: ScopeId;
   readonly deviceId: DeviceId;
   readonly schema: SchemaDefinition;
+  /**
+   * Every row this device holds, deleted or not. Deletion is a register on the row (§5.9), so a
+   * deleted row stays here with everything it was holding, and `internals.deletedHlc` is what says
+   * it is gone. A key leaves only where the row itself has (a purge, or a discarded creation).
+   */
   readonly rows = new Map<string, LocalRow>();
-  readonly tombstones = new Map<string, Tombstone>();
   readonly outbox: OutboxOp[] = [];
   readonly outboxAttempts = new Map<string, number>();
   readonly quarantine: QuarantinedOp[] = [];
@@ -229,8 +210,9 @@ export class WeftClient {
     txnId: TxnId,
   ): Promise<void> {
     const key = localKey(tableName, rowId);
-    if (this.rows.has(key) || this.tombstones.has(key))
-      throw new Error(`local row already exists: ${tableName}/${rowId}`);
+    // A deleted row is still here, and the relay refuses a `create` against a row it holds
+    // whether that row is live or tombstoned (§5.9), so both answer the same way.
+    if (this.rows.has(key)) throw new Error(`local row already exists: ${tableName}/${rowId}`);
     const created = new Date(this.now()).toISOString();
     const row: LocalRow = {
       id: rowId,
@@ -311,21 +293,18 @@ export class WeftClient {
     // the op anyway; refusing locally keeps the event log intact instead of removing a row
     // the push can never take back.
     this.rejectAppendClassLifecycle(tableName, "deleted");
+    const key = localKey(tableName, rowId);
+    const row = this.requireRow(tableName, rowId);
     const hlc = this.clock.next();
-    const row = this.rows.get(localKey(tableName, rowId));
-    this.retireRev(localKey(tableName, rowId));
-    this.rows.delete(localKey(tableName, rowId));
-    this.touch(localKey(tableName, rowId));
-    this.tombstones.set(localKey(tableName, rowId), {
-      scopeId: this.scopeId,
-      tableName,
-      rowId,
-      hlc,
-      serverSeq: this.lastServerSeq,
-      fields: new Map(row?.fields ?? []),
-      diff3Base: new Map(row?.internals.diff3Base ?? []),
-    });
+    // The register, and nothing else. §5.9 has a delete leave every field value in place, and the
+    // row is where this device holds them, so a restore has them without anything having carried
+    // them anywhere (§9.23c).
+    row.internals.deletedHlc = hlc;
+    this.bumpRev(key, row);
+    this.touch(key);
     this.pushOutbox({ scopeId: this.scopeId, tableName, rowId, kind: "delete", hlc, txnId });
+    // The row is still here to carry the flag, and the delete is unsent work against it (§9.25).
+    this.recomputeDirty(tableName, rowId);
     await this.persist();
   }
 
@@ -337,54 +316,36 @@ export class WeftClient {
   ): Promise<void> {
     this.rejectAppendClassLifecycle(tableName, "restored");
     const key = localKey(tableName, rowId);
-    const tombstone = this.tombstones.get(key);
-    // The row the relay is holding kept the `created` it was inserted with, and a write to a base
-    // field of a row the relay already has is refused (§9.24), so the tombstone's copy is the one
-    // value this row can carry.
-    const created = wireText(values[CREATED] ?? tombstone?.fields.get(CREATED) ?? new Date(this.now()).toISOString());
-    this.tombstones.delete(key);
-    this.touch(key);
-    const row: LocalRow = {
-      id: rowId,
-      scopeId: this.scopeId,
-      tableName,
-      created,
-      // What the row held at deletion, under what this restore was handed. The relay kept every
-      // field value through the delete (§5.9) and sends none of them back until the next pull, so
-      // rebuilding from `values` alone is what leaves a restored row holding a subset (§9.23c).
-      fields: new Map([...(tombstone?.fields ?? []), ...typedEntries(values)]),
-      // The relay kept this row's field values through the delete (§5.9), so the ancestor the
-      // tombstone carried is still the version it will compare the next prose edit against.
-      internals: { ...emptyInternals(this.beginRev(key), 1), diff3Base: new Map(tombstone?.diff3Base ?? []) },
-    };
-    this.rows.set(key, row);
-    this.pushOutbox(this.rowOp(tableName, rowId, "restore", txnId));
-    // Base fields go into the row for the same reason they do on a create. A query selecting
-    // them cannot match a row that lacks them, so without this a restored row is invisible to
-    // the application until it has been pushed and pulled back. They do not go onto the wire,
-    // because the row still exists on the server, which refuses a write to any of them.
-    for (const [field, value] of [
-      [fieldName("id"), rowId],
-      [fieldName("scope_id"), this.scopeId],
-      [CREATED, created],
-    ] as const) {
-      row.fields.set(field, value);
-    }
+    const row = this.requireBuriedRow(tableName, rowId);
+    row.internals.deletedHlc = null;
     for (const [field, value] of typedEntries(values)) {
       if (BASE_FIELDS.has(field)) continue;
+      row.fields.set(field, value);
       this.pushOutbox(this.setOp(tableName, rowId, field, value, txnId));
     }
+    this.bumpRev(key, row);
+    this.touch(key);
+    this.pushOutbox(this.rowOp(tableName, rowId, "restore", txnId));
+    this.recomputeDirty(tableName, rowId);
     await this.persist();
   }
 
   getRow(tableName: TableName, rowId: RowId): MaterializedRow | undefined {
     const row = this.rows.get(localKey(tableName, rowId));
-    return row ? materializeRow(row) : undefined;
+    return row !== undefined && isLive(row) ? materializeRow(row) : undefined;
   }
 
   listRows(tableName: TableName): MaterializedRow[] {
     const prefix = `${tableName}\0`;
-    return [...this.rows.entries()].filter(([key]) => key.startsWith(prefix)).map(([, row]) => materializeRow(row));
+    return [...this.rows.entries()]
+      .filter(([key, row]) => key.startsWith(prefix) && isLive(row))
+      .map(([, row]) => materializeRow(row));
+  }
+
+  /** Whether this device holds the row and its liveness register is clear (§5.9). */
+  isRowLive(tableName: TableName, rowId: RowId): boolean {
+    const row = this.rows.get(localKey(tableName, rowId));
+    return row !== undefined && isLive(row);
   }
 
   isRowDirty(tableName: TableName, rowId: RowId): boolean {
@@ -403,13 +364,13 @@ export class WeftClient {
     const discarded = this.quarantine.filter((op) => op.txnId === txnId);
     if (discarded.length === 0) return;
     this.quarantine.splice(0, this.quarantine.length, ...this.quarantine.filter((op) => op.txnId !== txnId));
-    // A row a discarded transaction made goes with it. It is on the device because this
-    // transaction put it there, so leaving it shows the person work they have just discarded,
-    // and a later write of theirs that is still set aside keeps the row dirty, which is what
-    // stops a snapshot from taking it away (§5.7). An event-log row is exempt from every delete
-    // branch (§9.18), so an `append` leaves its row where it is.
+    // A row a discarded transaction made goes with it, whichever kind of op opened it. It is on
+    // the device because this transaction put it there, so leaving it shows the person work they
+    // have just discarded, and a later write of theirs that is still set aside keeps the row
+    // dirty, which is what stops a snapshot from taking it away (§5.7).
     for (const op of discarded) {
-      if (op.kind !== "create" && op.kind !== "restore") continue;
+      if (op.kind !== "create" && op.kind !== "append" && op.kind !== "restore") continue;
+      if (this.isNamedEventRow(op.tableName, op.rowId)) continue;
       this.retireRev(localKey(op.tableName, op.rowId));
       this.rows.delete(localKey(op.tableName, op.rowId));
       this.touch(localKey(op.tableName, op.rowId));
@@ -616,7 +577,7 @@ export class WeftClient {
     const present = new Set(snapshot.rows.map((row) => localKey(row.tableName, row.rowId)));
     for (const key of [...this.rows.keys()]) {
       const { tableName, rowId } = parseLocalKey(key);
-      if (!present.has(key) && !this.isEventLog(tableName)) {
+      if (!present.has(key) && !this.isNamedEventRow(tableName, rowId)) {
         if (this.isDirty(tableName, rowId)) this.quarantineDirtyRow(tableName, rowId, "row_absent");
         else {
           this.retireRev(key);
@@ -639,12 +600,32 @@ export class WeftClient {
   private applyBatch(batch: PullBatch): void {
     for (const row of batch.rows) {
       const key = localKey(row.tableName, row.rowId);
-      const local = this.rows.get(key);
-      // A device hears about its own delete from the relay it pushed to, so a row record can
-      // arrive for a key this device has already tombstoned. The row has left `rows` by then, and
-      // the tombstone is what holds the field values and the diff3 ancestors the delete captured.
-      // A live row and a tombstone never coexist (§9.21), so at most one of these two answers.
-      const buried = this.tombstones.get(key);
+      // The row this record is about, materialized where the scope names one this device has never
+      // held. Its fields follow in the same batch: a create stamps them at the sequence the row
+      // record carries, and a snapshot holds every field of every row it names, tombstoned ones
+      // included (§9.23e).
+      let local = this.rows.get(key);
+      if (local === undefined) {
+        local = {
+          id: row.rowId,
+          scopeId: row.scopeId,
+          tableName: row.tableName,
+          created: "",
+          fields: new Map<FieldName, WireValue>(),
+          internals: {
+            // A row this device still has unsent work for is dirty from the moment it is
+            // materialized. The flag cannot be left for the fields to derive, because
+            // `applyField` recomputes it only for the fields it actually applies, and it skips
+            // exactly the ones that have a queued write of their own. A row brought back by
+            // the scope while every one of its fields is shadowed locally would otherwise
+            // land clean (§9.25).
+            ...emptyInternals(this.beginRev(key), this.isDirty(row.tableName, row.rowId) ? 1 : 0),
+            _weft_first_synced_at: row.firstSeenAt,
+          },
+        };
+        this.rows.set(key, local);
+        this.touch(key);
+      }
       if (row.deletedHlc) {
         this.clock.observe(row.deletedHlc);
         // A queued delete for a row the scope also reports deleted is agreement rather than
@@ -654,51 +635,31 @@ export class WeftClient {
         // about its own delete before the push that made it has drained.
         this.dropQueued(row.tableName, row.rowId, (queued) => queued.kind === "delete");
         // Anything else queued for the row (an edit, a restore) genuinely disagrees with the
-        // delete, and is surfaced instead of discarded. The row goes either way. The delete is
-        // what the scope says happened, and a row left live would be visible on this device
+        // delete, and is surfaced instead of discarded. The register moves either way. The delete
+        // is what the scope says happened, and a row left live would be visible on this device
         // alone.
         if (this.isDirty(row.tableName, row.rowId)) this.quarantineDirtyRow(row.tableName, row.rowId, "row_absent");
-        this.retireRev(key);
-        this.rows.delete(key);
-        this.touch(key);
-        this.tombstones.set(key, {
-          scopeId: row.scopeId,
-          tableName: row.tableName,
-          rowId: row.rowId,
-          hlc: row.deletedHlc,
-          serverSeq: row.serverSeq,
-          fields: new Map(local?.fields ?? buried?.fields ?? []),
-          diff3Base: new Map(local?.internals.diff3Base ?? buried?.diff3Base ?? []),
-        });
       } else {
-        // A live row record is the only protocol event that can clear a local tombstone.
-        this.tombstones.delete(key);
-        this.touch(key);
         this.adoptRowIdentity(row.tableName, row.rowId, row.firstSeenAt);
-        if (local) {
-          // The server's value is authoritative here, because a purged id brought back by a
-          // later `create` is a new row with a new `first_seen_at`, and a device holding the
-          // old one would expire it on a different day (§7).
-          local.internals._weft_first_synced_at = row.firstSeenAt;
-        } else {
-          this.rows.set(key, {
-            id: row.rowId,
-            scopeId: row.scopeId,
-            tableName: row.tableName,
-            created: "",
-            fields: new Map<FieldName, WireValue>(),
-            internals: {
-              // A row this device still has unsent work for is dirty from the moment it is
-              // materialized. The flag cannot be left for the fields to derive, because
-              // `applyField` recomputes it only for the fields it actually applies, and it skips
-              // exactly the ones that have a queued write of their own. A row brought back by
-              // the scope while every one of its fields is shadowed locally would otherwise
-              // land clean (§9.25).
-              ...emptyInternals(this.beginRev(key), this.isDirty(row.tableName, row.rowId) ? 1 : 0),
-              _weft_first_synced_at: row.firstSeenAt,
-            },
-          });
-        }
+      }
+      // The scope's register, adopted whichever way it reads. The relay resolves delete against
+      // restore by HLC on the one register (§5.9), so what it holds is the answer and this device
+      // does not compare stamps of its own against it.
+      //
+      // The revision moves only where the register did. A pull names every row whose sequence
+      // advanced, and bumping regardless would hand a subscriber a fresh object for every row in
+      // the batch, which §8.2 has the revision exist to avoid.
+      if (local.internals.deletedHlc !== row.deletedHlc) {
+        local.internals.deletedHlc = row.deletedHlc;
+        this.bumpRev(key, local);
+        this.touch(key);
+      }
+      // The server's value is authoritative, because a purged id brought back by a later `create`
+      // is a new row with a new `first_seen_at`, and a device holding the old one would expire it
+      // on a different day (§7).
+      if (local.internals._weft_first_synced_at !== row.firstSeenAt) {
+        local.internals._weft_first_synced_at = row.firstSeenAt;
+        this.touch(key);
       }
     }
     for (const field of batch.fields) {
@@ -714,8 +675,9 @@ export class WeftClient {
     this.clock.observe(field.hlc);
 
     const key = localKey(field.tableName, field.rowId);
-    // Tombstoned rows retain fields on the server; applying them locally would resurrect.
-    if (this.tombstones.has(key)) return;
+    // A field record for a deleted row is applied like any other. Liveness is a register on its own
+    // axis (§5.9), so a value landing on a tombstoned row moves the field and leaves the row gone,
+    // and no comparison between a field's stamp and the register is ever needed.
     const row = this.rows.get(key) ?? {
       id: field.rowId,
       scopeId: this.scopeId,
@@ -1163,9 +1125,21 @@ export class WeftClient {
     }
   }
 
+  /**
+   * The row a write is addressed to. A deleted row is refused like an absent one: it is still in
+   * `rows` to carry its values across a restore (§5.9), and an application that can no longer see
+   * it has nothing to write to. Both are the case `WeftMissingRowError` names.
+   */
   private requireRow(tableName: TableName, rowId: RowId): LocalRow {
     const row = this.rows.get(localKey(tableName, rowId));
-    if (!row) throw new WeftMissingRowError(tableName, rowId);
+    if (row === undefined || !isLive(row)) throw new WeftMissingRowError(tableName, rowId);
+    return row;
+  }
+
+  /** The row a restore is addressed to, which is one this device is holding deleted (§5.9). */
+  private requireBuriedRow(tableName: TableName, rowId: RowId): LocalRow {
+    const row = this.rows.get(localKey(tableName, rowId));
+    if (row === undefined || isLive(row)) throw new WeftMissingRowError(tableName, rowId);
     return row;
   }
 
@@ -1186,8 +1160,9 @@ export class WeftClient {
   }
 
   /**
-   * Called before a row leaves `rows`. A row hydrated out of the store and deleted without being
-   * edited carries the only record of where its life reached, so the ceiling has to read it here.
+   * Called before a row leaves `rows`, which is a purge or a discarded creation rather than a
+   * delete (§5.9). A row hydrated out of the store and purged without being edited carries the only
+   * record of where its life reached, so the ceiling has to read it here.
    */
   private retireRev(key: string): void {
     const row = this.rows.get(key);
@@ -1249,6 +1224,21 @@ export class WeftClient {
   private isEventLog(tableName: TableName): boolean {
     return this.schema.collections[tableName]?.kind === "eventLog";
   }
+
+  /**
+   * Whether §9.18 covers this row. It protects an event-log row the scope has named, which is what
+   * stops a snapshot omitting an old one from taking it away and what makes the log durable.
+   *
+   * A row this device appended and never had acknowledged is in no log the scope holds, and
+   * exempting that one strands it: the device keeps a row nothing else has and no sync can remove,
+   * against §9.3. `_weft_first_synced_at` is server-authoritative (§5.8), so it is what tells the
+   * two apart.
+   */
+  private isNamedEventRow(tableName: TableName, rowId: RowId): boolean {
+    if (!this.isEventLog(tableName)) return false;
+    const row = this.rows.get(localKey(tableName, rowId));
+    return row !== undefined && row.internals._weft_first_synced_at !== null;
+  }
 }
 
 /** Rebase and re-stamp each get three tries; the fourth pass exists to notice they failed. */
@@ -1293,9 +1283,15 @@ function emptyInternals(rev: number, dirty: number): LocalRowInternals {
     _weft_first_synced_at: null,
     _weft_rev: rev,
     _weft_dirty: dirty,
+    deletedHlc: null,
     hlc: new Map<FieldName, HlcString>(),
     diff3Base: new Map<FieldName, WireValue>(),
   };
+}
+
+/** Whether a row's liveness register is clear (§5.9). */
+function isLive(row: LocalRow): boolean {
+  return row.internals.deletedHlc === null;
 }
 
 export type MaterializedRow = {

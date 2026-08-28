@@ -31,17 +31,6 @@ CREATE TABLE IF NOT EXISTS outbox_quarantine (
   row_identity INTEGER
 );
 
-CREATE TABLE IF NOT EXISTS tombstones (
-  scope_id TEXT NOT NULL,
-  table_name TEXT NOT NULL,
-  row_id TEXT NOT NULL,
-  hlc TEXT NOT NULL,
-  server_seq INTEGER NOT NULL,
-  fields TEXT,
-  diff3_base TEXT,
-  PRIMARY KEY (scope_id, table_name, row_id)
-);
-
 CREATE TABLE IF NOT EXISTS sync_state (
   scope_id TEXT PRIMARY KEY,
   last_server_seq INTEGER NOT NULL DEFAULT 0,
@@ -64,6 +53,7 @@ CREATE TABLE IF NOT EXISTS "projects" (
   _weft_first_synced_at INTEGER,
   _weft_rev INTEGER NOT NULL DEFAULT 0,
   _weft_dirty INTEGER NOT NULL DEFAULT 0,
+  _weft_deleted_hlc TEXT,
   _weft_null_fields TEXT,
   PRIMARY KEY (scope_id, id)
 );
@@ -89,6 +79,7 @@ CREATE TABLE IF NOT EXISTS "issues" (
   _weft_first_synced_at INTEGER,
   _weft_rev INTEGER NOT NULL DEFAULT 0,
   _weft_dirty INTEGER NOT NULL DEFAULT 0,
+  _weft_deleted_hlc TEXT,
   _weft_null_fields TEXT,
   PRIMARY KEY (scope_id, id)
 );
@@ -119,6 +110,7 @@ CREATE TABLE IF NOT EXISTS "comments" (
   _weft_first_synced_at INTEGER,
   _weft_rev INTEGER NOT NULL DEFAULT 0,
   _weft_dirty INTEGER NOT NULL DEFAULT 0,
+  _weft_deleted_hlc TEXT,
   _weft_null_fields TEXT,
   PRIMARY KEY (scope_id, id)
 );
