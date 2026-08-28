@@ -348,7 +348,7 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
       }
       for (const device of world.devices) {
         for (const [key, row] of device.client.rows) {
-          if (row.internals.deletedHlc === null) continue;
+          if (row.deletedHlc === null) continue;
           assert.notEqual(parseLocalKey(key).tableName, EVENTS, `${device.client.deviceId} tombstoned an event row`);
         }
       }
@@ -389,14 +389,14 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
           ];
           for (const row of answered) {
             assert.equal(
-              device.client.rows.get(localKey(table, row.id))?.internals.deletedHlc ?? null,
+              device.client.rows.get(localKey(table, row.id))?.deletedHlc ?? null,
               null,
               `${device.client.deviceId} answered a query with deleted row ${table}/${row.id}`,
             );
           }
         }
         for (const [key, row] of device.client.rows) {
-          if (row.internals.deletedHlc === null) continue;
+          if (row.deletedHlc === null) continue;
           const { tableName: table, rowId: id } = parseLocalKey(key);
           assert.equal(device.client.getRow(table, id), undefined, `${key} is deleted and still readable`);
         }
@@ -517,7 +517,7 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
           // Rows still holding outbox or quarantine entries have not synced. A locally
           // created id the server refused as `row_exists` is diverged and never gets stamped.
           if (!known.has(key) || pendingOps(device.client, table, id).length > 0) continue;
-          assert.notEqual(row.internals._weft_first_synced_at, null, `${key} is synced with no first_synced_at`);
+          assert.notEqual(row.relay.firstSeenAt, null, `${key} is synced with no first_synced_at`);
         }
       }
     },
@@ -616,7 +616,7 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
           const quarantinedByField = new Map<FieldName, WireValue[]>();
           for (const op of device.client.quarantine) {
             if (op.kind !== "set" || op.tableName !== table || op.rowId !== id) continue;
-            if (lastQueued.has(op.field) || op.rowIdentity !== row.internals._weft_first_synced_at) continue;
+            if (lastQueued.has(op.field) || op.rowIdentity !== row.relay.firstSeenAt) continue;
             quarantinedByField.set(op.field, [...(quarantinedByField.get(op.field) ?? []), op.value]);
           }
           for (const [field, quarantined] of quarantinedByField) {
@@ -732,7 +732,7 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
           const held = device.client.rows.get(localKey(record.tableName, record.rowId));
           if (held === undefined || device.client.lastServerSeq < record.serverSeq) continue;
           if (pendingOps(device.client, record.tableName, record.rowId).length > 0) continue;
-          const heldLive = held.internals.deletedHlc === null;
+          const heldLive = held.deletedHlc === null;
           assert.equal(
             heldLive,
             record.deletedHlc === null,
@@ -899,7 +899,7 @@ export const SETTLED_INVARIANTS: readonly WorldInvariant[] = [
         for (const [key, row] of device.client.rows) {
           const { tableName: table, rowId: id } = parseLocalKey(key);
           if (!known.has(key) || pendingOps(device.client, table, id).length > 0) continue;
-          assert.notEqual(row.internals._weft_first_synced_at, null, `${key} settled with no first_synced_at`);
+          assert.notEqual(row.relay.firstSeenAt, null, `${key} settled with no first_synced_at`);
         }
       }
     },

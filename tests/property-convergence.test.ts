@@ -288,7 +288,7 @@ async function replayOutbox(client: WeftClient, value: string): Promise<void> {
   // A deleted row keeps its key in `rows` (§5.9) and refuses a write like an absent one, so the
   // replay has to name a live row for the two sync paths to be given the same writes.
   const target = [...client.rows.entries()]
-    .filter(([key, row]) => key.startsWith(`${TASKS}\0`) && row.internals.deletedHlc === null)
+    .filter(([key, row]) => key.startsWith(`${TASKS}\0`) && row.deletedHlc === null)
     .map(([key]) => key)
     .sort()[0];
   if (target === undefined) return;
@@ -302,7 +302,7 @@ function clientState(client: WeftClient): readonly string[] {
   return [...client.rows.entries()]
     .map(
       ([key, row]) =>
-        `row:${key}:${row.internals.deletedHlc === null ? "live" : "deleted"}:${JSON.stringify(
+        `row:${key}:${row.deletedHlc === null ? "live" : "deleted"}:${JSON.stringify(
           [...row.fields.entries()].sort(([left], [right]) => left.localeCompare(right)),
         )}`,
     )

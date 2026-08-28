@@ -1184,7 +1184,7 @@ export type LocalRowState = "live" | "tombstoned" | "absent";
 export function localState(client: WeftClient, table: TableName, row: RowId): LocalRowState {
   const held = client.rows.get(localKey(table, row));
   if (held === undefined) return "absent";
-  return held.internals.deletedHlc === null ? "live" : "tombstoned";
+  return held.deletedHlc === null ? "live" : "tombstoned";
 }
 
 export function localKey(table: TableName, row: RowId): string {
@@ -1221,7 +1221,7 @@ export function rowFingerprint(device: PropertyDevice, key: string): string {
   const local = device.client.rows.get(key);
   // A deleted row keeps its fields (§5.9), and `serverRowFingerprintsByKey` fingerprints only the
   // rows the relay says are live, so the two agree on "gone" for a row either of them has buried.
-  if (local === undefined || local.internals.deletedHlc !== null) return "gone";
+  if (local === undefined || local.deletedHlc !== null) return "gone";
   return JSON.stringify([...local.fields.entries()].sort(([left], [right]) => left.localeCompare(right)));
 }
 

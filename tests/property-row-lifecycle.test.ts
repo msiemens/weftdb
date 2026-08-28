@@ -1001,7 +1001,7 @@ test("§9.R24 purge is anchored on the later of the anchor field and first_synce
         txnId("create"),
       );
       await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
-      const firstSyncedAt = client.rows.get(localKey(TASKS, row))?.internals._weft_first_synced_at ?? 0;
+      const firstSyncedAt = client.rows.get(localKey(TASKS, row))?.relay.firstSeenAt ?? 0;
 
       assert.deepEqual(
         planRetentionDeletes(client, propertySchema, {}, firstSyncedAt + days * DAY_MS - 1),
@@ -1025,13 +1025,11 @@ test("§9.R25b first_synced_at is server-authoritative and identical per row in 
       await owner.create(TASKS, row, taskValues(title), txnId("create"));
       const ack = world.server.push(world.scopeId, [...owner.outbox]);
       assert.equal(ack.ok, true);
-      const stamps = ack.ok ? (ack.acks[0]?.firstSeenAtByRow.filter((entry) => entry.rowId === row) ?? []) : [];
+      const stamps = ack.ok ? (ack.acks[0]?.rows.filter((record) => record.rowId === row) ?? []) : [];
       assert.equal(stamps.length, 1, "one row was stamped more than once in a transaction");
 
       await quiesce(world);
-      const perDevice = world.devices.map(
-        (device) => device.client.rows.get(localKey(TASKS, row))?.internals._weft_first_synced_at,
-      );
+      const perDevice = world.devices.map((device) => device.client.rows.get(localKey(TASKS, row))?.relay.firstSeenAt);
       assert.equal(new Set(perDevice).size, 1, "devices disagree on first_synced_at");
       assert.equal(perDevice[0], stamps[0]?.firstSeenAt, "devices did not take the server value");
     }),
@@ -1063,7 +1061,7 @@ test("§9.R26 purge uses the converged auto_delete_days", async () => {
         assert.equal(new Set(converged).size, 1, "auto_delete_days did not converge");
         const days = Number(converged[0]);
         for (const device of world.devices) {
-          const anchor = device.client.rows.get(localKey(TASKS, row))?.internals._weft_first_synced_at ?? 0;
+          const anchor = device.client.rows.get(localKey(TASKS, row))?.relay.firstSeenAt ?? 0;
           assert.deepEqual(
             planRetentionDeletes(device.client, propertySchema, {}, anchor + days * DAY_MS - 1).map(
               (entry) => entry.rowId,

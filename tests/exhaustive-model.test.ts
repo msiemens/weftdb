@@ -123,7 +123,7 @@ async function check(universe: Universe, history: readonly Action[]): Promise<vo
       // so a read path that returns one is showing a row the person deleted.
       assert.equal(
         client.getRow(TASKS, row) !== undefined,
-        held.internals.deletedHlc === null,
+        held.deletedHlc === null,
         `${trail()}: a read disagreed with the liveness register for ${row}`,
       );
     }

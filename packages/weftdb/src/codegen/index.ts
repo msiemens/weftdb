@@ -50,12 +50,15 @@ export function generateClientAddMissingColumnDdl(
   for (const [name, field] of Object.entries(collection.fields)) {
     addColumn(name, domainColumnDdl(name, field, "alter"));
     addColumn(`_weft_hlc_${name}`, `${quoteIdent(`_weft_hlc_${name}`)} TEXT`);
-    if (field.merge === "diff3") addColumn(`_weft_base_${name}`, `${quoteIdent(`_weft_base_${name}`)} TEXT`);
+    addColumn(`_weft_relay_${name}`, `${quoteIdent(`_weft_relay_${name}`)} TEXT`);
+    addColumn(`_weft_relay_hlc_${name}`, `${quoteIdent(`_weft_relay_hlc_${name}`)} TEXT`);
   }
   addColumn("_weft_first_synced_at", `${quoteIdent("_weft_first_synced_at")} INTEGER`);
   addColumn("_weft_rev", `${quoteIdent("_weft_rev")} INTEGER NOT NULL DEFAULT 0`);
   addColumn("_weft_dirty", `${quoteIdent("_weft_dirty")} INTEGER NOT NULL DEFAULT 0`);
   addColumn("_weft_deleted_hlc", `${quoteIdent("_weft_deleted_hlc")} TEXT`);
+  addColumn("_weft_relay_deleted_hlc", `${quoteIdent("_weft_relay_deleted_hlc")} TEXT`);
+  addColumn("_weft_relay_register_hlc", `${quoteIdent("_weft_relay_register_hlc")} TEXT`);
   addColumn("_weft_server_seq", `${quoteIdent("_weft_server_seq")} INTEGER`);
   addColumn("_weft_null_fields", `${quoteIdent("_weft_null_fields")} TEXT`);
   return statements;
@@ -225,11 +228,15 @@ function generateTableDdl(tableName: string, collection: CollectionDefinition): 
   // The `CHECK` says in the database what the generated union says in the types, so a row
   // written by anything that is not this build still cannot hold a value the schema forbids.
   const columns = fields.map(([name, field]) => `  ${domainColumnDdl(name, field, "create")}`);
-  const internals = fields.flatMap(([name, field]) => {
-    const columns = [`  ${quoteIdent(`_weft_hlc_${name}`)} TEXT`];
-    if (field.merge === "diff3") columns.push(`  ${quoteIdent(`_weft_base_${name}`)} TEXT`);
-    return columns;
-  });
+  // The stamp this device shows for the field, then the relay's copy of the field and of its
+  // stamp. The two part for as long as a write to the field is unsent, and the relay's is what a
+  // `diff3` write claims as its ancestor (§5.4) and what the replay falls back to for every field.
+  // Neither relay column is queryable, so both stay wire-encoded.
+  const internals = fields.flatMap(([name]) => [
+    `  ${quoteIdent(`_weft_hlc_${name}`)} TEXT`,
+    `  ${quoteIdent(`_weft_relay_${name}`)} TEXT`,
+    `  ${quoteIdent(`_weft_relay_hlc_${name}`)} TEXT`,
+  ]);
   return `CREATE TABLE IF NOT EXISTS ${quoteIdent(tableName)} (
 ${[
   ...columns,
@@ -237,10 +244,19 @@ ${[
   "  _weft_first_synced_at INTEGER",
   "  _weft_rev INTEGER NOT NULL DEFAULT 0",
   "  _weft_dirty INTEGER NOT NULL DEFAULT 0",
-  // The liveness register (§5.9). NULL is live, an HLC is the stamp the delete carries. A deleted
-  // row keeps its columns, so the field values, the diff3 ancestors and the revision a restore
-  // needs are still on the row rather than copied somewhere that has to be kept in step.
+  // The liveness register this device shows (§5.9). NULL is live, an HLC is the stamp the delete
+  // carries. A deleted row keeps its columns, so the field values, the relay's copies of them and
+  // the revision a restore needs stay on the row itself and nothing has to be kept in step with a
+  // second place. Every read filters on this column and no other, so it is the one the person sees.
   "  _weft_deleted_hlc TEXT",
+  // The register the relay last reported, which the column above is this device's unsent work
+  // replayed over. The two differ for as long as a delete or a restore sits unsent, and the floor
+  // below speaks to this one, because a tombstone the relay has never been given is not one it has
+  // purged.
+  "  _weft_relay_deleted_hlc TEXT",
+  // The highest stamp the relay's register has taken, from a delete or from a restore. A restore
+  // leaves `_weft_relay_deleted_hlc` null while moving it, so it cannot be read back off that.
+  "  _weft_relay_register_hlc TEXT",
   // The sequence the relay's row record carried when this device last read it. A tombstone at or
   // below the scope's `tombstone_floor_seq` has been purged by the relay, and this is what the
   // client compares to know its own copy can go (§5.9).

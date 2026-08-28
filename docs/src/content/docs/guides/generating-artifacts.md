@@ -41,7 +41,7 @@ it has written, and whether it needs a snapshot resync. The command above writes
 
 | Artifact            | What it holds                                                                                                                                                                                                   |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `client.sql`        | domain columns per collection, `_weft_hlc_<field>` and `_weft_base_<field>` sidecar columns, and the `outbox`, `outbox_quarantine`, `tombstones`, and `sync_state` tables                                       |
+| `client.sql`        | domain columns per collection, `_weft_hlc_<field>`, `_weft_relay_<field>` and `_weft_relay_hlc_<field>` sidecar columns, and the `outbox`, `outbox_quarantine`, `tombstones`, and `sync_state` tables           |
 | `server.sql`        | a `fields` table keyed on `scope_id`, `table_name`, `row_id`, and `field`, plus `rows`, `scope_state`, and `devices`, the same regardless of schema                                                             |
 | `database.d.ts`     | the `Database` interface, one row shape per collection, domain columns only                                                                                                                                     |
 | `mutators.ts`       | a `<Name>Mutation` input interface and a `<Name>Mutators` interface per collection                                                                                                                              |

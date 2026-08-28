@@ -309,11 +309,11 @@ function state(client: WeftClient): string {
         row.scopeId,
         row.created,
         [...row.fields.entries()].sort(compareKeys),
-        [...row.internals.hlc.entries()].sort(compareKeys),
-        [...row.internals.diff3Base.entries()].sort(compareKeys),
-        row.internals._weft_first_synced_at,
+        [...row.hlc.entries()].sort(compareKeys),
+        [...row.relay.fields.entries()].sort(compareKeys),
+        row.relay.firstSeenAt,
         row.internals._weft_dirty,
-        row.internals.deletedHlc,
+        row.deletedHlc,
       ])
       .sort(compareKeys),
     // Key order is an artifact of how an op was built, and the two stores build theirs from

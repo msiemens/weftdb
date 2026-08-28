@@ -407,20 +407,25 @@ function toLocalRow(row: WireRow): LocalRow {
     tableName: toTableName(row.tableName),
     created: row.created,
     fields: new Map(row.fields.map(([name, value]) => [fieldName(name), value] as const)),
+    hlc: new Map(),
+    // A deleted row crosses the port as a removal (`WeftWorkerHost.#moved`), so every row that
+    // reaches this thread is one the register says is live.
+    deletedHlc: null,
+    // The relay's record stays in the worker. It is what the sync session and retention read, and
+    // neither of those runs on this thread.
+    relay: {
+      fields: new Map(),
+      hlc: new Map(),
+      deletedHlc: null,
+      registerHlc: null,
+      serverSeq: null,
+      firstSeenAt: null,
+    },
     internals: {
-      // Per-field HLCs, diff3 ancestors and the first-sync stamp stay in the worker. They are what
-      // the sync session and retention read, and neither of those runs on this thread.
-      _weft_first_synced_at: null,
       // Mirrored exactly. This is the single correctness property the bridge rests on. See
       // `WireRow.rev`.
       _weft_rev: row.rev,
       _weft_dirty: row.dirty,
-      // A deleted row crosses the port as a removal (`WeftWorkerHost.#moved`), so every row that
-      // reaches this thread is one the register says is live.
-      deletedHlc: null,
-      serverSeq: null,
-      hlc: new Map(),
-      diff3Base: new Map(),
     },
   };
 }

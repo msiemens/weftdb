@@ -113,7 +113,7 @@ const REPLAY: readonly ((client: WeftClient) => Promise<void>)[] = [
     // A task, because that is the collection with a title to edit, and a live one, because a
     // deleted row keeps its key in `rows` (§5.9) and refuses a write like an absent one.
     const key = [...client.rows.entries()].find(
-      ([candidate, row]) => candidate.startsWith(`${TASKS}\0`) && row.internals.deletedHlc === null,
+      ([candidate, row]) => candidate.startsWith(`${TASKS}\0`) && row.deletedHlc === null,
     )?.[0];
     const row = key?.split("\0")[1];
     if (row === undefined) return;
@@ -147,11 +147,11 @@ function rowsOf(client: WeftClient): readonly string[] {
         key,
         created: row.created,
         fields: [...row.fields.entries()].sort(),
-        hlc: [...row.internals.hlc.entries()].sort(),
-        diff3Base: [...row.internals.diff3Base.entries()].sort(),
+        hlc: [...row.hlc.entries()].sort(),
+        diff3Base: [...row.relay.fields.entries()].sort(),
         dirty: row.internals._weft_dirty,
-        firstSyncedAt: row.internals._weft_first_synced_at,
-        deletedHlc: row.internals.deletedHlc,
+        firstSyncedAt: row.relay.firstSeenAt,
+        deletedHlc: row.deletedHlc,
       }),
     )
     .sort();

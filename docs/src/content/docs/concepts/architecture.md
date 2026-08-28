@@ -14,15 +14,15 @@ the two compares field values only; it never compares table structure.
 
 The table below lists what each side stores, grouped by purpose:
 
-| Storage                      | Device                                                                     | Relay                                               |
-| ---------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------- |
-| Typed columns per collection | `id`, `scope_id`, `created`, and the fields the schema declares            | none                                                |
-| Field values                 | one column per field, one row per record                                   | one row per `(scope_id, table_name, row_id, field)` |
-| Pending writes               | `outbox`, `outbox_quarantine`                                              | none                                                |
-| Deletion record              | `_weft_deleted_hlc` column                                                 | `deleted_hlc` and `register_hlc` columns on `rows`  |
-| Per-field clock reading      | `_weft_hlc_<field>` column                                                 | `hlc` column on `fields`                            |
-| diff3 ancestor value         | `_weft_base_<field>` column, only where a field is marked `merge: "diff3"` | none                                                |
-| First-seen timestamp         | `_weft_first_synced_at`, copied from the relay                             | `first_seen_at`, source of truth                    |
+| Storage                      | Device                                                          | Relay                                               |
+| ---------------------------- | --------------------------------------------------------------- | --------------------------------------------------- |
+| Typed columns per collection | `id`, `scope_id`, `created`, and the fields the schema declares | none                                                |
+| Field values                 | one column per field, one row per record                        | one row per `(scope_id, table_name, row_id, field)` |
+| Pending writes               | `outbox`, `outbox_quarantine`                                   | none                                                |
+| Deletion record              | `_weft_deleted_hlc` and `_weft_relay_deleted_hlc` columns       | `deleted_hlc` and `register_hlc` columns on `rows`  |
+| Per-field clock reading      | `_weft_hlc_<field>` column                                      | `hlc` column on `fields`                            |
+| Last-synced field value      | `_weft_relay_<field>` column                                    | none                                                |
+| First-seen timestamp         | `_weft_first_synced_at`, copied from the relay                  | `first_seen_at`, source of truth                    |
 
 The relay's `fields` table is keyed by `scope_id`, `table_name`, `row_id`, and `field`, so a value
 is addressed the same way whatever schema, if any, produced it. Deletion and row-lifecycle state
@@ -32,15 +32,17 @@ live in a separate `rows` table, one row per record, keyed by `scope_id`, `table
 ## Device-only columns
 
 Not all of what the device stores travels to the relay. Take a `notes` field on a `todos`
-collection, declared `merge: "diff3"`. The device stores its value in an ordinary `notes` column,
-its clock reading in `_weft_hlc_notes`, and the value it last synced with the relay in
-`_weft_base_notes`. That base value belongs to one device: it is whichever version of `notes` this
-device held at its own last sync. Another device's base can legitimately differ, because the two
-devices did not necessarily sync at the same moment. Sending `_weft_base_notes` to the relay would
-ask a store that holds no history to reconcile bases that only ever meant something on the device
-that recorded them, so it stays there. Two further columns, `_weft_rev` and `_weft_dirty`, exist
-for the same reason. They track when a row last changed and whether it still has unsent writes,
-both facts about this device's own queue rather than about the record.
+collection, declared `merge: "diff3"`. The device stores what it shows in an ordinary `notes`
+column, its clock reading in `_weft_hlc_notes`, and the value the relay last reported in
+`_weft_relay_notes`. The two differ for as long as a write to `notes` sits in the outbox, because
+the column the reader sees carries that write and the relay has not been given it. The relay's copy
+belongs to one device: it is whichever version of `notes` this device held at its own last sync.
+Another device's can legitimately differ, because the two devices did not necessarily sync at the
+same moment. Sending `_weft_relay_notes` to the relay would ask a store that holds no history to
+reconcile values that only ever meant something on the device that recorded them, so it stays
+there. Two further columns, `_weft_rev` and `_weft_dirty`, exist for the same reason. They track
+when a row last changed and whether it still has unsent writes, both facts about this device's own
+queue rather than about the record.
 
 ## Current field state
 

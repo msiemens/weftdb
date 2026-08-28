@@ -282,7 +282,7 @@ test("applyRetentionDeletes deletes exactly the rows the planner returned, and q
   // A local delete sets the row's liveness register and queues an op (§5.9); both are how the
   // caller can tell the driver did more than plan.
   assert.equal(
-    client.rows.get(`${entries}\0${expired}`)?.internals.deletedHlc !== null,
+    client.rows.get(`${entries}\0${expired}`)?.deletedHlc !== null,
     true,
     "the expired row was not tombstoned",
   );

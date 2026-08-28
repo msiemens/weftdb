@@ -21,7 +21,15 @@ import {
   type WeftOp,
   type WireValue,
 } from "weftdb/core";
-import type { FieldRecord, HandshakeRequest, HandshakeResponse, PullBatch, PushAck, Snapshot } from "weftdb/server";
+import type {
+  FieldRecord,
+  HandshakeRequest,
+  HandshakeResponse,
+  PullBatch,
+  PushAck,
+  RowRecord,
+  Snapshot,
+} from "weftdb/server";
 import type { SchemaDefinition } from "weftdb/schema";
 import type { AsyncSyncTransport, PushResult } from "./transport.ts";
 
@@ -53,16 +61,30 @@ export function isMissingRowError(error: unknown): boolean {
   return error instanceof Error && error.name === "WeftMissingRowError";
 }
 
-export interface LocalRowInternals {
-  _weft_first_synced_at: number | null;
-  _weft_rev: number;
-  _weft_dirty: number;
+/**
+ * What the relay last said about a row, and nothing else. Written only where a relay record is
+ * applied (`applyBatch`, `applySnapshot`, `applyAcks`), so it says nothing about any write this
+ * device has queued or had set aside.
+ *
+ * A reader wanting the row the person is looking at wants `LocalRow` itself. Reading the relay's
+ * copy where the visible one was meant is how a device came to set a delete of its own aside as
+ * `row_absent` against a row the scope was holding live (§5.5).
+ */
+export interface RelayRow {
+  fields: Map<FieldName, WireValue>;
+  hlc: Map<FieldName, HlcString>;
   /**
    * The row-level liveness register (§5.9). Null is live, an HLC is the stamp of the delete that
-   * holds it. A delete sets it and leaves everything else on the row alone, which is what makes a
-   * restore complete: the field values, the diff3 ancestors and the revision are where they were.
+   * holds it.
    */
   deletedHlc: HlcString | null;
+  /**
+   * The highest stamp the relay's register has taken, from a delete or from a restore. A register
+   * op this device authors has to outrank it for the relay to carry it out, and the relay carries
+   * out a losing one by doing nothing (§5.9). A restore leaves `deletedHlc` null while moving the
+   * register, so the stamp cannot be read back off `deletedHlc`.
+   */
+  registerHlc: HlcString | null;
   /**
    * The sequence the relay's row record carried when this device last read it, and null for a row
    * the relay has never named. It is what the tombstone floor is compared against to decide the
@@ -70,16 +92,19 @@ export interface LocalRowInternals {
    * about.
    */
   serverSeq: number | null;
-  hlc: Map<FieldName, HlcString>;
-  /**
-   * The relay's copy of each diff3 field as this device last saw it, which is what a write authored
-   * now has to claim as its ancestor for §5.4 to fast-forward it. It follows the relay and says
-   * nothing about any write already queued, each of which carries the version it was authored
-   * against.
-   */
-  diff3Base: Map<FieldName, WireValue>;
+  firstSeenAt: number | null;
 }
 
+export interface LocalRowInternals {
+  _weft_rev: number;
+  _weft_dirty: number;
+}
+
+/**
+ * A row as this device shows it. Every member outside `relay` is the relay's record with this
+ * device's unacknowledged work replayed over it, which is the equivalence §9.5 states, and
+ * `replayRow` is what recomputes them.
+ */
 export interface LocalRow {
   id: RowId;
   scopeId: ScopeId;
@@ -91,6 +116,10 @@ export interface LocalRow {
   tableName: TableName;
   created: string;
   fields: Map<FieldName, WireValue>;
+  hlc: Map<FieldName, HlcString>;
+  /** The liveness register this device shows (§5.9), which every read has to filter on (§4.1). */
+  deletedHlc: HlcString | null;
+  relay: RelayRow;
   internals: LocalRowInternals;
 }
 
@@ -173,8 +202,8 @@ export class WeftClient {
    * key had already used.
    */
   private readonly revCeiling = new Map<string, number>();
-  /** Unsent ops per row, unsent creations per row, and the length those counts were taken at. */
-  private readonly queuedByRow = new Map<string, number>();
+  /** Unsent ops per row, unsent creations per row, and the length those were indexed at. */
+  private readonly queuedByRow = new Map<string, OutboxOp[]>();
   private readonly queuedCreatesByRow = new Map<string, number>();
   private queuedIndexedLength = -1;
 
@@ -221,16 +250,7 @@ export class WeftClient {
     // whether that row is live or tombstoned (§5.9), so both answer the same way.
     if (this.rows.has(key)) throw new Error(`local row already exists: ${tableName}/${rowId}`);
     const created = new Date(this.now()).toISOString();
-    const row: LocalRow = {
-      id: rowId,
-      scopeId: this.scopeId,
-      tableName,
-      created,
-      fields: new Map(typedEntries(values)),
-      internals: emptyInternals(this.beginRev(key), 1),
-    };
-    this.rows.set(key, row);
-    this.touch(key);
+    this.rows.set(key, emptyRow(rowId, this.scopeId, tableName, this.beginRev(key)));
     this.pushOutbox(this.rowOp(tableName, rowId, kind, txnId));
     const initialValues: Array<[FieldName, WireValue]> = [
       [fieldName("id"), rowId],
@@ -239,20 +259,14 @@ export class WeftClient {
       ...typedEntries(values),
     ];
     for (const [field, value] of initialValues) {
-      // The base fields go into the row as well as onto the wire. They are as true of a row the
-      // moment it is made as once the server has seen it. A query selecting them cannot match a
-      // row that lacks them, and a decoder reads them as blank, so without this a new row is
-      // invisible to the application until it has been pushed (§4.1).
-      if (BASE_FIELDS.has(field)) row.fields.set(field, value);
-      // A diff3 field on a row made here has the create's own value as its ancestor, because the
-      // relay holds nothing under this id until the create lands and then holds exactly this.
-      // A later edit reads the ancestor from the outbox while the create is queued, and from
-      // here once it has been set aside (§5.5), where claiming an absent ancestor would earn a
-      // `merge_required` against the value this device itself wrote (§5.4).
-      if (this.schema.collections[tableName]?.fields[field]?.merge === "diff3")
-        row.internals.diff3Base.set(field, value);
       this.pushOutbox(this.setOp(tableName, rowId, field, value, txnId));
     }
+    // The row has nothing but its queued opening writes, so the replay is the whole of what makes
+    // it visible. A query selecting a base field cannot match a row that lacks one, and a decoder
+    // reads a missing one as blank, so a new row is invisible to the application until this runs
+    // (§4.1).
+    this.replayRow(tableName, rowId);
+    this.recomputeDirty(tableName, rowId);
     await this.persist();
   }
 
@@ -277,20 +291,13 @@ export class WeftClient {
       this.supersedeQueuedSet(tableName, rowId, field);
       const op = this.setOp(tableName, rowId, field, value, txnId);
       if (merge === "diff3") {
-        // The ancestor is what the server will hold when it reaches this op. That is the
-        // value of the last write already queued for this field, which can differ from the
-        // last one the server acknowledged. Two edits queued before a sync are pushed together,
-        // so basing the second on the server's old value guarantees a `merge_required` for an
-        // edit nobody else touched (§5.4).
-        const ancestor = this.pendingValue(tableName, rowId, field) ?? row.internals.diff3Base.get(field) ?? null;
+        const ancestor = this.ancestorFor(row, tableName, rowId, field);
         op.diff3Ancestor = ancestor;
         op.baseHash = stableHash(ancestor);
       }
-      row.fields.set(field, value);
-      this.bumpRev(localKey(tableName, rowId), row);
-      this.touch(localKey(tableName, rowId));
       this.pushOutbox(op);
     }
+    this.replayRow(tableName, rowId);
     this.recomputeDirty(tableName, rowId);
     await this.persist();
   }
@@ -300,17 +307,14 @@ export class WeftClient {
     // the op anyway; refusing locally keeps the event log intact instead of removing a row
     // the push can never take back.
     this.rejectAppendClassLifecycle(tableName, "deleted");
-    const key = localKey(tableName, rowId);
-    const row = this.requireRow(tableName, rowId);
+    this.requireRow(tableName, rowId);
     const hlc = this.clock.next();
-    // The register, and nothing else. §5.9 has a delete leave every field value in place, and the
-    // row is where this device holds them, so a restore has them without anything having carried
-    // them anywhere (§9.23c).
-    row.internals.deletedHlc = hlc;
-    this.bumpRev(key, row);
-    this.touch(key);
+    // The queue, and nothing else. §5.9 has a delete leave every field value in place, and the
+    // relay's record is where this device holds them, so a restore has them without anything
+    // having carried them anywhere (§9.23c). What the person sees is the replay below, which is
+    // also what makes discarding the delete put the row back without repairing anything.
     this.pushOutbox({ scopeId: this.scopeId, tableName, rowId, kind: "delete", hlc, txnId });
-    // The row is still here to carry the flag, and the delete is unsent work against it (§9.25).
+    this.replayRow(tableName, rowId);
     this.recomputeDirty(tableName, rowId);
     await this.persist();
   }
@@ -322,37 +326,33 @@ export class WeftClient {
     txnId = randomTxnId(),
   ): Promise<void> {
     this.rejectAppendClassLifecycle(tableName, "restored");
-    const key = localKey(tableName, rowId);
-    const row = this.requireBuriedRow(tableName, rowId);
-    row.internals.deletedHlc = null;
+    this.requireBuriedRow(tableName, rowId);
     for (const [field, value] of typedEntries(values)) {
       if (BASE_FIELDS.has(field)) continue;
-      row.fields.set(field, value);
       this.pushOutbox(this.setOp(tableName, rowId, field, value, txnId));
     }
-    this.bumpRev(key, row);
-    this.touch(key);
     this.pushOutbox(this.rowOp(tableName, rowId, "restore", txnId));
+    this.replayRow(tableName, rowId);
     this.recomputeDirty(tableName, rowId);
     await this.persist();
   }
 
   getRow(tableName: TableName, rowId: RowId): MaterializedRow | undefined {
     const row = this.rows.get(localKey(tableName, rowId));
-    return row !== undefined && isLive(row) ? materializeRow(row) : undefined;
+    return row !== undefined && isShownLive(row) ? materializeRow(row) : undefined;
   }
 
   listRows(tableName: TableName): MaterializedRow[] {
     const prefix = `${tableName}\0`;
     return [...this.rows.entries()]
-      .filter(([key, row]) => key.startsWith(prefix) && isLive(row))
+      .filter(([key, row]) => key.startsWith(prefix) && isShownLive(row))
       .map(([, row]) => materializeRow(row));
   }
 
-  /** Whether this device holds the row and its liveness register is clear (§5.9). */
+  /** Whether this device holds the row and shows its liveness register clear (§5.9). */
   isRowLive(tableName: TableName, rowId: RowId): boolean {
     const row = this.rows.get(localKey(tableName, rowId));
-    return row !== undefined && isLive(row);
+    return row !== undefined && isShownLive(row);
   }
 
   isRowDirty(tableName: TableName, rowId: RowId): boolean {
@@ -371,18 +371,21 @@ export class WeftClient {
     const discarded = this.quarantine.filter((op) => op.txnId === txnId);
     if (discarded.length === 0) return;
     this.quarantine.splice(0, this.quarantine.length, ...this.quarantine.filter((op) => op.txnId !== txnId));
-    // A row a discarded transaction made goes with it, whichever kind of op opened it. It is on
-    // the device because this transaction put it there, so leaving it shows the person work they
-    // have just discarded, and a later write of theirs that is still set aside keeps the row
-    // dirty, which is what stops a snapshot from taking it away (§5.7).
+    // A row a discarded transaction opened goes with it, whichever kind of op opened it. That
+    // transaction is the whole of this device's claim that the row is there, so leaving it shows
+    // the person work they have just discarded, and what the scope holds under the id comes back
+    // through the re-pull below.
     for (const op of discarded) {
       if (op.kind !== "create" && op.kind !== "append" && op.kind !== "restore") continue;
       if (this.isNamedEventRow(op.tableName, op.rowId)) continue;
-      this.retireRev(localKey(op.tableName, op.rowId));
-      this.rows.delete(localKey(op.tableName, op.rowId));
-      this.touch(localKey(op.tableName, op.rowId));
+      const key = localKey(op.tableName, op.rowId);
+      this.retireRev(key);
+      this.rows.delete(key);
+      this.touch(key);
     }
-    for (const op of discarded) this.recomputeDirty(op.tableName, op.rowId);
+    // Everything else the discard did is the entries leaving the replay. A delete set aside is
+    // gone from it, so the row it buried is back without anything having been repaired.
+    this.settleRows(new Set(discarded.map((op) => localKey(op.tableName, op.rowId))));
     // Discarding is "drop the local change and re-pull" (§5.5), and the re-pull is what says
     // what the scope holds under an id this device has just stopped claiming.
     this.resyncRequired = true;
@@ -419,18 +422,17 @@ export class WeftClient {
         // nowhere, because the rebase behind a `merge_required` certifies whatever it produces
         // and the text lands on every device holding a row that never had it (§5.4).
         const held = this.rows.get(localKey(op.tableName, op.rowId));
-        if (held !== undefined && op.rowIdentity !== held.internals._weft_first_synced_at) {
+        if (held !== undefined && op.rowIdentity !== held.relay.firstSeenAt) {
           undeliverable.push(op);
           this.quarantine.push(op);
           continue;
         }
         if (this.hasLaterWrite(wireOp)) continue;
         this.supersedeQueuedSet(wireOp.tableName, wireOp.rowId, wireOp.field);
-        this.applyOwnWrite(wireOp);
       }
       this.pushOutbox(wireOp);
     }
-    for (const op of retrying) this.recomputeDirty(op.tableName, op.rowId);
+    this.settleRows(new Set(retrying.map((op) => localKey(op.tableName, op.rowId))));
     await this.persist();
     return undeliverable;
   }
@@ -449,19 +451,6 @@ export class WeftClient {
       candidate.field === op.field &&
       compareHlc(candidate.hlc, op.hlc) > 0;
     return this.outbox.some(later) || this.quarantine.some(later);
-  }
-
-  /**
-   * Puts a re-queued write into the row it was written to. The outbox's last entry for a field is
-   * the value that field ends on locally (§5.8), so a row left showing something else shows a
-   * value the next push replaces, for as long as the device stays offline.
-   */
-  private applyOwnWrite(op: SetOp): void {
-    const row = this.rows.get(localKey(op.tableName, op.rowId));
-    if (!row) return;
-    row.fields.set(op.field, op.value);
-    this.bumpRev(localKey(op.tableName, op.rowId), row);
-    this.touch(localKey(op.tableName, op.rowId));
   }
 
   /**
@@ -594,8 +583,12 @@ export class WeftClient {
    */
   private purgeBelowFloor(floorSeq: number): void {
     for (const [key, row] of [...this.rows]) {
-      const seq = row.internals.serverSeq;
-      if (isLive(row) || seq === null || seq > floorSeq) continue;
+      // The relay's register, because the floor is a statement about what the relay has purged and
+      // a tombstone this device has not had acknowledged is not one of them. Asking what the row
+      // shows instead sets a device's own unsent delete aside as `row_absent` against a row the
+      // relay is holding live, and §5.5 has that reason shown to the person.
+      const seq = row.relay.serverSeq;
+      if (isLiveAtRelay(row) || seq === null || seq > floorSeq) continue;
       const { tableName, rowId } = parseLocalKey(key);
       if (this.isNamedEventRow(tableName, rowId)) continue;
       if (this.isDirty(tableName, rowId)) {
@@ -633,91 +626,83 @@ export class WeftClient {
   }
 
   private applyBatch(batch: PullBatch): void {
-    for (const row of batch.rows) {
-      const key = localKey(row.tableName, row.rowId);
-      // The row this record is about, materialized where the scope names one this device has never
-      // held. Its fields follow in the same batch: a create stamps them at the sequence the row
-      // record carries, and a snapshot holds every field of every row it names, tombstoned ones
-      // included (§9.23e).
-      let local = this.rows.get(key);
-      if (local === undefined) {
-        local = {
-          id: row.rowId,
-          scopeId: row.scopeId,
-          tableName: row.tableName,
-          created: "",
-          fields: new Map<FieldName, WireValue>(),
-          internals: {
-            // A row this device still has unsent work for is dirty from the moment it is
-            // materialized. The flag cannot be left for the fields to derive, because
-            // `applyField` recomputes it only for the fields it actually applies, and it skips
-            // exactly the ones that have a queued write of their own. A row brought back by
-            // the scope while every one of its fields is shadowed locally would otherwise
-            // land clean (§9.25).
-            ...emptyInternals(this.beginRev(key), this.isDirty(row.tableName, row.rowId) ? 1 : 0),
-            _weft_first_synced_at: row.firstSeenAt,
-          },
-        };
-        this.rows.set(key, local);
-        this.touch(key);
-      }
-      // Where the relay's liveness register stands, which a delete or restore authored after this
-      // has to outrank for the relay to move it (§5.9). A restore leaves `deletedHlc` null and puts
-      // its own stamp on the register, so reading the stamp off `deletedHlc` folds in nothing for
-      // the row records that most need it.
-      //
-      // The relay carries out a losing register op by doing nothing. No field moves, no `serverSeq`
-      // advances, and the push is acknowledged, so a device whose cursor is already at the row's
-      // head has no record left to come and holds a row gone that the scope and every peer hold
-      // live, with an empty outbox (§9.3). `restampAfterSkew` is floored on this same value, so a
-      // skew correction lands above the register instead of tying it and losing on device id.
-      if (row.registerHlc) this.clock.acknowledge(row.registerHlc);
-      if (row.deletedHlc) {
-        // A queued delete for a row the scope also reports deleted is agreement rather than
-        // divergence. What this device asked for has happened, so it is dropped instead of set
-        // aside. It has to be, because a subscribed socket is told about the delete by the same
-        // relay that is still answering the push that carried it, so a device routinely hears
-        // about its own delete before the push that made it has drained.
-        this.dropQueued(row.tableName, row.rowId, (queued) => queued.kind === "delete");
-        // Anything else queued for the row (an edit, a restore) genuinely disagrees with the
-        // delete, and is surfaced instead of discarded. The register moves either way. The delete
-        // is what the scope says happened, and a row left live would be visible on this device
-        // alone.
-        if (this.isDirty(row.tableName, row.rowId)) this.quarantineDirtyRow(row.tableName, row.rowId, "row_absent");
-      } else {
-        this.adoptRowIdentity(row.tableName, row.rowId, row.firstSeenAt);
-      }
-      // The scope's register, adopted whichever way it reads. The relay resolves delete against
-      // restore by HLC on the one register (§5.9), so what it holds is the answer and this device
-      // does not compare stamps of its own against it.
-      //
-      // The revision moves only where the register did. A pull names every row whose sequence
-      // advanced, and bumping regardless would hand a subscriber a fresh object for every row in
-      // the batch, which §8.2 has the revision exist to avoid.
-      if (local.internals.deletedHlc !== row.deletedHlc) {
-        local.internals.deletedHlc = row.deletedHlc;
-        this.bumpRev(key, local);
-        this.touch(key);
-      }
-      // The server's value is authoritative, because a purged id brought back by a later `create`
-      // is a new row with a new `first_seen_at`, and a device holding the old one would expire it
-      // on a different day (§7).
-      if (local.internals._weft_first_synced_at !== row.firstSeenAt) {
-        local.internals._weft_first_synced_at = row.firstSeenAt;
-        this.touch(key);
-      }
-      if (local.internals.serverSeq !== row.serverSeq) {
-        local.internals.serverSeq = row.serverSeq;
-        this.touch(key);
-      }
-    }
-    for (const field of batch.fields) {
-      this.applyField(field);
-    }
+    // Every record lands before any row is rebuilt, so a row a batch names once for its register
+    // and again for each of its fields is replayed one time. A snapshot of a thousand six-field
+    // rows carries seven thousand records over a thousand rows.
+    const touched = new Set<string>();
+    // The row this record is about, materialized where the scope names one this device has never
+    // held. Its fields follow in the same batch: a create stamps them at the sequence the row
+    // record carries, and a snapshot holds every field of every row it names, tombstoned ones
+    // included (§9.23e).
+    for (const row of batch.rows) touched.add(this.applyRowRecord(row));
+    for (const field of batch.fields) touched.add(this.recordField(field));
+    this.settleRows(touched);
     this.lastServerSeq = Math.max(this.lastServerSeq, batch.serverSeq);
   }
 
+  private settleRows(keys: Iterable<string>): void {
+    for (const key of keys) {
+      const { tableName, rowId } = parseLocalKey(key);
+      this.replayRow(tableName, rowId);
+      this.recomputeDirty(tableName, rowId);
+    }
+  }
+
+  /**
+   * Takes the relay's record of one row, from a pull or from an acknowledgement. It is the whole of
+   * what the relay says about the row's existence, identity and liveness, and the only thing that
+   * writes those (§5.6). It answers with the row's key, which the caller replays.
+   */
+  private applyRowRecord(row: RowRecord): string {
+    const key = localKey(row.tableName, row.rowId);
+    const local = this.rows.get(key) ?? emptyRow(row.rowId, row.scopeId, row.tableName, this.beginRev(key));
+    if (!this.rows.has(key)) {
+      this.rows.set(key, local);
+      this.touch(key);
+    }
+    // Where the relay's liveness register stands, which a delete or restore authored after this
+    // has to outrank for the relay to move it (§5.9). A restore leaves `deletedHlc` null and puts
+    // its own stamp on the register, so reading the stamp off `deletedHlc` folds in nothing for
+    // the row records that most need it.
+    //
+    // `restampAfterSkew` is floored on this same value, so a skew correction lands above the
+    // register instead of tying it and losing on device id.
+    if (row.registerHlc) this.clock.acknowledge(row.registerHlc);
+    if (local.relay.deletedHlc !== row.deletedHlc || local.relay.firstSeenAt !== row.firstSeenAt) this.touch(key);
+    local.relay.registerHlc = row.registerHlc;
+    local.relay.deletedHlc = row.deletedHlc;
+    // The server's value is authoritative, because a purged id brought back by a later `create`
+    // is a new row with a new `first_seen_at`, and a device holding the old one would expire it
+    // on a different day (§7).
+    local.relay.firstSeenAt = row.firstSeenAt;
+    if (local.relay.serverSeq !== row.serverSeq) {
+      local.relay.serverSeq = row.serverSeq;
+      this.touch(key);
+    }
+    if (row.deletedHlc) {
+      // A queued delete for a row the scope also reports deleted is agreement rather than
+      // divergence. What this device asked for has happened, so it is dropped instead of set
+      // aside. It has to be, because a subscribed socket is told about the delete by the same
+      // relay that is still answering the push that carried it, so a device routinely hears
+      // about its own delete before the push that made it has drained.
+      this.dropQueued(row.tableName, row.rowId, (queued) => queued.kind === "delete");
+      // Anything else queued for the row (an edit, a restore) genuinely disagrees with the
+      // delete, and is surfaced instead of discarded. The register moves either way. The delete
+      // is what the scope says happened, and a row left live would be visible on this device
+      // alone.
+      if (this.isDirty(row.tableName, row.rowId)) this.quarantineDirtyRow(row.tableName, row.rowId, "row_absent");
+    } else {
+      this.adoptRowIdentity(row.tableName, row.rowId, row.firstSeenAt);
+    }
+    return key;
+  }
+
+  /** One field record, recorded and replayed on its own. */
   private applyField(field: FieldRecord): void {
+    this.settleRows([this.recordField(field)]);
+  }
+
+  private recordField(field: FieldRecord): string {
     // Receiving is half of an HLC. Without folding remote stamps into the local clock, an
     // edit made after a pull can carry a lower HLC than the value it was based on, lose the
     // field-wise comparison, and be dropped by a push the client still counts as applied.
@@ -727,75 +712,139 @@ export class WeftClient {
     // A field record for a deleted row is applied like any other. Liveness is a register on its own
     // axis (§5.9), so a value landing on a tombstoned row moves the field and leaves the row gone,
     // and no comparison between a field's stamp and the register is ever needed.
-    const row = this.rows.get(key) ?? {
-      id: field.rowId,
-      scopeId: this.scopeId,
-      tableName: field.tableName,
-      created: "",
-      fields: new Map<FieldName, WireValue>(),
-      // Dirty for the same reason, and it matters more here, because the queued-write check
-      // below returns before the recompute at the end of this function ever runs.
-      internals: emptyInternals(this.beginRev(key), this.isDirty(field.tableName, field.rowId) ? 1 : 0),
-    };
+    const row = this.rows.get(key) ?? emptyRow(field.rowId, this.scopeId, field.tableName, this.beginRev(key));
     if (!this.rows.has(key)) this.rows.set(key, row);
-    // What the relay holds, recorded whether or not the value below is applied, because the next
-    // write this device authors to the field claims it as its ancestor and the relay compares that
-    // claim against exactly this (§5.4). A pull shadowed by an unsent write still moves it, and the
-    // write already queued keeps the ancestor it was authored against on the op itself.
-    if (this.schema.collections[field.tableName]?.fields[field.field]?.merge === "diff3") {
-      row.internals.diff3Base.set(field.field, field.value);
-    }
-    // A field this device has written and not yet sent keeps the value it was written with. What
-    // a pull carries is what the relay holds, which cannot include a write it has not been given:
-    // an edit refused for skew, one made offline, one still queued behind a slow push. Applying
-    // the relay's copy regardless replaces what the person typed with the value they typed over,
-    // while their own edit sits in the outbox waiting its turn.
-    //
-    // Comparing stamps instead would be wrong. A `diff3` merge is accepted by the relay on the
-    // strength of its base hash rather than its stamp (§5.4), so the relay can hold a value
-    // stamped below one a device holds, and a device that refused it on that basis would never
-    // converge. Once the outbox has drained, everything the relay sends applies.
-    const queued = this.queuedWrite(field.tableName, field.rowId, field.field);
     this.touch(key);
-    // The record lands first, so a life of the row that the relay is rebuilding is never left
-    // missing a field. Whether it stays is settled below.
-    row.fields.set(field.field, field.value);
-    // `created` is held twice: in the field map a decoder reads, and on the row itself, which
-    // is the copy a store writes its column from. A row that arrived from the server rather
-    // than being made here has only ever had the first, so a save would persist an empty
-    // column and the value would be gone on the next hydrate.
-    if (field.field === CREATED && typeof field.value === "string") row.created = field.value;
-    row.internals.hlc.set(field.field, field.hlc);
-    // A write set aside in quarantine is unsent for good, and the value it left in the row is the
-    // divergence the person is the one who has to decide about (§5.5), so the relay's copy does
-    // not get to settle it either. The write speaks for the row it was made to and for no other,
-    // so a life of a reused id that it never saw keeps what the relay sent.
-    //
-    // A later write of this device's that the relay took is the exception, because the person
-    // typed over the text they are being asked about and the scope has it. Another device's write
-    // is not, however it is stamped, so the comparison reads the device out of the stamp as well.
-    const quarantined = this.quarantinedWrite(field.tableName, field.rowId, field.field);
-    const typedOver =
-      quarantined !== undefined &&
-      compareHlc(field.hlc, quarantined.hlc) > 0 &&
-      parseHlc(field.hlc).deviceId === this.deviceId;
-    // A write still queued outranks one set aside, because the outbox holds the last thing the
-    // person said about the field and it is still going to be sent (§5.8). §5.7 has a resync apply
-    // the scope and replay the outbox over it, which is this, one field at a time, so a row the
-    // relay is rebuilding comes back carrying the writes this device has yet to deliver.
-    if (queued !== undefined) {
-      row.fields.set(field.field, queued.value);
-      row.internals.hlc.set(field.field, queued.hlc);
-    } else if (
-      quarantined !== undefined &&
-      quarantined.rowIdentity === row.internals._weft_first_synced_at &&
-      !typedOver
-    ) {
-      row.fields.set(field.field, quarantined.value);
-      row.internals.hlc.set(field.field, quarantined.hlc);
+    row.relay.fields.set(field.field, field.value);
+    row.relay.hlc.set(field.field, field.hlc);
+    return key;
+  }
+
+  /**
+   * Rebuilds one row from the relay's record and this device's unsent work, which is the
+   * `snapshot + outbox_replay` of §9.5 and the replay §5.7 step 4 has a resync end on.
+   *
+   * A field this device has written and not yet sent keeps the value it was written with. What a
+   * pull carries is what the relay holds, which cannot include a write it has not been given, so an
+   * edit refused for skew, one made offline and one still queued behind a slow push all reach here
+   * with the relay disagreeing. Reading the relay's copy shows the person the value they typed over
+   * while their own edit sits in the outbox waiting its turn.
+   *
+   * Stamps decide nothing here. A `diff3` merge is accepted by the relay on the strength of its base
+   * hash and whatever its stamp says (§5.4), so the relay can hold a value stamped below one a
+   * device holds, and a device that refused it on that basis would never converge.
+   */
+  private replayRow(tableName: TableName, rowId: RowId): void {
+    const key = localKey(tableName, rowId);
+    const row = this.rows.get(key);
+    if (row === undefined) return;
+    // The row's maps are written into, because this runs for every field of every row a pull
+    // carries and rebuilding would allocate a fresh field map and stamp map per field applied. A row
+    // with nothing unsent gets no overlay map at all, which is every row of a pull into a device
+    // that has drained.
+    const unsent = this.queuedForRow(tableName, rowId) > 0 || this.quarantine.length > 0;
+    const overlay = unsent ? new Map<FieldName, SetOp>() : EMPTY_OVERLAY;
+    let deletedHlc = row.relay.deletedHlc;
+    // Quarantine first, so a write still queued overrides one set aside. The outbox holds the last
+    // thing the person said about the field and it is still going to be sent (§5.8).
+    if (unsent) {
+      for (const op of this.overlayOps(tableName, rowId)) {
+        if (op.kind === "delete") deletedHlc = op.hlc;
+        else if (op.kind === "restore" || op.kind === "create" || op.kind === "append") deletedHlc = null;
+        else if (op.kind === "set") overlay.set(op.field, op);
+      }
     }
+    let moved = row.deletedHlc !== deletedHlc;
+    row.deletedHlc = deletedHlc;
+    for (const [field, value] of row.relay.fields) {
+      if (overlay.has(field)) continue;
+      moved = this.settleField(row, field, value, row.relay.hlc.get(field)) || moved;
+    }
+    for (const [field, op] of overlay) {
+      moved = this.settleField(row, field, op.value, op.hlc) || moved;
+    }
+    for (const field of [...row.fields.keys()]) {
+      if (row.relay.fields.has(field) || overlay.has(field)) continue;
+      row.fields.delete(field);
+      row.hlc.delete(field);
+      moved = true;
+    }
+    // `created` is held twice: in the field map a decoder reads, and on the row itself, which is
+    // the copy a store writes its column from. A row that arrived from the server rather than being
+    // made here has only ever had the first, so a save would persist an empty column and the value
+    // would be gone on the next hydrate.
+    const created = row.fields.get(CREATED);
+    if (typeof created === "string" && row.created !== created) {
+      row.created = created;
+      moved = true;
+    }
+    // The revision moves only where something the application can see moved. A pull names every row
+    // whose sequence advanced, and bumping regardless would hand a subscriber a fresh object for
+    // every row in the batch, which §8.2 has the revision exist to avoid.
+    if (!moved) return;
     this.bumpRev(key, row);
-    this.recomputeDirty(field.tableName, field.rowId);
+    this.touch(key);
+  }
+
+  private settleField(row: LocalRow, field: FieldName, value: WireValue, hlc: HlcString | undefined): boolean {
+    let moved = false;
+    if (!row.fields.has(field) || !sameValue(row.fields.get(field), value)) {
+      row.fields.set(field, value);
+      moved = true;
+    }
+    if (hlc === undefined) {
+      if (row.hlc.delete(field)) moved = true;
+    } else if (row.hlc.get(field) !== hlc) {
+      row.hlc.set(field, hlc);
+      moved = true;
+    }
+    return moved;
+  }
+
+  /**
+   * The writes this device has yet to have applied, in the order the replay lays them over the
+   * relay's record. Everything set aside comes first and everything queued comes after it.
+   *
+   * A write speaks for the row it was made to and for no other, named by the `first_seen_at` the op
+   * carries (§5.8), so a write set aside against a life of the id the relay has since replaced is
+   * left out and the field keeps what the relay sent. A write from a transaction that was going to
+   * open a row the relay turns out to hold already describes a life the scope never took, and is
+   * left out for the same reason.
+   */
+  private *overlayOps(tableName: TableName, rowId: RowId): Generator<OutboxOp> {
+    const identity = this.rows.get(localKey(tableName, rowId))?.relay.firstSeenAt ?? null;
+    if (this.quarantine.length > 0) {
+      const stillborn =
+        identity === null
+          ? new Set<TxnId>()
+          : new Set(
+              this.quarantine
+                .filter((op) => op.tableName === tableName && op.rowId === rowId)
+                .filter((op) => op.kind === "create" || op.kind === "append")
+                .map((op) => op.txnId),
+            );
+      for (const op of this.quarantine) {
+        if (op.tableName !== tableName || op.rowId !== rowId) continue;
+        if (op.rowIdentity !== identity || stillborn.has(op.txnId)) continue;
+        // A later write of this device's that the relay took supersedes the one set aside, because
+        // the person typed over the text they are being asked about and the scope has it. Another
+        // device's write does not, however it is stamped, so the comparison reads the device out of
+        // the stamp as well.
+        if (op.kind === "set") {
+          const held = this.rows.get(localKey(tableName, rowId))?.relay.hlc.get(op.field);
+          if (held !== undefined && compareHlc(held, op.hlc) > 0 && parseHlc(held).deviceId === this.deviceId) continue;
+        }
+        yield op;
+      }
+    }
+    for (const op of this.queuedOpsForRow(tableName, rowId)) {
+      // A base field is the row's identity, immutable once the row exists and refused by the relay
+      // against one it already has (§9.24), so once the scope names the row the only value it can
+      // hold is the scope's. A queued write to it belongs to a create the relay is going to refuse.
+      // Before the scope names it, the queued write is the whole of what the row's identity is.
+      if (op.kind === "set" && identity !== null && BASE_FIELDS.has(op.field)) continue;
+      yield op;
+    }
   }
 
   /** Removes the transactions a partly-successful push acknowledged from the outbox. */
@@ -820,32 +869,29 @@ export class WeftClient {
     // was folded in here, the clock only learned of its own writes when it pulled them back,
     // which is after the correction has already been made (§5.5).
     for (const op of drained) this.clock.acknowledge(op.hlc);
-    // What the relay took is what it will compare the next push against, so an accepted diff3 write
-    // is that field's ancestor from here on. A pull records the same thing, and `flushWith` sends
-    // without one, so this is where a device that pushes and does not read learns it.
+    // The relay took these, so they are the record it will compare the next push against. A pull
+    // records the same thing, and `flushWith` sends without one, so this is where a device that
+    // pushes and does not read learns it.
     //
     // Above the supersededBy loop, which re-records the winner through `applyField`. A write that
     // lost the stamp comparison is acknowledged like any other, and what is recorded here is the
-    // value the relay refused. A diff3 write carrying a base hash fast-forwards whatever its stamp
-    // says (§5.4), so the two meet only for a `set` on a diff3 field that reached the relay with no
-    // base hash to certify it.
+    // value the relay refused.
     for (const op of drained) {
       if (op.kind !== "set") continue;
-      if (this.schema.collections[op.tableName]?.fields[op.field]?.merge !== "diff3") continue;
-      this.rows.get(localKey(op.tableName, op.rowId))?.internals.diff3Base.set(op.field, op.value);
+      const relay = this.rows.get(localKey(op.tableName, op.rowId))?.relay;
+      if (relay === undefined) continue;
+      relay.fields.set(op.field, op.value);
+      relay.hlc.set(op.field, op.hlc);
     }
+    const touched = new Set(drained.map((op) => localKey(op.tableName, op.rowId)));
     for (const ack of acks) {
-      for (const rowAck of ack.firstSeenAtByRow) {
-        const row = this.rows.get(localKey(rowAck.tableName, rowAck.rowId));
-        if (row) row.internals._weft_first_synced_at = rowAck.firstSeenAt;
-        this.adoptRowIdentity(rowAck.tableName, rowAck.rowId, rowAck.firstSeenAt);
-      }
+      for (const record of ack.rows) touched.add(this.applyRowRecord(record));
       // A write of this device's that lost is acknowledged like any other, and the record that
       // beat it kept a sequence below this device's cursor, so a pull will not bring it. Applied
       // here, this device holds what the scope holds instead of the value it wrote.
-      for (const superseding of ack.supersededBy) this.applyField(superseding);
+      for (const superseding of ack.supersededBy) touched.add(this.recordField(superseding));
     }
-    for (const op of drained) this.recomputeDirty(op.tableName, op.rowId);
+    this.settleRows(touched);
   }
 
   private rebase(rejection: Rejection): boolean {
@@ -883,14 +929,17 @@ export class WeftClient {
     // accepts the merge and the field's last-writer-wins comparison throws it away, which
     // looks exactly like the edit never happening.
     if (rejection.serverHlc !== undefined) this.clock.observe(rejection.serverHlc);
-    row.fields.set(rejectedOp.field, merged);
-    row.internals.diff3Base.set(rejectedOp.field, remote);
+    // The value the relay answered with is what it is holding, so it is the ancestor the merge
+    // fast-forwards from and the record the replay lays the merge over.
+    row.relay.fields.set(rejectedOp.field, remote);
+    if (rejection.serverHlc !== undefined) row.relay.hlc.set(rejectedOp.field, rejection.serverHlc);
     for (const op of queued) {
       op.value = merged;
       op.diff3Ancestor = remote;
       op.baseHash = stableHash(remote);
       op.hlc = this.clock.next();
     }
+    this.replayRow(rejectedOp.tableName, rejectedOp.rowId);
     return true;
   }
 
@@ -908,8 +957,8 @@ export class WeftClient {
       this.quarantine.push(
         rejection.serverValue === undefined ? quarantined : { ...quarantined, serverValue: rejection.serverValue },
       );
-      this.recomputeDirty(op.tableName, op.rowId);
     }
+    this.settleRows(new Set(rejected.map((op) => localKey(op.tableName, op.rowId))));
   }
 
   /**
@@ -929,6 +978,7 @@ export class WeftClient {
     const dropped = new Set<WeftOp>(satisfied);
     this.retainQueued((op) => !dropped.has(op));
     for (const op of satisfied) this.outboxAttempts.delete(opKey(op));
+    this.replayRow(tableName, rowId);
     this.recomputeDirty(tableName, rowId);
   }
 
@@ -954,8 +1004,8 @@ export class WeftClient {
         reason,
         rowIdentity: this.rowIdentityFor(op.tableName, op.rowId),
       });
-      this.recomputeDirty(op.tableName, op.rowId);
     }
+    this.settleRows(new Set(diverged.map((op) => localKey(op.tableName, op.rowId))));
   }
 
   private rowOp(tableName: TableName, rowId: RowId, kind: "create" | "append" | "restore", txnId: TxnId): WeftOp {
@@ -991,18 +1041,23 @@ export class WeftClient {
   }
 
   /**
-   * How many unsent ops each row has. `update` has to know whether a field already has a write
-   * queued, and answering that by walking the outbox costs a scan per edit. On a device that
-   * has been offline for a morning, that is a scan of thousands of ops for a keystroke.
+   * The unsent ops a row has, in outbox order. The replay reads these for every row it rebuilds,
+   * and `update` has to know whether a field already has a write queued, so answering either by
+   * walking the outbox costs a scan per edit. On a device that has been offline for a morning,
+   * that is a scan of thousands of ops for a keystroke.
    *
-   * The count is rebuilt whenever the outbox's length disagrees with the length it was built
+   * The index is rebuilt whenever the outbox's length disagrees with the length it was built
    * from, so appending to the outbox directly (which hydration does) cannot leave it stale.
-   * Reordering the outbox without changing it leaves the counts true, which is why they are
-   * counts and not positions.
+   * Reordering the outbox without changing it leaves each row's list holding the same ops, and
+   * the replay is order-sensitive only within a row, which reordering across rows does not touch.
    */
-  private queuedForRow(tableName: TableName, rowId: RowId): number {
+  private queuedOpsForRow(tableName: TableName, rowId: RowId): readonly OutboxOp[] {
     this.reindexQueued();
-    return this.queuedByRow.get(localKey(tableName, rowId)) ?? 0;
+    return this.queuedByRow.get(localKey(tableName, rowId)) ?? EMPTY_OPS;
+  }
+
+  private queuedForRow(tableName: TableName, rowId: RowId): number {
+    return this.queuedOpsForRow(tableName, rowId).length;
   }
 
   /** Whether a row's opening transaction is still unsent, which is what makes a write one. */
@@ -1015,29 +1070,37 @@ export class WeftClient {
     if (this.queuedIndexedLength === this.outbox.length) return;
     this.queuedByRow.clear();
     this.queuedCreatesByRow.clear();
-    for (const op of this.outbox) this.countQueued(op, 1);
+    for (const op of this.outbox) this.rememberIndexed(op);
     this.queuedIndexedLength = this.outbox.length;
   }
 
-  private rememberQueued(op: WeftOp): void {
+  private rememberQueued(op: OutboxOp): void {
     // Only when the index is already in step with the outbox; otherwise the rebuild will count
     // this op along with whatever else arrived behind it.
     if (this.queuedIndexedLength !== this.outbox.length - 1) return;
-    this.countQueued(op, 1);
+    this.rememberIndexed(op);
     this.queuedIndexedLength = this.outbox.length;
   }
 
-  private forgetQueued(op: WeftOp): void {
+  private forgetQueued(op: OutboxOp): void {
     if (this.queuedIndexedLength !== this.outbox.length + 1) return;
-    this.countQueued(op, -1);
+    const key = localKey(op.tableName, op.rowId);
+    const queued = this.queuedByRow.get(key);
+    const at = queued?.indexOf(op) ?? -1;
+    if (queued !== undefined && at >= 0) queued.splice(at, 1);
+    if (op.kind === "create" || op.kind === "append") {
+      this.queuedCreatesByRow.set(key, Math.max(0, (this.queuedCreatesByRow.get(key) ?? 0) - 1));
+    }
     this.queuedIndexedLength = this.outbox.length;
   }
 
-  private countQueued(op: WeftOp, by: number): void {
+  private rememberIndexed(op: OutboxOp): void {
     const key = localKey(op.tableName, op.rowId);
-    this.queuedByRow.set(key, Math.max(0, (this.queuedByRow.get(key) ?? 0) + by));
+    const queued = this.queuedByRow.get(key);
+    if (queued === undefined) this.queuedByRow.set(key, [op]);
+    else queued.push(op);
     if (op.kind !== "create" && op.kind !== "append") return;
-    this.queuedCreatesByRow.set(key, Math.max(0, (this.queuedCreatesByRow.get(key) ?? 0) + by));
+    this.queuedCreatesByRow.set(key, (this.queuedCreatesByRow.get(key) ?? 0) + 1);
   }
 
   /**
@@ -1047,15 +1110,17 @@ export class WeftClient {
    * new row's opening writes there (§9.24).
    */
   private supersedeQueuedSet(tableName: TableName, rowId: RowId, field: FieldName): void {
-    if (this.queuedForRow(tableName, rowId) === 0) return;
-    for (let index = this.outbox.length - 1; index >= 0; index -= 1) {
-      const op = this.outbox[index];
-      if (op === undefined || op.tableName !== tableName || op.rowId !== rowId) continue;
+    const queued = this.queuedOpsForRow(tableName, rowId);
+    for (let index = queued.length - 1; index >= 0; index -= 1) {
+      const op = queued[index];
+      if (op === undefined) continue;
       if (op.kind !== "set") return;
       if (op.field !== field) continue;
-      // Asked only of the one op that is about to go, rather than of the whole outbox up front.
-      if (this.isOpeningWrite(op)) return;
-      this.outbox.splice(index, 1);
+      // Asked only of the one op that is about to go, rather than of the whole row up front.
+      if (this.isOpeningWrite(op, queued)) return;
+      const at = this.outbox.indexOf(op);
+      if (at < 0) return;
+      this.outbox.splice(at, 1);
       this.outboxAttempts.delete(opKey(op));
       this.forgetQueued(op);
       return;
@@ -1063,71 +1128,14 @@ export class WeftClient {
   }
 
   /** Whether this write is one of the values its row was created with (§9.24). */
-  private isOpeningWrite(op: WeftOp): boolean {
+  private isOpeningWrite(op: WeftOp, queued: readonly OutboxOp[]): boolean {
     // Only a row whose creation is still queued can have opening writes, and that is the rare
     // case (a row made on this device and not yet pushed). Everywhere else the answer is no
     // without looking at a single op.
     if (this.queuedCreatesForRow(op.tableName, op.rowId) === 0) return false;
-    return this.outbox.some(
-      (candidate) =>
-        (candidate.kind === "create" || candidate.kind === "append") &&
-        candidate.txnId === op.txnId &&
-        candidate.tableName === op.tableName &&
-        candidate.rowId === op.rowId,
+    return queued.some(
+      (candidate) => (candidate.kind === "create" || candidate.kind === "append") && candidate.txnId === op.txnId,
     );
-  }
-
-  /**
-   * The last write to this field the outbox is holding, which is the value the field ends on
-   * locally (§5.8). The outbox is ordered and `update` supersedes an earlier unsent write to a
-   * field rather than queueing both, so the last entry is the whole of what this device has to say.
-   */
-  private queuedWrite(tableName: TableName, rowId: RowId, field: FieldName): SetOp | undefined {
-    // A base field is the row's identity, immutable once the row exists and refused by the relay
-    // against one it already has (§9.24), so the only value it can ever hold is the one the scope
-    // has. A queued write to it belongs to a create the relay is going to refuse, and showing it
-    // would put a value on the row that nothing will ever agree with. The row-level copy of
-    // `created` is read from the relay's record, so letting one through also has a row disagree
-    // with itself, which a hydrate then reports as a store that lost the write.
-    if (BASE_FIELDS.has(field)) return undefined;
-    if (this.queuedForRow(tableName, rowId) === 0) return undefined;
-    for (let index = this.outbox.length - 1; index >= 0; index -= 1) {
-      const op = this.outbox[index];
-      if (op?.kind === "set" && op.tableName === tableName && op.rowId === rowId && op.field === field) return op;
-    }
-    return undefined;
-  }
-
-  /**
-   * The write to this field the person still has to decide about, the last of them where several
-   * transactions were set aside. As unsent as an op in the outbox and counted the same way by the
-   * dirty flag (§5.8), because a row cannot read as dirty for a write whose value nothing on the
-   * device still shows.
-   *
-   * A base field is never one of these. It is the row's identity, immutable once the row exists
-   * (§9.24), so a write to one that reached quarantine describes a row nobody else can be holding.
-   * Neither is a write from the transaction that makes the row, which belongs to a life the scope
-   * never took.
-   */
-  private quarantinedWrite(
-    tableName: TableName,
-    rowId: RowId,
-    field: FieldName,
-  ): Extract<QuarantinedOp, { kind: "set" }> | undefined {
-    if (BASE_FIELDS.has(field)) return undefined;
-    const opening = new Set(
-      this.quarantine
-        .filter((op) => op.kind === "create" || op.kind === "append")
-        .filter((op) => op.tableName === tableName && op.rowId === rowId)
-        .map((op) => op.txnId),
-    );
-    let latest: Extract<QuarantinedOp, { kind: "set" }> | undefined;
-    for (const op of this.quarantine) {
-      if (op.kind !== "set" || op.tableName !== tableName || op.rowId !== rowId) continue;
-      if (op.field !== field || opening.has(op.txnId)) continue;
-      latest = op;
-    }
-    return latest;
   }
 
   /**
@@ -1145,17 +1153,34 @@ export class WeftClient {
 
   /** The identity of the row a write is being set aside against, absent until the row is named. */
   private rowIdentityFor(tableName: TableName, rowId: RowId): number | null {
-    return this.rows.get(localKey(tableName, rowId))?.internals._weft_first_synced_at ?? null;
+    return this.rows.get(localKey(tableName, rowId))?.relay.firstSeenAt ?? null;
   }
 
-  /** The value the last queued write leaves in this field, if anything is queued for it. */
-  private pendingValue(tableName: TableName, rowId: RowId, field: FieldName): WireValue | undefined {
-    if (this.queuedForRow(tableName, rowId) === 0) return undefined;
-    for (let index = this.outbox.length - 1; index >= 0; index -= 1) {
-      const op = this.outbox[index];
-      if (op?.kind === "set" && op.tableName === tableName && op.rowId === rowId && op.field === field) return op.value;
+  /**
+   * The version a write authored now claims to follow, which is what the relay will be holding when
+   * that write reaches it and what §5.4 has it compare the base hash against.
+   *
+   * The last write already queued for the field, which can differ from the last one the relay
+   * acknowledged. Two edits queued before a sync are pushed together, so basing the second on the
+   * relay's old value guarantees a `merge_required` for an edit nobody else touched.
+   *
+   * A row the scope has never named holds nothing at the relay, and the relay takes a new row's
+   * opening writes only in the transaction that opens it (§9.24), so nothing this device says about
+   * the field can land until that transaction does and its value is the ancestor whether it is
+   * queued or set aside. Claiming an absent ancestor instead earns a `merge_required` against prose
+   * this same device wrote.
+   */
+  private ancestorFor(row: LocalRow, tableName: TableName, rowId: RowId, field: FieldName): WireValue | null {
+    const queued = lastValueFor(this.queuedOpsForRow(tableName, rowId), field);
+    if (queued !== undefined) return queued;
+    if (row.relay.firstSeenAt === null) {
+      const opening = lastValueFor(
+        this.quarantine.filter((op) => op.tableName === tableName && op.rowId === rowId),
+        field,
+      );
+      if (opening !== undefined) return opening;
     }
-    return undefined;
+    return row.relay.fields.get(field) ?? null;
   }
 
   private incrementAttempt(op: WeftOp): number {
@@ -1181,14 +1206,14 @@ export class WeftClient {
    */
   private requireRow(tableName: TableName, rowId: RowId): LocalRow {
     const row = this.rows.get(localKey(tableName, rowId));
-    if (row === undefined || !isLive(row)) throw new WeftMissingRowError(tableName, rowId);
+    if (row === undefined || !isShownLive(row)) throw new WeftMissingRowError(tableName, rowId);
     return row;
   }
 
-  /** The row a restore is addressed to, which is one this device is holding deleted (§5.9). */
+  /** The row a restore is addressed to, which is one this device is showing deleted (§5.9). */
   private requireBuriedRow(tableName: TableName, rowId: RowId): LocalRow {
     const row = this.rows.get(localKey(tableName, rowId));
-    if (row === undefined || isLive(row)) throw new WeftMissingRowError(tableName, rowId);
+    if (row === undefined || isShownLive(row)) throw new WeftMissingRowError(tableName, rowId);
     return row;
   }
 
@@ -1286,7 +1311,7 @@ export class WeftClient {
   private isNamedEventRow(tableName: TableName, rowId: RowId): boolean {
     if (!this.isEventLog(tableName)) return false;
     const row = this.rows.get(localKey(tableName, rowId));
-    return row !== undefined && row.internals._weft_first_synced_at !== null;
+    return row !== undefined && row.relay.firstSeenAt !== null;
   }
 }
 
@@ -1327,21 +1352,60 @@ function opKey(op: WeftOp): string {
   return [op.txnId, op.tableName, op.rowId, op.kind, op.kind === "set" ? op.field : ""].join("\0");
 }
 
-function emptyInternals(rev: number, dirty: number): LocalRowInternals {
+/** A row the relay has said nothing about, whose whole visible state comes from `replayRow`. */
+function emptyRow(id: RowId, scope: ScopeId, table: TableName, rev: number): LocalRow {
   return {
-    _weft_first_synced_at: null,
-    _weft_rev: rev,
-    _weft_dirty: dirty,
-    deletedHlc: null,
-    serverSeq: null,
+    id,
+    scopeId: scope,
+    tableName: table,
+    created: "",
+    fields: new Map<FieldName, WireValue>(),
     hlc: new Map<FieldName, HlcString>(),
-    diff3Base: new Map<FieldName, WireValue>(),
+    deletedHlc: null,
+    relay: {
+      fields: new Map<FieldName, WireValue>(),
+      hlc: new Map<FieldName, HlcString>(),
+      deletedHlc: null,
+      registerHlc: null,
+      serverSeq: null,
+      firstSeenAt: null,
+    },
+    internals: { _weft_rev: rev, _weft_dirty: 0 },
   };
 }
 
-/** Whether a row's liveness register is clear (§5.9). */
-function isLive(row: LocalRow): boolean {
-  return row.internals.deletedHlc === null;
+/** Whether the liveness register this device shows is clear (§5.9). */
+function isShownLive(row: LocalRow): boolean {
+  return row.deletedHlc === null;
+}
+
+/** Whether the register the relay last reported is clear, which is what the floor speaks to (§5.9). */
+function isLiveAtRelay(row: LocalRow): boolean {
+  return row.relay.deletedHlc === null;
+}
+
+/**
+ * Whether a field would still read the same. A `WireValue` can be a nested record (§3.4), and two
+ * copies of one that arrived by different routes are equal without being the same object, so a
+ * reference test alone would bump the revision for every row of every pull and hand every
+ * subscriber a fresh object (§8.2).
+ */
+function sameValue(left: WireValue | undefined, right: WireValue | undefined): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+const EMPTY_OPS: readonly OutboxOp[] = [];
+const EMPTY_OVERLAY = new Map<FieldName, SetOp>();
+
+/** The value the last write to this field in an ordered run of ops leaves in it (§5.8). */
+function lastValueFor(ops: readonly OutboxOp[], field: FieldName): WireValue | undefined {
+  for (let index = ops.length - 1; index >= 0; index -= 1) {
+    const op = ops[index];
+    if (op?.kind === "set" && op.field === field) return op.value;
+  }
+  return undefined;
 }
 
 export type MaterializedRow = {

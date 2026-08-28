@@ -26,7 +26,7 @@ import {
 import { generateClientAddMissingColumnDdl, generateClientDdl } from "weftdb/codegen";
 import type { FieldDefinition, SchemaDefinition } from "weftdb/schema";
 import { splitSql } from "../sql.ts";
-import { WeftClient, type LocalRow, type LocalRowInternals, type OutboxOp, type QuarantinedOp } from "./index.ts";
+import { WeftClient, type LocalRow, type OutboxOp, type QuarantinedOp } from "./index.ts";
 
 export class SqliteClientStore {
   readonly executor: AsyncSqlExecutor;
@@ -215,15 +215,24 @@ ON CONFLICT(scope_id) DO UPDATE SET
         .map(([field, value]) => [field, encodeFieldValue(fields[field], value)] satisfies [string, SqlValue]),
     ];
     const internalEntries: Array<[string, SqlValue]> = [
-      ...[...row.internals.hlc.entries()].map(([field, hlc]) => [`_weft_hlc_${field}`, hlc] satisfies [string, string]),
-      ...[...row.internals.diff3Base.entries()].map(
-        ([field, value]) => [`_weft_base_${field}`, encodeWireValue(value)] satisfies [string, string],
+      ...[...row.hlc.entries()].map(([field, hlc]) => [`_weft_hlc_${field}`, hlc] satisfies [string, string]),
+      // The relay's record, in columns of its own. The ones above hold what this device shows, and
+      // the two part for every field carrying a write the relay has not been given, so a hydrate
+      // that read the relay's copy out of the visible column would come back holding this device's
+      // own unsent write as the ancestor the relay is going to compare against (§5.4).
+      ...[...row.relay.fields.entries()].map(
+        ([field, value]) => [`_weft_relay_${field}`, encodeWireValue(value)] satisfies [string, string],
       ),
-      ["_weft_first_synced_at", row.internals._weft_first_synced_at],
+      ...[...row.relay.hlc.entries()].map(
+        ([field, hlc]) => [`_weft_relay_hlc_${field}`, hlc] satisfies [string, string],
+      ),
+      ["_weft_first_synced_at", row.relay.firstSeenAt],
       ["_weft_rev", row.internals._weft_rev],
       ["_weft_dirty", row.internals._weft_dirty],
-      ["_weft_deleted_hlc", row.internals.deletedHlc],
-      ["_weft_server_seq", row.internals.serverSeq],
+      ["_weft_deleted_hlc", row.deletedHlc],
+      ["_weft_relay_deleted_hlc", row.relay.deletedHlc],
+      ["_weft_relay_register_hlc", row.relay.registerHlc],
+      ["_weft_server_seq", row.relay.serverSeq],
       // A column holds one NULL for two different facts: a field written as null, and a field
       // never written at all. They are not the same (the first mirrors a field record the
       // scope holds and the second mirrors the absence of one), and losing the difference on
@@ -339,7 +348,8 @@ function decodeLocalRow(
 ): LocalRow {
   const fields = new Map<FieldName, WireValue>();
   const hlc = new Map<FieldName, HlcString>();
-  const diff3Base = new Map<FieldName, WireValue>();
+  const relayFields = new Map<FieldName, WireValue>();
+  const relayHlc = new Map<FieldName, HlcString>();
   const nulls = decodeNullFields(row[NULL_FIELDS_COLUMN]);
   for (const name of Object.keys(definitions)) {
     const field = fieldName(name);
@@ -350,39 +360,51 @@ function decodeLocalRow(
       // generated from the schema reads every field from there, base fields included, and a
       // row hydrated without them is a row whose id reads as empty.
       if (typeof raw === "string") fields.set(field, raw);
-    } else {
+    } else if (raw !== undefined && raw !== null) {
       // Read back by what the field declares, which is what the column was written as. A
       // blanket `JSON.parse` here would fail on the raw text a TEXT column now holds.
-      if (raw !== undefined && raw !== null) fields.set(field, decodeFieldValue(definitions[name], raw));
-      else if (nulls.has(field)) fields.set(field, null);
-      // The diff3 ancestor is not a queryable column (nothing outside the merge reads it),
-      // so it stays wire-encoded and comes back through the wire decoder.
-      const rawBase = row[`_weft_base_${field}`];
-      if (rawBase !== undefined && rawBase !== null) diff3Base.set(field, decodeWireValue(String(rawBase)));
+      fields.set(field, decodeFieldValue(definitions[name], raw));
+    } else if (nulls.has(field)) {
+      fields.set(field, null);
     }
+    // Nothing outside the sync path reads the relay's copy, so it is not a queryable column and
+    // comes back wire-encoded through the wire decoder. That also keeps a field the relay has said
+    // nothing about apart from one it holds as null, which no typed column can do.
+    const rawRelay = row[`_weft_relay_${field}`];
+    if (rawRelay !== undefined && rawRelay !== null) relayFields.set(field, decodeWireValue(String(rawRelay)));
     const rawHlc = row[`_weft_hlc_${field}`];
     if (typeof rawHlc === "string") hlc.set(field, rawHlc as HlcString);
+    const rawRelayHlc = row[`_weft_relay_hlc_${field}`];
+    if (typeof rawRelayHlc === "string") relayHlc.set(field, rawRelayHlc as HlcString);
   }
-  const deletedHlc = nullableString(column(row, "_weft_deleted_hlc"));
-  const internals: LocalRowInternals = {
-    _weft_first_synced_at: nullableNumber(column(row, "_weft_first_synced_at")),
-    _weft_rev: requiredNumber(column(row, "_weft_rev")),
-    _weft_dirty: requiredNumber(column(row, "_weft_dirty")),
-    // A row whose register holds something that is not a stamp would read as live, and the row a
-    // person deleted would be back on screen after a reload.
-    deletedHlc: deletedHlc !== null && isHlcString(deletedHlc) ? deletedHlc : null,
-    serverSeq: nullableNumber(column(row, "_weft_server_seq")),
-    hlc,
-    diff3Base,
-  };
   return {
     id: rowId(requiredString(column(row, "id"))),
     scopeId: scopeId(requiredString(column(row, "scope_id"))),
     tableName: tableNameValue,
     created: requiredString(column(row, "created")),
     fields,
-    internals,
+    hlc,
+    // A row whose register holds something that is not a stamp would read as live, and the row a
+    // person deleted would be back on screen after a reload.
+    deletedHlc: decodeRegister(column(row, "_weft_deleted_hlc")),
+    relay: {
+      fields: relayFields,
+      hlc: relayHlc,
+      deletedHlc: decodeRegister(column(row, "_weft_relay_deleted_hlc")),
+      registerHlc: decodeRegister(column(row, "_weft_relay_register_hlc")),
+      serverSeq: nullableNumber(column(row, "_weft_server_seq")),
+      firstSeenAt: nullableNumber(column(row, "_weft_first_synced_at")),
+    },
+    internals: {
+      _weft_rev: requiredNumber(column(row, "_weft_rev")),
+      _weft_dirty: requiredNumber(column(row, "_weft_dirty")),
+    },
   };
+}
+
+function decodeRegister(value: SqlRow[string]): HlcString | null {
+  const raw = nullableString(value);
+  return raw !== null && isHlcString(raw) ? raw : null;
 }
 
 function decodeOutboxOp(row: SqlRow): OutboxOp {

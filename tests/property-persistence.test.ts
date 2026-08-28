@@ -335,11 +335,11 @@ function localState(client: import("weftdb/client").WeftClient): readonly string
         scopeId: row.scopeId,
         created: row.created,
         fields,
-        firstSyncedAt: row.internals._weft_first_synced_at,
+        firstSyncedAt: row.relay.firstSeenAt,
         dirty: row.internals._weft_dirty,
-        deletedHlc: row.internals.deletedHlc,
-        hlc: [...row.internals.hlc.entries()].sort(([left], [right]) => left.localeCompare(right)),
-        diff3Base: [...row.internals.diff3Base.entries()].sort(([left], [right]) => left.localeCompare(right)),
+        deletedHlc: row.deletedHlc,
+        hlc: [...row.hlc.entries()].sort(([left], [right]) => left.localeCompare(right)),
+        diff3Base: [...row.relay.fields.entries()].sort(([left], [right]) => left.localeCompare(right)),
       });
     })
     .sort();

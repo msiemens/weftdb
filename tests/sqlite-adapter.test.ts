@@ -59,7 +59,7 @@ test("the generated SQL runs on a SQLite that is not the Node binding", async ()
   const hydrated = await store.hydrate(scopeId("sqlite-portable"), deviceId("device"));
   assert.equal(hydrated.getRow(tableName("tasks"), rowId("task-1"))?.fields.get(fieldName("title")), "portable");
   assert.deepEqual(
-    (await tableColumns(db.executor, "tasks")).includes("_weft_base_notes"),
+    (await tableColumns(db.executor, "tasks")).includes("_weft_relay_notes"),
     true,
     "the generated DDL did not survive stock sqlite3",
   );
@@ -113,9 +113,28 @@ test("client SQLite adapter adds missing columns for a newer additive schema", a
   assert.equal(row?.fields.get(fieldName("done")), false);
   assert.equal(row?.fields.get(fieldName("status")), "open");
   assert.equal(row?.fields.has(fieldName("notes")), false);
+  // The relay's copy of every field the newer schema declares, added beside the ones the first
+  // schema installed. A field the first build never had has no column at all until this runs.
   assert.deepEqual(
-    (await tableColumns(db.executor, "tasks")).filter((name) => name.startsWith("_weft_base_")),
-    ["_weft_base_notes"],
+    (await tableColumns(db.executor, "tasks")).filter((name) => name.startsWith("_weft_relay_")).sort(),
+    [
+      "_weft_relay_created",
+      "_weft_relay_deleted_hlc",
+      "_weft_relay_done",
+      "_weft_relay_hlc_created",
+      "_weft_relay_hlc_done",
+      "_weft_relay_hlc_id",
+      "_weft_relay_hlc_notes",
+      "_weft_relay_hlc_scope_id",
+      "_weft_relay_hlc_status",
+      "_weft_relay_hlc_title",
+      "_weft_relay_id",
+      "_weft_relay_notes",
+      "_weft_relay_register_hlc",
+      "_weft_relay_scope_id",
+      "_weft_relay_status",
+      "_weft_relay_title",
+    ],
   );
 });
 
@@ -193,7 +212,7 @@ test("client SQLite hydrate only restores state for the requested scope", async 
           [
             ...new Set(
               [...hydrated.rows.values()]
-                .filter((record) => record.internals.deletedHlc !== null)
+                .filter((record) => record.deletedHlc !== null)
                 .map((record) => record.scopeId),
             ),
           ],

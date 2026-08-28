@@ -45,7 +45,7 @@ function values(input: Record<string, WireValue>): Record<FieldName, WireValue> 
 /** The keys whose liveness register is set (§5.9), which is where a delete leaves a row. */
 function deletedKeys(client: WeftClient): readonly string[] {
   return [...client.rows.entries()]
-    .filter(([, row]) => row.internals.deletedHlc !== null)
+    .filter(([, row]) => row.deletedHlc !== null)
     .map(([key]) => key)
     .sort();
 }
@@ -58,7 +58,7 @@ function deletedKeys(client: WeftClient): readonly string[] {
  */
 function liveKeys(client: WeftClient): readonly string[] {
   return [...client.rows.entries()]
-    .filter(([, row]) => row.internals.deletedHlc === null)
+    .filter(([, row]) => row.deletedHlc === null)
     .map(([key]) => key)
     .sort();
 }

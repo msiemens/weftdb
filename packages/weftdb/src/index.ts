@@ -130,6 +130,7 @@ export type {
   QueryLifecycleSource,
   QuerySnapshot,
   ReactiveSqlQuery,
+  RelayRow,
   RetentionCandidate,
   RowSelect,
   ScopedRowQuery,

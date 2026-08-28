@@ -84,7 +84,7 @@ test("a flush with no pull behind it still learns what the relay took", async ()
   await client.flushWith(inProcessTransport(server));
 
   assert.equal(
-    client.rows.get(`${TODOS}\0${ROW}`)?.internals.diff3Base.get(NOTES),
+    client.rows.get(`${TODOS}\0${ROW}`)?.relay.fields.get(NOTES),
     "first",
     "the ancestor was never recorded",
   );

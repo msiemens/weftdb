@@ -696,7 +696,7 @@ export class WeftWorkerHost {
       // discarded. A key it holds with the liveness register set was deleted (§5.9). The page can
       // show none of the three, so each crosses as a removal, and the key is the only handle left
       // to name the first two by.
-      if (row === undefined || row.internals.deletedHlc !== null) removed.push(key);
+      if (row === undefined || row.deletedHlc !== null) removed.push(key);
       else rows.push(toWireRow(row));
     }
     return { rows, removed };

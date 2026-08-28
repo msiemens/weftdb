@@ -45,8 +45,8 @@ normally on every open, and nothing moves until its code changes.
 Before a device's first sync after an upgrade, its local SQLite database only has the columns an
 earlier schema created. `SqliteClientStore.installSchema()` creates any table the current schema
 adds, and adds whatever column that schema expects and an existing table lacks. That covers the
-field itself, its `_weft_hlc_<field>` stamp column, and, for a field whose
-[merge annotation](/concepts/merge-model/) is `diff3`, its `_weft_base_<field>` column. This runs on
+field itself, its `_weft_hlc_<field>` stamp column, and the `_weft_relay_<field>` and
+`_weft_relay_hlc_<field>` columns holding the value the relay last reported. This runs on
 every open, so a device that skipped several schema versions while offline catches up in one pass.
 
 Reconciliation only ever adds a column. It does not compare an existing column's stored type
@@ -119,14 +119,14 @@ ON CONFLICT(scope_id) DO UPDATE SET
 
 ## Choosing what is safe to change
 
-| Change                      | What the client does locally                                                  | Position                                                                                                                                                                    |
-| --------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Adding a field              | Adds the missing column on next open                                          | Safe: the supported path                                                                                                                                                    |
-| Removing a field            | Leaves the old column and its data in place                                   | Safe: nothing is dropped, though the evolution check below flags it                                                                                                         |
-| Renaming a field            | Leaves the old column, starts the new one empty                               | Not safe as a plain rename: treat it as a remove and an add, migrating the value in application code if it must carry over                                                  |
-| Changing a merge annotation | Adds `_weft_base_<field>` if the new annotation is `diff3`, otherwise nothing | Safe at the storage layer                                                                                                                                                   |
-| Changing a field's type     | Leaves the existing column's declared type as it was                          | Not safe once a device has already stored the field under the old type                                                                                                      |
-| Changing an enum's values   | Leaves the existing column's `CHECK` constraint as it was                     | Not safe: the old column refuses a value the new build writes. The allowed values are part of the schema hash, so the version gate below is what keeps the two builds apart |
+| Change                      | What the client does locally                                  | Position                                                                                                                                                                    |
+| --------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Adding a field              | Adds the missing column on next open                          | Safe: the supported path                                                                                                                                                    |
+| Removing a field            | Leaves the old column and its data in place                   | Safe: nothing is dropped, though the evolution check below flags it                                                                                                         |
+| Renaming a field            | Leaves the old column, starts the new one empty               | Not safe as a plain rename: treat it as a remove and an add, migrating the value in application code if it must carry over                                                  |
+| Changing a merge annotation | Adds no column: every field already carries the same sidecars | Safe at the storage layer                                                                                                                                                   |
+| Changing a field's type     | Leaves the existing column's declared type as it was          | Not safe once a device has already stored the field under the old type                                                                                                      |
+| Changing an enum's values   | Leaves the existing column's `CHECK` constraint as it was     | Not safe: the old column refuses a value the new build writes. The allowed values are part of the schema hash, so the version gate below is what keeps the two builds apart |
 
 `lintAdditiveEvolution()`, from `weftdb/codegen`, compares two schema definitions and reports every
 non-additive change: a removed collection or field, a changed `type` or `merge`, a changed set of

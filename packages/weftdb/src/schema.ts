@@ -500,9 +500,9 @@ const FRAMEWORK_TABLES: ReadonlySet<string> = new Set(["outbox", "outbox_quarant
  * already carry the separator, so a collection `a_b` and an indexed `a.b` arrive as one name
  * without either declaration looking unusual.
  *
- * `_weft_` covers the columns the generator adds per field, `_weft_hlc_<field>` and
- * `_weft_base_<field>`, as well as the four fixed columns, and folding the prefix is what keeps
- * `_WEFT_rev` out.
+ * `_weft_` covers the columns the generator adds per field, `_weft_hlc_<field>`,
+ * `_weft_relay_<field>` and `_weft_relay_hlc_<field>`, as well as the fixed columns, and folding
+ * the prefix is what keeps `_WEFT_rev` out.
  */
 export function assertDistinctSqlNames(collections: Readonly<Record<string, CollectionDefinition>>): void {
   const tables = new Map<string, string>();

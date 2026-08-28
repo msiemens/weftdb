@@ -438,15 +438,17 @@ function localRow(id: RowId, title: string, table: TableName = TASKS): LocalRow 
     tableName: table,
     created: "2024-01-01T00:00:00.000Z",
     fields: new Map<FieldName, WireValue>([[TITLE, title]]),
-    internals: {
-      _weft_first_synced_at: null,
-      _weft_rev: 1,
-      _weft_dirty: 0,
-      deletedHlc: null,
-      serverSeq: null,
+    hlc: new Map(),
+    deletedHlc: null,
+    relay: {
+      fields: new Map(),
       hlc: new Map(),
-      diff3Base: new Map(),
+      deletedHlc: null,
+      registerHlc: null,
+      serverSeq: null,
+      firstSeenAt: null,
     },
+    internals: { _weft_rev: 1, _weft_dirty: 0 },
   };
 }
 

@@ -184,7 +184,7 @@ function client(device: string): WeftClient {
 /** The keys whose liveness register is set (§5.9), which is where a delete leaves a row. */
 function deletedKeys(target: WeftClient): readonly string[] {
   return [...target.rows.entries()]
-    .filter(([, row]) => row.internals.deletedHlc !== null)
+    .filter(([, row]) => row.deletedHlc !== null)
     .map(([key]) => key)
     .sort();
 }

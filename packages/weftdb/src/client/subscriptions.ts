@@ -328,11 +328,12 @@ function rowMatches(row: LocalRow, key: QueryKey): boolean {
 }
 
 /**
- * Whether a row's liveness register is clear (§5.9). A deleted row keeps its fields and its place
- * in `rows`, so every read path has to ask, and this is the one that answers for both of them.
+ * Whether the liveness register this device shows is clear (§5.9), which is the register a query
+ * answers on. A deleted row keeps its fields and its place in `rows`, so every read path has to
+ * ask, and this is the one that answers for both of them.
  */
 function isLive(row: LocalRow): boolean {
-  return row.internals.deletedHlc === null;
+  return row.deletedHlc === null;
 }
 
 /**

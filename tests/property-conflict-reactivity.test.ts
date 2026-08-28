@@ -174,7 +174,7 @@ test("§9.37 removing the markers by hand clears the conflict with no residue", 
         assert.deepEqual(scanForConflicts(device.client.listRows(TASKS)), [], "a conflict record survived");
         assert.equal(device.client.quarantine.length, 0, "resolving left quarantine residue");
         assert.equal(
-          device.client.rows.get(localKey(TASKS, row))?.internals.diff3Base.get(NOTES),
+          device.client.rows.get(localKey(TASKS, row))?.relay.fields.get(NOTES),
           resolution,
           "the diff3 base was not advanced to the resolved text",
         );
@@ -473,15 +473,17 @@ function localRow(id: RowId, fields: readonly (readonly [FieldName, WireValue])[
     tableName: table,
     created: "2024-01-01T00:00:00.000Z",
     fields: new Map(fields),
-    internals: {
-      _weft_first_synced_at: null,
-      _weft_rev: 1,
-      _weft_dirty: 0,
-      deletedHlc: null,
-      serverSeq: null,
+    hlc: new Map(),
+    deletedHlc: null,
+    relay: {
+      fields: new Map(),
       hlc: new Map(),
-      diff3Base: new Map(),
+      deletedHlc: null,
+      registerHlc: null,
+      serverSeq: null,
+      firstSeenAt: null,
     },
+    internals: { _weft_rev: 1, _weft_dirty: 0 },
   };
 }
 

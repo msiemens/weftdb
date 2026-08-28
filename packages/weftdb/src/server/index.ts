@@ -76,7 +76,15 @@ export type HandshakeResponse =
 
 export interface PushAck {
   txnId: TxnId;
-  firstSeenAtByRow: RowFirstSeen[];
+  /**
+   * Every row the transaction touched, as this server holds it once the transaction has been
+   * applied. It carries `first_seen_at` (§5.8) and the liveness register (§5.9), and the register is
+   * why the whole record travels. A delete or restore that loses the register's comparison is
+   * carried out by doing nothing at all, advancing no `server_seq` and acknowledging the push, so no
+   * later record reaches the device that sent it and the ack is the only thing that can say what the
+   * register holds.
+   */
+  rows: RowRecord[];
   /**
    * The records that beat a `set` in this transaction, for the device that sent it.
    *
@@ -88,12 +96,6 @@ export interface PushAck {
    * and is answered with the same value.
    */
   supersededBy: FieldRecord[];
-}
-
-export interface RowFirstSeen {
-  tableName: TableName;
-  rowId: RowId;
-  firstSeenAt: number;
 }
 
 export interface PullBatch {
@@ -373,7 +375,7 @@ export class WeftServer {
   }
 
   private applyTxn(scopeId: ScopeId, txnId: TxnId, ops: WeftOp[]): PushAck {
-    const firstSeenAtByRow: RowFirstSeen[] = [];
+    const touched = new Set<StoreKey>();
     const supersededBy: FieldRecord[] = [];
     // Row ops settle existence and class before any field lands, so a batch reordered in
     // transit applies identically to one delivered in emission order.
@@ -385,9 +387,7 @@ export class WeftServer {
       } else if (!row) {
         row = this.ensureRow(op, "row");
       }
-      if (!firstSeenAtByRow.some((ack) => ack.tableName === op.tableName && ack.rowId === op.rowId)) {
-        firstSeenAtByRow.push({ tableName: op.tableName, rowId: op.rowId, firstSeenAt: row.firstSeenAt });
-      }
+      touched.add(rowId);
       if (op.kind === "set") {
         const winner = this.applyField(op);
         if (winner) supersededBy.push(winner);
@@ -405,7 +405,13 @@ export class WeftServer {
         if (op.kind === "restore") this.replayRowFields(op, scopeId);
       }
     }
-    return { txnId, firstSeenAtByRow, supersededBy };
+    // Read once the whole transaction has been applied, so a record carries the register a later
+    // op of the same transaction moved.
+    const rows = [...touched].flatMap((key) => {
+      const row = this.rows.get(key);
+      return row === undefined ? [] : [{ ...row }];
+    });
+    return { txnId, rows, supersededBy };
   }
 
   /** The record that beat this write, where it lost. */
