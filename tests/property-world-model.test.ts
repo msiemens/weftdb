@@ -82,6 +82,9 @@ test("the invariant registry covers the world-checkable §9 invariants", async (
     "§5.8.unsent",
     "§8.2.rev",
     "§5.5.move",
+    // The kind a device queues to open a row, and the class the relay stamps from it.
+    "§5.3.kind",
+    "§5.3.class",
   ];
   for (const id of expected) {
     if (!covered.has(id)) throw new Error(`the world model no longer checks ${id}`);
@@ -549,6 +552,53 @@ test("every save of an appended row describes it as append-class", async () => {
   for (const kinds of saved) {
     if (kinds.includes("create")) throw new Error(`a save described the event log row's outbox as ${kinds.join(",")}`);
   }
+});
+
+test("discarding a transaction takes away every row it opened, the event log included", async () => {
+  // The history `createWithEvent(d1, r2, create first), create(d0, r2), injectRejection` shrank to,
+  // written out because it needs no rejection to reach. A `create` and an `append` under one
+  // transaction, set aside whole by a snapshot (§5.5, §9.14), and then discarded.
+  //
+  // Discarding is "drop the local change and re-pull" (§5.5), and the transaction never reached
+  // the relay, so neither row is in the scope under any id. A row left behind here is on this
+  // device and nowhere else for the rest of the history, which is the divergence §9.3 forbids.
+  // §9.18 keeps the relay's event rows, and a row whose opening transaction was discarded was
+  // never one of them.
+  const world = createWorld(2);
+  const device = deviceAt(world, 0).client;
+  const task = rowId("row-0");
+  const event = rowId("event-0");
+  const shared = txnId("shared");
+
+  await device.create(
+    TASKS,
+    task,
+    {
+      [TITLE]: "a task",
+      [STATUS]: "open",
+      [NOTES]: BASE_NOTES,
+      [RANK]: "a:only",
+      [CONSUMED_AT]: world.now,
+      [AUTO_DELETE_DAYS]: 30,
+    },
+    shared,
+  );
+  await device.append(EVENTS, event, { [fieldName("task_id")]: task, [STATUS]: "open" }, shared);
+
+  await device.applySnapshot(world.server.snapshot(world.scopeId));
+  if (!device.quarantine.some((op) => op.tableName === EVENTS && op.kind === "append")) {
+    throw new Error("the snapshot left the append out of the transaction it set aside");
+  }
+  await device.discardQuarantinedTxn(shared);
+
+  if (device.getRow(TASKS, task) !== undefined) throw new Error("the discarded task stayed on the device");
+  if (device.getRow(EVENTS, event) !== undefined) {
+    throw new Error("the discarded event log row stayed on the device");
+  }
+
+  await quiesce(world);
+  const left = disagreements(world);
+  if (left.length !== 0) throw new Error(`a discarded transaction left ${left.join(", ")}`);
 });
 
 test("a restore handed no values at all comes back holding every field the row had", async () => {

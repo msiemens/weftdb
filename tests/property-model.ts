@@ -582,6 +582,61 @@ function appendEvent(device: number, row: number, status: string): WorldCommand 
   });
 }
 
+/**
+ * Opens a task and logs an event for it under one transaction id. The relay stamps `rows.class`
+ * from the kind of the op that opened each row (§5.3), and an append-class row is refused every
+ * later `set`, `delete` and `restore` from every device (§9.23), so a class landing on the wrong
+ * row of a transaction closes the task to editing and leaves the event log open to it. Every other
+ * command that opens a row keeps one kind per transaction, so no generated history had a `create`
+ * and an `append` under one id for the stamping to tell apart.
+ *
+ * The order is drawn because only the create-first half reaches an `append` that has a queued
+ * `create` ahead of it under the same id.
+ */
+function createTaskWithEvent(device: number, row: number, title: string, appendFirst: boolean): WorldCommand {
+  const label = `createWithEvent(d${device}, r${row}, ${appendFirst ? "append" : "create"} first)`;
+  return command(label, async (model, world) => {
+    const target = deviceAt(world, device);
+    const id = rowAt(model.rows, row);
+    if (localState(target.client, TASKS, id) !== "absent") return;
+    const transaction = nextTxn(world, "create-with-event");
+    // A prefix of its own, because `appendEvent` reads `world.txnCounter` before minting its
+    // transaction and this reads it after, so the two share the counter and would otherwise
+    // collide on an id the relay refuses a second `append` for.
+    const event = rowId(`logged-event-${world.txnCounter}`);
+    const openTask = async (): Promise<void> => {
+      await target.client.create(
+        TASKS,
+        id,
+        {
+          [TITLE]: title,
+          [STATUS]: "open",
+          [NOTES]: BASE_NOTES,
+          [RANK]: nextRank(target),
+          [CONSUMED_AT]: world.now,
+          [AUTO_DELETE_DAYS]: 30,
+        },
+        transaction,
+      );
+    };
+    const logEvent = async (): Promise<void> => {
+      await target.client.append(
+        EVENTS,
+        event,
+        { [fieldName("task_id")]: id, [fieldName("status")]: "open" },
+        transaction,
+      );
+    };
+    if (appendFirst) {
+      await logEvent();
+      await openTask();
+    } else {
+      await openTask();
+      await logEvent();
+    }
+  });
+}
+
 function createInvoiceWithLines(
   device: number,
   invoice: number,
@@ -849,6 +904,9 @@ export function worldCommands(maxCommands = 100, replayPath?: string): fc.Arbitr
         .tuple(deviceArb, rowArb, rowArb, textArb)
         .map(([device, first, second, value]) => bulkEdit(device, first, second, value)),
       fc.tuple(deviceArb, rowArb, textArb).map(([device, row, status]) => appendEvent(device, row, status)),
+      fc
+        .tuple(deviceArb, rowArb, textArb, fc.boolean())
+        .map(([device, row, title, appendFirst]) => createTaskWithEvent(device, row, title, appendFirst)),
       fc
         .tuple(deviceArb, invoiceArb, fc.integer({ min: 0, max: 2 }), fc.option(fc.integer({ min: 0, max: 900 })))
         .map(([device, invoice, children, override]) => createInvoiceWithLines(device, invoice, children, override)),

@@ -197,6 +197,42 @@ export const STEP_INVARIANTS: readonly WorldInvariant[] = [
     },
   },
   {
+    id: "§5.3.kind",
+    title: "the op a device queues to open a row carries the kind its collection is declared with",
+    check: (world) => {
+      // The kind of the op that opens a row is what stamps `rows.class` (§5.3), and the class
+      // decides for the rest of the row's life whether a `set`, `delete` or `restore` is refused
+      // (§9.23). An event log opened by a `create` accepts all of them and an ordinary row opened
+      // by an `append` accepts none, so the kind is checked where it is queued, which is also what
+      // a device persists and would replay after a crash.
+      for (const device of [...world.devices, world.neighbour]) {
+        for (const op of [...device.client.outbox, ...device.client.quarantine]) {
+          if (op.kind !== "create" && op.kind !== "append") continue;
+          assert.equal(
+            op.kind,
+            op.tableName === EVENTS ? "append" : "create",
+            `${device.client.deviceId} queued a ${op.kind} to open ${op.tableName} row ${op.rowId}`,
+          );
+        }
+      }
+    },
+  },
+  {
+    id: "§5.3.class",
+    title: "the relay holds every row in the class of the collection it was opened in",
+    check: (world) => {
+      for (const scope of [world.scopeId, world.neighbour.client.scopeId]) {
+        for (const row of world.server.snapshot(scope).rows) {
+          assert.equal(
+            row.class,
+            row.tableName === EVENTS ? "append" : "row",
+            `the relay holds ${row.tableName} row ${row.rowId} as class ${row.class}`,
+          );
+        }
+      }
+    },
+  },
+  {
     id: "§9.14",
     title: "a transaction is set aside whole, so the relay never applies a fragment of one",
     check: (world) => {
