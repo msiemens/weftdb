@@ -13,9 +13,20 @@
 import assert from "node:assert/strict";
 import { MessageChannel } from "node:worker_threads";
 import { test } from "vitest";
-import { fieldName, rowId, tableName, txnId, wireText, type ScopeId, type WeftOp } from "weftdb/core";
+import {
+  fieldName,
+  rowId,
+  tableName,
+  txnId,
+  wireText,
+  type HandshakeRequest,
+  type HandshakeResponse,
+  type PullBatch,
+  type ScopeId,
+  type Snapshot,
+  type WeftOp,
+} from "weftdb/core";
 import { defineSchema, S, schemaHash, type SchemaDefinition } from "weftdb/schema";
-import type { HandshakeRequest, HandshakeResponse, PullBatch, Snapshot } from "weftdb/server";
 import {
   compileOnlyKysely,
   deviceIdForScope,

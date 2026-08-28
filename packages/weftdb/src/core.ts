@@ -125,6 +125,89 @@ export interface Rejection {
   serverHlc?: HlcString;
 }
 
+export interface FieldRecord {
+  scopeId: ScopeId;
+  tableName: TableName;
+  rowId: RowId;
+  field: FieldName;
+  value: WireValue;
+  hlc: HlcString;
+  serverSeq: number;
+  txnId: TxnId;
+}
+
+export interface RowRecord {
+  scopeId: ScopeId;
+  tableName: TableName;
+  rowId: RowId;
+  firstSeenAt: number;
+  class: RowClass;
+  deletedHlc: HlcString | null;
+  /** Highest HLC ever written to the liveness register, by a delete or by a restore. */
+  registerHlc: HlcString | null;
+  serverSeq: number;
+}
+
+export interface HandshakeRequest {
+  scopeId: ScopeId;
+  deviceId: DeviceId;
+  schemaHash: SchemaHash;
+  schemaVersion: number;
+  lastServerSeq: number;
+  /** The epoch the cursor was counted in, absent on a device that has never synced. */
+  epoch?: string;
+}
+
+export type HandshakeResponse =
+  { ok: true; epoch: string } | { ok: false; reason: "schema_mismatch" | "resync_required"; epoch: string };
+
+export interface PushAck {
+  txnId: TxnId;
+  /**
+   * Every row the transaction touched, as this server holds it once the transaction has been
+   * applied. It carries `first_seen_at` (§5.8) and the liveness register (§5.9), and the register is
+   * why the whole record travels. A delete or restore that loses the register's comparison is
+   * carried out by doing nothing at all, advancing no `server_seq` and acknowledging the push, so no
+   * later record reaches the device that sent it and the ack is the only thing that can say what the
+   * register holds.
+   */
+  rows: RowRecord[];
+  /**
+   * The records that beat a `set` in this transaction, for the device that sent it.
+   *
+   * A write losing the stamp comparison is still acknowledged because it was valid and it
+   * arrived. The device drops an acknowledged op from its outbox and keeps what it wrote, and the
+   * record that beat it kept the sequence it already had, below that device's cursor, where no
+   * incremental pull reaches it again. Carrying the winner back on the acknowledgement closes that
+   * gap, and it survives redelivery because a second push of the same op loses to the same record
+   * and is answered with the same value.
+   */
+  supersededBy: FieldRecord[];
+}
+
+export interface PullBatch {
+  serverSeq: number;
+  /** Which run of the scope's history `serverSeq` counts in. See `ScopeState.epoch`. */
+  epoch: string;
+  /**
+   * The scope's floor at the moment of the read. A client whose cursor is below it cannot be
+   * brought up to date incrementally, because what it missed has been hard-purged (§5.9).
+   */
+  tombstoneFloorSeq: number;
+  fields: FieldRecord[];
+  rows: RowRecord[];
+}
+
+export interface Snapshot extends PullBatch {
+  schemaHash?: SchemaHash;
+}
+
+/**
+ * A push is transaction-granular, so it can half succeed. `acks` names the transactions that
+ * were applied whether or not a later one was rejected.
+ */
+export type PushOutcome = { ok: true; acks: PushAck[] } | { ok: false; rejection: Rejection; acks: PushAck[] };
+
 const HLC_WALL_WIDTH = 15;
 const HLC_COUNTER_WIDTH = 6;
 export const HLC_MAX_WALL_MS = 36 ** HLC_WALL_WIDTH - 1;

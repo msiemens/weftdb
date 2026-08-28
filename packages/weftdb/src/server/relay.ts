@@ -1,6 +1,18 @@
-import { deviceId, isWeftOp, scopeId, type DeviceId, type ScopeId, type SchemaHash, type WeftOp } from "weftdb/core";
+import {
+  deviceId,
+  isWeftOp,
+  scopeId,
+  type DeviceId,
+  type HandshakeRequest,
+  type HandshakeResponse,
+  type PullBatch,
+  type PushOutcome,
+  type ScopeId,
+  type SchemaHash,
+  type WeftOp,
+} from "weftdb/core";
 import { contentAddressSnapshot, type SnapshotEnvelope } from "./snapshot.ts";
-import type { HandshakeRequest, HandshakeResponse, PullBatch, PushOutcome, WeftServer } from "./index.ts";
+import type { WeftServer } from "./weft-server.ts";
 
 export interface AuthContext {
   readonly scopeId: ScopeId;

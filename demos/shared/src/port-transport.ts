@@ -25,8 +25,15 @@
 // without being touched. One tab pushes, the relay tells the others, and each of them runs the
 // sync it would otherwise have run at its next poll. The notice carries the scope and the
 // sequence and no records, so acting on it is an ordinary pull through the ordinary path.
-import type { ScopeId, WeftOp } from "weftdb/core";
-import type { HandshakeRequest, HandshakeResponse, PullBatch, PushOutcome, Snapshot } from "weftdb/server";
+import type {
+  HandshakeRequest,
+  HandshakeResponse,
+  PullBatch,
+  PushOutcome,
+  ScopeId,
+  Snapshot,
+  WeftOp,
+} from "weftdb/core";
 import { snapshotFromEnvelope, type SnapshotEnvelope } from "weftdb/server/snapshot";
 import type { ScopeAdvanced, SocketTransport } from "weftdb/client";
 

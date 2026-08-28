@@ -5,27 +5,22 @@ import {
   scopeId,
   tableName,
   txnId,
+  type FieldRecord,
+  type HandshakeRequest,
+  type HandshakeResponse,
   type HlcString,
+  type PullBatch,
+  type PushOutcome,
+  type RowRecord,
   type ScopeId,
+  type Snapshot,
   type WeftOp,
 } from "weftdb/core";
 import { decodeWireValue, encodeWireValue, type SqlExecutor, type SqlRow } from "weftdb/shared";
 import { generateServerDdl } from "weftdb/codegen";
 import { splitSql } from "../sql.ts";
-import {
-  fieldKey,
-  rowKey,
-  WeftServer,
-  type DeviceRecord,
-  type FieldRecord,
-  type HandshakeRequest,
-  type HandshakeResponse,
-  type PullBatch,
-  type PushOutcome,
-  type RowRecord,
-  type ScopeState,
-  type Snapshot,
-} from "./index.ts";
+import { WeftServer } from "./weft-server.ts";
+import { deviceKey, fieldKey, rowKey, type DeviceRecord, type ScopeState } from "./store.ts";
 
 export class SqliteWeftServer extends WeftServer {
   readonly executor: SqlExecutor;
@@ -86,7 +81,7 @@ export class SqliteWeftServer extends WeftServer {
       this.loadScope(scope.scopeId);
     }
     for (const device of this.executor.all(devicesStatement())) {
-      this.devices.set(deviceStoreKey(device.scopeId, device.deviceId), device);
+      this.devices.set(deviceKey(device.scopeId, device.deviceId), device);
     }
   }
 
@@ -331,8 +326,4 @@ function nullableString(value: SqlRow[string]): string | null {
 function requiredNumber(value: SqlRow[string]): number {
   if (typeof value !== "number") throw new Error("expected SQL number");
   return value;
-}
-
-function deviceStoreKey(scopeIdValue: ScopeId, deviceIdValue: import("weftdb/core").DeviceId): string {
-  return `${scopeIdValue}\0${deviceIdValue}`;
 }

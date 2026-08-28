@@ -11,8 +11,7 @@ import { SqliteClientStore } from "weftdb/client/sqlite";
 import { openSqliteExecutor, type SqliteExecutor } from "weftdb/server/node-sqlite";
 import { SqliteWeftServer } from "weftdb/server/sqlite";
 import { snapshotDigest, snapshotFromNdjson, snapshotToNdjson, type SnapshotLine } from "weftdb/server/snapshot";
-import type { Snapshot } from "weftdb/server";
-import { deviceId, fieldName, rowId, txnId } from "weftdb/core";
+import { deviceId, fieldName, rowId, txnId, type Snapshot } from "weftdb/core";
 import { WeftClient } from "weftdb/client";
 import {
   AUTO_DELETE_DAYS,

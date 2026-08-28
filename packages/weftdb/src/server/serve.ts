@@ -1,7 +1,7 @@
 // The runnable relay. A Node HTTP listener wraps the fetch-style handler in relay.ts, plus the
 // configuration a deployment needs; this is what the container image runs.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { WeftServer } from "./index.ts";
+import { WeftServer } from "./weft-server.ts";
 import { SqliteWeftServer } from "./sqlite.ts";
 import {
   authContext,

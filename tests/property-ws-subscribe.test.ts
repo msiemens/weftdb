@@ -19,11 +19,11 @@ import {
   tableName,
   txnId,
   type FieldName,
+  type PullBatch,
   type ScopeId,
   type WireValue,
 } from "weftdb/core";
 import { connectSocketTransport, httpTransport, WeftClient, type SocketTransport } from "weftdb/client";
-import type { PullBatch } from "weftdb/server";
 import { startRelay } from "weftdb/server/serve";
 import { authContext } from "weftdb/server/relay";
 import { CHUNK_BYTES } from "weftdb/server/websocket";

@@ -5,8 +5,7 @@
 // schema or an application, and every application writing it again writes the same bugs into
 // it: a status object rebuilt on every read, a channel closed by a cleanup that runs twice, a
 // poll that never stops.
-import type { SchemaHash } from "weftdb/core";
-import type { PullBatch } from "weftdb/server";
+import type { PullBatch, SchemaHash } from "weftdb/core";
 import type { WeftClient } from "./weft-client.ts";
 import type { AsyncSyncTransport } from "./transport.ts";
 import type { SocketTransport } from "./socket-transport.ts";

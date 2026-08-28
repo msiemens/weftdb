@@ -7,9 +7,9 @@
 // wrong is found here deterministically, on every run, with the shortest sequence that produces it.
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { rowId, txnId, wireText, type DeviceId, type RowId } from "weftdb/core";
+import { rowId, txnId, wireText, type DeviceId, type RowId, type Snapshot } from "weftdb/core";
 import { inProcessTransport, WeftClient } from "weftdb/client";
-import { WeftServer, type Snapshot } from "weftdb/server";
+import { WeftServer } from "weftdb/server";
 import {
   localKey,
   localState,

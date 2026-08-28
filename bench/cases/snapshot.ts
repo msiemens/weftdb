@@ -3,7 +3,8 @@
 // measured separately below, because at these sizes neither cost is the other.
 import { sha256Hex } from "weftdb/shared";
 import { contentAddressSnapshot, snapshotToNdjson, type SnapshotEnvelope } from "weftdb/server/snapshot";
-import { WeftServer, type Snapshot } from "weftdb/server";
+import type { Snapshot } from "weftdb/core";
+import { WeftServer } from "weftdb/server";
 import { HASH, SCOPE, benchClient, seedRows } from "../fixtures.ts";
 import {
   consume,

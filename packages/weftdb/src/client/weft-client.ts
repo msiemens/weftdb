@@ -9,26 +9,24 @@ import {
   wireText,
   type DeviceId,
   type FieldName,
+  type FieldRecord,
+  type HandshakeRequest,
+  type HandshakeResponse,
   type HlcString,
+  type PullBatch,
+  type PushAck,
   type Rejection,
   type RowId,
+  type RowRecord,
   type SchemaHash,
   type ScopeId,
   type SetOp,
+  type Snapshot,
   type TableName,
   type TxnId,
   type WeftOp,
   type WireValue,
 } from "weftdb/core";
-import type {
-  FieldRecord,
-  HandshakeRequest,
-  HandshakeResponse,
-  PullBatch,
-  PushAck,
-  RowRecord,
-  Snapshot,
-} from "weftdb/server";
 import type { SchemaDefinition } from "weftdb/schema";
 import type { AsyncSyncTransport, PushResult } from "./transport.ts";
 import {

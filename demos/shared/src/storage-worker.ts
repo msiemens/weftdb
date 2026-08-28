@@ -20,9 +20,16 @@
 // here rather than on the page because the session lives here, and cutting the line where the
 // calls are made is what makes an offline tab an offline *device*, with its work piling up in the
 // outbox exactly as it would with the network gone.
-import type { ScopeId, WeftOp } from "weftdb/core";
+import type {
+  HandshakeRequest,
+  HandshakeResponse,
+  PullBatch,
+  PushOutcome,
+  ScopeId,
+  Snapshot,
+  WeftOp,
+} from "weftdb/core";
 import type { SchemaDefinition } from "weftdb/schema";
-import type { HandshakeRequest, HandshakeResponse, PullBatch, PushOutcome, Snapshot } from "weftdb/server";
 import type { AsyncSyncTransport, SocketHandlers, SocketTransport, WorkerHostPortLike } from "weftdb/client";
 import type { WaSqliteBuild } from "weftdb/client/wasm-sqlite";
 import { serveWeftStorageWorker, type WeftStorageWorker } from "weftdb/client/worker-entry";

@@ -8,12 +8,15 @@ import {
   scopeId,
   tableName,
   txnId,
+  type FieldRecord,
   type HlcString,
   type RowClass,
+  type RowRecord,
+  type Snapshot,
   type WireValue,
 } from "weftdb/core";
 import { sha256Hex } from "weftdb/shared";
-import type { FieldRecord, RowRecord, Snapshot } from "./index.ts";
+import { fieldKey, rowKey } from "./store.ts";
 
 export type SnapshotLine =
   | {
@@ -236,8 +239,8 @@ export function snapshotLines(snapshot: Snapshot): SnapshotLine[] {
   // their rows were inserted. Order is by code unit for the same reason it is everywhere else in
   // the protocol. `localeCompare` weighs characters according to the machine's locale, so two
   // relays holding identical state would content-address it differently.
-  const fields = [...snapshot.fields].sort((left, right) => compareKeys(fieldKeyOf(left), fieldKeyOf(right)));
-  const rows = [...snapshot.rows].sort((left, right) => compareKeys(rowKeyOf(left), rowKeyOf(right)));
+  const fields = [...snapshot.fields].sort((left, right) => compareKeys(fieldKey(left), fieldKey(right)));
+  const rows = [...snapshot.rows].sort((left, right) => compareKeys(rowKey(left), rowKey(right)));
   return [
     {
       type: "header",
@@ -253,14 +256,6 @@ export function snapshotLines(snapshot: Snapshot): SnapshotLine[] {
 
 function compareKeys(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
-}
-
-function fieldKeyOf(record: FieldRecord): string {
-  return `${record.scopeId}\0${record.tableName}\0${record.rowId}\0${record.field}`;
-}
-
-function rowKeyOf(record: RowRecord): string {
-  return `${record.scopeId}\0${record.tableName}\0${record.rowId}`;
 }
 
 function serializeField(record: FieldRecord): SerializedFieldRecord {
