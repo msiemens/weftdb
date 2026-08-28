@@ -3,7 +3,7 @@ import type { SchemaDefinition } from "weftdb/schema";
 import type { AsyncSqlExecutor, SqlStatement, SqlValue } from "weftdb/shared";
 import { queryCacheKey, type CompiledQuery, type QueryBuilderLike } from "./query.ts";
 import { DELETED_HLC_COLUMN } from "./kysely.ts";
-import type { LocalRow, MaterializedRow } from "./index.ts";
+import type { LocalRow, MaterializedRow } from "./row.ts";
 
 export interface QueryKey {
   readonly tableName: TableName;

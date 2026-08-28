@@ -7,7 +7,6 @@ import {
   txnId,
   type FieldName,
   type HlcString,
-  type RowId,
   type ScopeId,
   type TableName,
   type WeftOp,
@@ -26,7 +25,10 @@ import {
 import { generateClientAddMissingColumnDdl, generateClientDdl } from "weftdb/codegen";
 import type { FieldDefinition, SchemaDefinition } from "weftdb/schema";
 import { splitSql } from "../sql.ts";
-import { WeftClient, type LocalRow, type OutboxOp, type QuarantinedOp } from "./index.ts";
+import { WeftClient } from "./weft-client.ts";
+import { localKey, parseLocalKey } from "./row.ts";
+import type { LocalRow } from "./row.ts";
+import type { OutboxOp, QuarantinedOp } from "./outbox.ts";
 
 export class SqliteClientStore {
   readonly executor: AsyncSqlExecutor;
@@ -510,16 +512,6 @@ function nullableNumber(value: SqlRow[string]): number | null {
 
 function quoteIdent(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
-}
-
-function localKey(tableNameValue: TableName, rowIdValue: RowId): string {
-  return `${tableNameValue}\0${rowIdValue}`;
-}
-
-function parseLocalKey(key: string): { readonly tableName: TableName; readonly rowId: RowId } {
-  const [tableNamePart, rowIdPart] = key.split("\0");
-  if (tableNamePart === undefined || rowIdPart === undefined) throw new Error(`invalid local row key: ${key}`);
-  return { tableName: tableName(tableNamePart), rowId: rowId(rowIdPart) };
 }
 
 /** Internal, like every other `_weft_` column. The generated `Database` does not carry it. */

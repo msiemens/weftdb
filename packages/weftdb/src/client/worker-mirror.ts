@@ -24,7 +24,8 @@ import {
 } from "weftdb/core";
 import { SubscriptionEngine, type ReactiveSqlQuery, type RowSelect } from "./subscriptions.ts";
 import { DEFAULT_NAMESPACE } from "./database-key.ts";
-import type { LocalRow, MaterializedRow } from "./index.ts";
+import { localKey } from "./row.ts";
+import type { LocalRow, MaterializedRow } from "./row.ts";
 import type { SessionStatus } from "./session.ts";
 import {
   isDeltaPush,
@@ -446,10 +447,6 @@ function materializeRow(row: LocalRow): MaterializedRow {
 function asIds(value: unknown): readonly RowId[] {
   if (!Array.isArray(value)) throw new Error("the worker answered a watch with no id list");
   return value as readonly RowId[];
-}
-
-function localKey(tableName: TableName, rowId: RowId): string {
-  return `${tableName}\0${rowId}`;
 }
 
 function randomTxnId(): TxnId {

@@ -2,7 +2,7 @@
 // how a statement is answered. `weftdb-react` re-exports these; a source is defined here, and the
 // hooks are one consumer of it.
 import type { ReactiveSqlQuery, RowSelect, SubscriptionEngine } from "./subscriptions.ts";
-import type { LocalRow } from "./index.ts";
+import type { LocalRow } from "./row.ts";
 
 /**
  * What a query key is read against. `useWeftQuerySnapshot` and `useWeftRows` take this because

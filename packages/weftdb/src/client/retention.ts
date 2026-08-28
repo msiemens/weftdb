@@ -1,6 +1,7 @@
 import type { FieldName, RowId, TableName } from "weftdb/core";
 import type { SchemaDefinition } from "weftdb/schema";
-import type { MaterializedRow, WeftClient } from "./index.ts";
+import type { MaterializedRow } from "./row.ts";
+import type { WeftClient } from "./weft-client.ts";
 
 export interface RetentionPolicy {
   readonly defaultAutoDeleteDays?: number;

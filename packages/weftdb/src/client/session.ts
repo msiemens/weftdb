@@ -7,7 +7,7 @@
 // poll that never stops.
 import type { SchemaHash } from "weftdb/core";
 import type { PullBatch } from "weftdb/server";
-import type { WeftClient } from "./index.ts";
+import type { WeftClient } from "./weft-client.ts";
 import type { AsyncSyncTransport } from "./transport.ts";
 import type { SocketTransport } from "./socket-transport.ts";
 

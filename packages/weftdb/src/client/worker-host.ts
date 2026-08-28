@@ -33,7 +33,9 @@ import type { SocketTransport } from "./socket-transport.ts";
 // Type-only, because `./sqlite.ts` pulls the codegen module in with it and the client entry point
 // is kept clear of that. The caller constructs the store.
 import type { SqliteClientStore } from "./sqlite.ts";
-import type { ClientPersistence, LocalRow, WeftClient } from "./index.ts";
+import type { ClientPersistence } from "./persistence.ts";
+import type { LocalRow } from "./row.ts";
+import type { WeftClient } from "./weft-client.ts";
 import type { WireRow, WorkerDelta, WorkerHydrated, WorkerMessage, WorkerMutation, WorkerRequest } from "./worker.ts";
 
 /**
