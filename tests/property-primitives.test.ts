@@ -290,6 +290,7 @@ test("the query engine orders ranks the way the ranks were built", () => {
               _weft_rev: 1,
               _weft_dirty: 0,
               deletedHlc: null,
+              serverSeq: null,
               hlc: new Map(),
               diff3Base: new Map(),
             },

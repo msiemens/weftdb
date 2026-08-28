@@ -418,6 +418,7 @@ function toLocalRow(row: WireRow): LocalRow {
       // A deleted row crosses the port as a removal (`WeftWorkerHost.#moved`), so every row that
       // reaches this thread is one the register says is live.
       deletedHlc: null,
+      serverSeq: null,
       hlc: new Map(),
       diff3Base: new Map(),
     },

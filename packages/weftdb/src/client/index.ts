@@ -63,6 +63,13 @@ export interface LocalRowInternals {
    * restore complete: the field values, the diff3 ancestors and the revision are where they were.
    */
   deletedHlc: HlcString | null;
+  /**
+   * The sequence the relay's row record carried when this device last read it, and null for a row
+   * the relay has never named. It is what the tombstone floor is compared against to decide the
+   * relay has purged this row (§5.9), so a row without one is local work the floor says nothing
+   * about.
+   */
+  serverSeq: number | null;
   hlc: Map<FieldName, HlcString>;
   /**
    * The relay's copy of each diff3 field as this device last saw it, which is what a write authored
@@ -570,7 +577,35 @@ export class WeftClient {
       return;
     }
     this.applyBatch(batch);
+    this.purgeBelowFloor(batch.tombstoneFloorSeq);
     await this.persist();
+  }
+
+  /**
+   * Drops the tombstoned rows the relay has purged. The relay removes every tombstone at or below
+   * `tombstone_floor_seq` (§5.9), so a row this device holds deleted at a sequence the floor covers
+   * is one the scope has no memory of, and holding it longer refuses a `create` on that id here
+   * while another device accepts it (§9.23d).
+   *
+   * A row the device has unsent or set-aside work for stays and goes to quarantine instead, the way
+   * §5.7 has a snapshot treat a row it does not mention. Absence is the one thing a device's own
+   * work speaks to, because the person is the only one who can decide what happens to a write
+   * addressed to a row the scope has since forgotten.
+   */
+  private purgeBelowFloor(floorSeq: number): void {
+    for (const [key, row] of [...this.rows]) {
+      const seq = row.internals.serverSeq;
+      if (isLive(row) || seq === null || seq > floorSeq) continue;
+      const { tableName, rowId } = parseLocalKey(key);
+      if (this.isNamedEventRow(tableName, rowId)) continue;
+      if (this.isDirty(tableName, rowId)) {
+        this.quarantineDirtyRow(tableName, rowId, "row_absent");
+        continue;
+      }
+      this.retireRev(key);
+      this.rows.delete(key);
+      this.touch(key);
+    }
   }
 
   async applySnapshot(snapshot: Snapshot): Promise<void> {
@@ -659,6 +694,10 @@ export class WeftClient {
       // on a different day (§7).
       if (local.internals._weft_first_synced_at !== row.firstSeenAt) {
         local.internals._weft_first_synced_at = row.firstSeenAt;
+        this.touch(key);
+      }
+      if (local.internals.serverSeq !== row.serverSeq) {
+        local.internals.serverSeq = row.serverSeq;
         this.touch(key);
       }
     }
@@ -1284,6 +1323,7 @@ function emptyInternals(rev: number, dirty: number): LocalRowInternals {
     _weft_rev: rev,
     _weft_dirty: dirty,
     deletedHlc: null,
+    serverSeq: null,
     hlc: new Map<FieldName, HlcString>(),
     diff3Base: new Map<FieldName, WireValue>(),
   };

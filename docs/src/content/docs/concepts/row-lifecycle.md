@@ -85,6 +85,12 @@ its row record and every field row stored for it, together, and advances the sco
 floor to cover the sequence number the row last held. After that point the relay holds no record
 that the row id was ever used.
 
+Each device drops its own copy on the same boundary. A device records the sequence number its row
+record last carried, and its next pull removes every tombstone the floor has reached. A device
+below the floor learns the same thing from the snapshot resync its handshake forces. Both paths
+reach the same set of rows, so devices continue to agree about which rows exist. The id then
+becomes available to an explicit `create` again on every device.
+
 That is exactly why a `set` against an absent row has to be rejected rather than treated as an
 implicit create. Without the rejection, two kinds of device could recreate a purged row from a
 single field write. One is a device whose cursor sits below the tombstone floor: its next handshake

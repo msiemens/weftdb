@@ -55,6 +55,37 @@ test("unsent local work survives losing the process", async (t) => {
   );
 });
 
+test("a reloaded device still drops the tombstone the floor covers", async (t) => {
+  const directory = temporaryDirectory(t);
+  const clientPath = join(directory, "client.sqlite");
+  const serverPath = join(directory, "server.sqlite");
+  const DAY = 24 * 60 * 60 * 1000;
+  let now = 1_000;
+
+  using serverDb = openSqliteExecutor(serverPath);
+  const server = new SqliteWeftServer(serverDb, () => now);
+  {
+    using clientDb = openSqliteExecutor(clientPath);
+    const store = new SqliteClientStore(asyncSqlExecutor(clientDb), schema);
+    await store.installSchema();
+    const client = await store.attach(new WeftClient(SCOPE, DEVICE, schema, () => now));
+    await client.create(TASKS, rowId("task-1"), { [TITLE]: "written" }, txnId("create"));
+    await client.syncWith(inProcessTransport(server), schemaHash(schema));
+    await client.delete(TASKS, rowId("task-1"), txnId("delete"));
+    await client.syncWith(inProcessTransport(server), schemaHash(schema));
+  }
+
+  // The relay forgets the row while this device is not running, so nothing it holds can be
+  // compared against the floor unless the row's sequence came back off disk with it.
+  now += 40 * DAY;
+  server.pruneTombstones(SCOPE);
+
+  using clientDb = openSqliteExecutor(clientPath);
+  const hydrated = await new SqliteClientStore(asyncSqlExecutor(clientDb), schema).hydrate(SCOPE, DEVICE);
+  await hydrated.syncWith(inProcessTransport(server), schemaHash(schema));
+  assert.equal(hydrated.rows.has(`${TASKS}\0${rowId("task-1")}`), false, "the tombstone outlived the prune");
+});
+
 test("quarantined work survives losing the process, and can still be repaired", async (t) => {
   const directory = temporaryDirectory(t);
   const clientPath = join(directory, "client.sqlite");

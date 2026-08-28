@@ -147,11 +147,22 @@ ON CONFLICT(scope_id) DO UPDATE SET
 
 export function rehydrateSnapshotNdjson(input: string): string {
   const rows = new Map<string, Map<string, unknown>>();
+  // A snapshot holds every field of every row it names, tombstoned ones included, because a delete
+  // leaves the values in place for a restore (§5.9). Liveness is the row record's register and
+  // nothing in a field record carries it, so a rehydrate that read only the field stream would
+  // insert the retained fields of every deleted row as live data.
+  const tombstoned = new Set<string>();
   for (const line of input.split("\n")) {
     if (line.trim().length === 0) continue;
     const parsed = JSON.parse(line) as unknown;
-    if (!isRecord(parsed) || parsed["type"] !== "field" || !isRecord(parsed["record"])) continue;
+    if (!isRecord(parsed) || !isRecord(parsed["record"])) continue;
     const record = parsed["record"];
+    if (parsed["type"] === "row") {
+      if (record["deletedHlc"] != null)
+        tombstoned.add(`${requiredRecordString(record, "tableName")}\0${requiredRecordString(record, "rowId")}`);
+      continue;
+    }
+    if (parsed["type"] !== "field") continue;
     const tableName = requiredRecordString(record, "tableName");
     const rowId = requiredRecordString(record, "rowId");
     const field = requiredRecordString(record, "field");
@@ -163,7 +174,8 @@ export function rehydrateSnapshotNdjson(input: string): string {
   }
 
   const statements: string[] = ["-- rehydrated from weft snapshot"];
-  const rowsByTable = Map.groupBy([...rows.entries()], ([key]) => key.split("\0")[0] ?? "");
+  const live = [...rows.entries()].filter(([key]) => !tombstoned.has(key));
+  const rowsByTable = Map.groupBy(live, ([key]) => key.split("\0")[0] ?? "");
   for (const [tableName, entries] of rowsByTable) {
     if (tableName.length === 0) continue;
     for (const [, row] of entries) {

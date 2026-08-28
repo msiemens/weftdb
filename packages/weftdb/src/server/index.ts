@@ -280,20 +280,28 @@ export class WeftServer {
 
   private prune(scopeId: ScopeId, olderThanMs: number): number {
     const cutoff = this.now() - olderThanMs;
-    const doomed = [...this.rows.entries()].filter(
-      ([, row]) => row.scopeId === scopeId && row.deletedHlc != null && parseHlc(row.deletedHlc).wallMs <= cutoff,
-    );
-    if (doomed.length === 0) return 0;
-
+    const tombstones = [...this.rows.entries()].filter(([, row]) => row.scopeId === scopeId && row.deletedHlc !== null);
+    const scope = this.scope(scopeId);
     // The floor rises before anything is removed, so a reader that lands in between sees a
     // floor that already covers the rows about to vanish. Rising it after removal would leave a
     // window where the records are gone but the floor still says an incremental pull is enough,
     // which is precisely how a purged row gets stranded on a device (§5.9).
-    const scope = this.scope(scopeId);
-    scope.tombstoneFloorSeq = doomed.reduce(
-      (floor, [, row]) => Math.max(floor, row.serverSeq),
-      scope.tombstoneFloorSeq,
-    );
+    let floor = scope.tombstoneFloorSeq;
+    let aged = 0;
+    for (const [, row] of tombstones) {
+      if (row.deletedHlc === null || parseHlc(row.deletedHlc).wallMs > cutoff) continue;
+      aged += 1;
+      floor = Math.max(floor, row.serverSeq);
+    }
+    if (aged === 0) return 0;
+    scope.tombstoneFloorSeq = floor;
+
+    // The sweep runs to the floor. A device drops its own copy of a row by comparing that row's
+    // sequence against the floor (§5.9), so a tombstone the relay keeps at or below it is one
+    // every device has already forgotten. `server_seq` is assigned when the delete reaches the
+    // relay and `deletedHlc` is stamped by the device that authored it, so a device whose clock
+    // runs behind stamps a delete that arrives after an aged one and is younger than the cutoff.
+    const doomed = tombstones.filter(([, row]) => row.serverSeq <= floor);
 
     for (const [key, row] of doomed) {
       this.touchedRows.add(key);

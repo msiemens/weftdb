@@ -806,6 +806,89 @@ test("§9.23d a set against an absent row is rejected, and only a create brings 
   );
 });
 
+test("§5.9 a device above the floor drops its own tombstone once the floor covers it", async () => {
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 1, max: 4 }), async (rowCount) => {
+      const world = createWorld(1);
+      const client = deviceAt(world, 0).client;
+      const rows = Array.from({ length: rowCount }, (_, index) => rowId(`floor-${index}`));
+      for (const row of rows) await client.create(TASKS, row, taskValues(String(row)), txnId(`create-${row}`));
+      await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
+      for (const row of rows) await client.delete(TASKS, row, txnId(`delete-${row}`));
+      await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
+      // Held, with the register set, which is what a restore reads (§9.23c).
+      for (const row of rows) assert.equal(client.rows.has(localKey(TASKS, row)), true);
+
+      world.now += TOMBSTONE_FLOOR_MS + DAY_MS;
+      world.server.pruneTombstones(world.scopeId);
+      // The cursor stays above the floor, so this is the incremental path and no snapshot runs.
+      // Absence cannot reach the device through a batch, because the relay has no record left to
+      // send; the floor is the only thing that still names the row.
+      const floor = world.server.scopes.get(world.scopeId)?.tombstoneFloorSeq ?? 0;
+      assert.equal(client.lastServerSeq >= floor, true, "the device fell below the floor");
+      await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
+      assert.equal(client.resyncRequired, false, "the device took a snapshot");
+
+      for (const row of rows) {
+        assert.equal(client.rows.has(localKey(TASKS, row)), false, `${row} outlived the prune`);
+      }
+    }),
+    { numRuns: SCENARIO_RUNS },
+  );
+});
+
+test("§9.23d a create brings back an id the scope has purged, through the client's own path", async () => {
+  const world = createWorld(1);
+  const client = deviceAt(world, 0).client;
+  const row = rowId("reused");
+  await client.create(TASKS, row, taskValues("first"), txnId("create"));
+  await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  await client.delete(TASKS, row, txnId("delete"));
+  await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
+
+  world.now += TOMBSTONE_FLOOR_MS + DAY_MS;
+  world.server.pruneTombstones(world.scopeId);
+  await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
+
+  await client.create(TASKS, row, taskValues("second"), txnId("recreate"));
+  await client.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  assert.equal(client.listQuarantine().length, 0, "the recreate was set aside");
+  assert.equal(client.getRow(TASKS, row)?.fields.get(TITLE), "title-second");
+  assert.equal(serverRow(world, row)?.deletedHlc ?? null, null, "the scope holds the id tombstoned");
+});
+
+test("§5.9 the floor does not take a row the person still has work to decide about", async () => {
+  const world = createWorld(2);
+  const author = deviceAt(world, 0).client;
+  const editor = deviceAt(world, 1).client;
+  const row = rowId("contested");
+  await author.create(TASKS, row, taskValues("contested"), txnId("create"));
+  await author.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  await editor.syncWith(inProcessTransport(world.server), propertySchemaHash);
+
+  // Written here and never sent, so the delete that follows disagrees with work this device holds.
+  await editor.update(TASKS, row, { [TITLE]: "mine" }, txnId("edit"));
+  await author.delete(TASKS, row, txnId("delete"));
+  await author.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  await editor.applyPull(world.server.pull(world.scopeId, editor.lastServerSeq));
+  assert.equal(editor.listQuarantine().length > 0, true, "the edit was not surfaced");
+
+  world.now += TOMBSTONE_FLOOR_MS + DAY_MS;
+  world.server.pruneTombstones(world.scopeId);
+  await editor.applyPull(world.server.pull(world.scopeId, editor.lastServerSeq));
+
+  // §5.5 leaves a set-aside write for the person, and the row is what its value is shown against.
+  assert.equal(editor.rows.has(localKey(TASKS, row)), true, "the floor discarded undecided work");
+  assert.equal(
+    editor.listQuarantine().some((op) => op.rowId === row),
+    true,
+    "the edit stopped being the person's to decide",
+  );
+  // The author holds no work for the row, so the floor takes its copy.
+  await author.syncWith(inProcessTransport(world.server), propertySchemaHash);
+  assert.equal(author.rows.has(localKey(TASKS, row)), false, "a clean tombstone outlived the prune");
+});
+
 test("§9.23e a tombstoned row keeps its fields until prune takes both", async () => {
   await fc.assert(
     fc.asyncProperty(

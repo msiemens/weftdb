@@ -107,7 +107,7 @@ test("§9.5 snapshot plus outbox replay equals incremental pull plus outbox repl
   );
 });
 
-test("§9.6 pruning tombstones leaves every device above the floor unchanged", async () => {
+test("§9.6 pruning tombstones leaves every device's live rows unchanged and takes the tombstone everywhere", async () => {
   await fc.assert(
     fc.asyncProperty(fc.array(fc.boolean(), { minLength: 4, maxLength: 4 }), async (doomed) => {
       const world = createWorld(3);
@@ -121,7 +121,7 @@ test("§9.6 pruning tombstones leaves every device above the floor unchanged", a
       await quiesce(world);
 
       const cursors = world.devices.map((device) => device.client.lastServerSeq);
-      const before = world.devices.map((device) => clientState(device.client));
+      const liveBefore = world.devices.map((device) => liveState(device.client));
       world.now += TOMBSTONE_FLOOR_MS + DAY_MS;
       world.server.pruneTombstones(world.scopeId);
       await quiesce(world);
@@ -132,10 +132,24 @@ test("§9.6 pruning tombstones leaves every device above the floor unchanged", a
         true,
         "a device was below the floor",
       );
+      // A prune takes a row the scope has forgotten, so nothing a device can still act on moves.
       assert.deepEqual(
-        world.devices.map((device) => clientState(device.client)),
-        before,
+        world.devices.map((device) => liveState(device.client)),
+        liveBefore,
+        "pruning moved a live row",
       );
+      // And the tombstone goes on every device, whichever way it synced. A device that resynced
+      // learns the row is gone from its absence in the snapshot and one that pulled incrementally
+      // learns it from the floor, and a rule that reached only the first leaves the two holding
+      // different rows for ever (§5.9).
+      const purged = rows.filter((_, index) => at(doomed, index)).map((row) => `${TASKS}\0${row}`);
+      for (const [index, device] of world.devices.entries()) {
+        for (const key of purged) {
+          assert.equal(device.client.rows.has(key), false, `device ${index} still holds purged ${key}`);
+        }
+      }
+      const states = world.devices.map((device) => clientState(device.client));
+      for (const state of states) assert.deepEqual(state, states[0], "the devices disagree about which rows exist");
     }),
     { numRuns: SCENARIO_RUNS },
   );
@@ -293,6 +307,11 @@ function clientState(client: WeftClient): readonly string[] {
         )}`,
     )
     .sort();
+}
+
+/** The same state, restricted to the rows a query can still answer with (§9.21). */
+function liveState(client: WeftClient): readonly string[] {
+  return clientState(client).filter((entry) => !entry.includes(":deleted:"));
 }
 
 function taskValues(label: string): Record<string, string> {

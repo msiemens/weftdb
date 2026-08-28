@@ -443,6 +443,7 @@ function localRow(id: RowId, title: string, table: TableName = TASKS): LocalRow 
       _weft_rev: 1,
       _weft_dirty: 0,
       deletedHlc: null,
+      serverSeq: null,
       hlc: new Map(),
       diff3Base: new Map(),
     },

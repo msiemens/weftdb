@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS "messages" (
   _weft_rev INTEGER NOT NULL DEFAULT 0,
   _weft_dirty INTEGER NOT NULL DEFAULT 0,
   _weft_deleted_hlc TEXT,
+  _weft_server_seq INTEGER,
   _weft_null_fields TEXT,
   PRIMARY KEY (scope_id, id)
 );
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS "devices" (
   _weft_rev INTEGER NOT NULL DEFAULT 0,
   _weft_dirty INTEGER NOT NULL DEFAULT 0,
   _weft_deleted_hlc TEXT,
+  _weft_server_seq INTEGER,
   _weft_null_fields TEXT,
   PRIMARY KEY (scope_id, id)
 );

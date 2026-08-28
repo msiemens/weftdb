@@ -56,6 +56,7 @@ export function generateClientAddMissingColumnDdl(
   addColumn("_weft_rev", `${quoteIdent("_weft_rev")} INTEGER NOT NULL DEFAULT 0`);
   addColumn("_weft_dirty", `${quoteIdent("_weft_dirty")} INTEGER NOT NULL DEFAULT 0`);
   addColumn("_weft_deleted_hlc", `${quoteIdent("_weft_deleted_hlc")} TEXT`);
+  addColumn("_weft_server_seq", `${quoteIdent("_weft_server_seq")} INTEGER`);
   addColumn("_weft_null_fields", `${quoteIdent("_weft_null_fields")} TEXT`);
   return statements;
 }
@@ -240,6 +241,10 @@ ${[
   // row keeps its columns, so the field values, the diff3 ancestors and the revision a restore
   // needs are still on the row rather than copied somewhere that has to be kept in step.
   "  _weft_deleted_hlc TEXT",
+  // The sequence the relay's row record carried when this device last read it. A tombstone at or
+  // below the scope's `tombstone_floor_seq` has been purged by the relay, and this is what the
+  // client compares to know its own copy can go (§5.9).
+  "  _weft_server_seq INTEGER",
   // A declared field is stored as its column's own type, so a null field and a field that was
   // never written both read back as SQL NULL. `_weft_null_fields` records which of the two a
   // NULL is, and only the client store reads it, since nothing compiled against the generated

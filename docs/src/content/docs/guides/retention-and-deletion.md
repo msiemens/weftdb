@@ -68,8 +68,9 @@ empty.
 
 `relay.pruneTombstones(scopeId, olderThanMs?)` permanently deletes every row whose
 `deleted_hlc` is older than the cutoff, along with its field rows, and advances the tombstone
-floor for that [scope](/concepts/scopes/) to cover them. `olderThanMs` defaults to 30 days and
-accepts a different value:
+floor for that [scope](/concepts/scopes/) to cover them. The sweep then takes every remaining
+tombstone whose sequence number the new floor covers, so no tombstone is left at or below the
+floor. `olderThanMs` defaults to 30 days and accepts a different value:
 
 ```ts
 import type { ScopeId } from "weftdb/core";

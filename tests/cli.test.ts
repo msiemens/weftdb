@@ -187,6 +187,25 @@ test("rehydrate materializes snapshot fields into table inserts", () => {
   assert.match(sql, /'hello'/u);
 });
 
+test("rehydrate leaves out a row the liveness register says is deleted", () => {
+  // A snapshot carries every field of a tombstoned row, because a delete leaves the values in
+  // place for a restore (§5.9). Only the row record says the row is gone.
+  const ndjson = [
+    JSON.stringify({ type: "header", serverSeq: 4, tombstoneFloorSeq: 0, schemaHash: "hash" }),
+    JSON.stringify({ type: "field", record: { tableName: "tasks", rowId: "live-1", field: "title", value: "kept" } }),
+    JSON.stringify({ type: "field", record: { tableName: "tasks", rowId: "gone-1", field: "title", value: "buried" } }),
+    JSON.stringify({ type: "row", record: { tableName: "tasks", rowId: "live-1", deletedHlc: null } }),
+    JSON.stringify({
+      type: "row",
+      record: { tableName: "tasks", rowId: "gone-1", deletedHlc: "0000abc0000001device" },
+    }),
+  ].join("\n");
+  const sql = rehydrateSnapshotNdjson(ndjson);
+  assert.match(sql, /'kept'/u);
+  assert.doesNotMatch(sql, /'buried'/u);
+  assert.doesNotMatch(sql, /gone-1/u);
+});
+
 /**
  * A throwaway project directory inside the workspace. A schema module imports `weftdb/schema`,
  * so it has to sit somewhere that package resolves from, exactly as a user project would.

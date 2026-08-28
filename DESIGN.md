@@ -306,6 +306,7 @@ tasks
   _weft_rev              INTEGER NOT NULL DEFAULT 0
   _weft_dirty            INTEGER NOT NULL DEFAULT 0
   _weft_deleted_hlc      TEXT      -- mirror of server deleted_hlc. NULL = live (§5.9)
+  _weft_server_seq       INTEGER   -- the row record's server_seq; NULL until the scope names it
 ```
 
 Nested records are **flattened into merge-addressable leaf columns** and reassembled at the
@@ -348,6 +349,10 @@ statement reads, so a query author never writes the predicate and cannot leave i
 `reactiveSqlQuery` refuses a compiled statement that arrived without one. `_weft_rev` is what makes
 row identity stable across query re-execution (§8.2), and since a delete no longer takes the key out
 of the row map, a key gets a second life only by being purged and created again.
+
+The register alone does not decide how long the row stays. A tombstone is dropped when the scope's
+floor reaches its `_weft_server_seq` (§5.9), which is what stops a locally deleted row living on a
+device for ever and blocking a `create` on its id.
 
 Every domain table is keyed `(scope_id, id)`. A row id is unique within its scope and nowhere
 else, so one database holding two scopes has two rows legitimately sharing an id.
@@ -655,6 +660,28 @@ The two registers are independent, and that independence is the whole point:
 for it are deleted, and `tombstone_floor_seq` advances to that row's `server_seq`. After
 this the server has no memory of the row id at all.
 
+The sweep then takes **every** tombstone at or below the new floor, not only the ones the age
+cutoff named. `server_seq` is assigned when a delete reaches the relay and `deleted_hlc` is stamped
+by the device that authored it, so a device whose clock runs behind can stamp a delete that arrives
+after an aged one and is younger than the cutoff. Sweeping to the floor makes one statement true of
+the server, and the client's purge rule below is what needs it:
+
+```
+row is tombstoned AND row.server_seq <= tombstone_floor_seq  ⟹  the row is gone
+```
+
+**The client purges its own tombstones on the floor.** A device records the `server_seq` its
+row record last carried, and on every pull drops each tombstoned row whose recorded sequence the
+floor has reached. Nothing else can tell it: the relay has no record left to send, so absence
+reaches a device above the floor through the floor alone, and a device below it through the
+snapshot it is already forced to take (§1.5). Without this the two paths disagree for ever — a
+device that resynced has dropped the row and one that pulled incrementally still holds it — and the
+local `rows` entry goes on refusing a `create` on that id that the relay would now accept (§9.23d).
+
+A row the device holds unsent or set-aside work for stays, and that work goes to quarantine
+instead, the way §5.7 step 3 treats a row a snapshot does not mention. Absence is the one thing a
+device's own work speaks to.
+
 That amnesia is exactly why `set` on an absent row must be rejected. Two clients could
 otherwise resurrect:
 
@@ -884,8 +911,11 @@ random interleaving of snapshot resync and incremental pull, random rejection in
 4. **HLC monotonicity** — per device, emitted HLCs strictly increase.
 5. **Snapshot equivalence** — `snapshot(t) + outbox_replay ≡ incremental_pull(0..t) + outbox_replay`,
    over the union of the `fields` and `rows` streams.
-6. **Floor independence** — pruning tombstones never changes converged state for any device
-   above the floor.
+6. **Floor independence** — pruning tombstones never changes a live row on any device, and every
+   device drops the pruned tombstone itself, whether it learned of the purge from a snapshot or
+   from the floor (§5.9). A rule that reached only the resyncing device would leave the two
+   holding different rows for ever, which is convergence (§9.1) failing rather than floor
+   independence holding.
 7. **Stale-client safety** — a client on schema version _n_ cannot alter any field
    introduced in version _n+1_.
 8. **Push is never whole-row** — no push payload contains a field the client did not
@@ -928,7 +958,8 @@ random interleaving of snapshot resync and incremental pull, random rejection in
     23g. Liveness is never inferred from presence: a tombstoned row present in a snapshot is
     applied as a delete, and a dirty row so marked is quarantined, not overwritten.
     23d. `set` against an absent row is always rejected; no op sequence recreates a purged
-    row id without an explicit `create`.
+    row id without an explicit `create`. An explicit `create` does bring it back, on every device
+    and not only the one that resynced, which is what the client's floor purge (§5.9) is for.
     23e. Fields of a tombstoned row survive until prune, and are purged with it atomically.
     23f. Every row reaching a client carries `first_seen_at`: no device ever holds a synced row
     with `_weft_first_synced_at IS NULL`.

@@ -478,6 +478,7 @@ function localRow(id: RowId, fields: readonly (readonly [FieldName, WireValue])[
       _weft_rev: 1,
       _weft_dirty: 0,
       deletedHlc: null,
+      serverSeq: null,
       hlc: new Map(),
       diff3Base: new Map(),
     },

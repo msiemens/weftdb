@@ -223,6 +223,7 @@ ON CONFLICT(scope_id) DO UPDATE SET
       ["_weft_rev", row.internals._weft_rev],
       ["_weft_dirty", row.internals._weft_dirty],
       ["_weft_deleted_hlc", row.internals.deletedHlc],
+      ["_weft_server_seq", row.internals.serverSeq],
       // A column holds one NULL for two different facts: a field written as null, and a field
       // never written at all. They are not the same (the first mirrors a field record the
       // scope holds and the second mirrors the absence of one), and losing the difference on
@@ -370,6 +371,7 @@ function decodeLocalRow(
     // A row whose register holds something that is not a stamp would read as live, and the row a
     // person deleted would be back on screen after a reload.
     deletedHlc: deletedHlc !== null && isHlcString(deletedHlc) ? deletedHlc : null,
+    serverSeq: nullableNumber(column(row, "_weft_server_seq")),
     hlc,
     diff3Base,
   };
