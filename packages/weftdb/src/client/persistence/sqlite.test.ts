@@ -21,7 +21,7 @@ import {
   TABLE,
   canonical,
   initialDurableState,
-  makeRowUid,
+  encodeRowUid,
 } from "../../tests/world.fixtures.ts";
 import type {
   CanonicalBytes,
@@ -85,7 +85,7 @@ describe("SqliteClientStore", () => {
   it("bootstrap then load round-trips durable state, including nested bytes", async () => {
     const { store } = await setUp();
     const writerId = "w-1" as WriterId;
-    const rowUid = makeRowUid(writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(writerId, 1 as CreatorRowSeq);
     const initial: ClientDurableState = {
       ...initialDurableState(CLIENT_IDS[0]),
       overlay: {
@@ -203,7 +203,7 @@ describe("SqliteClientStore", () => {
     await store.bootstrap(initial);
 
     const writerId = "w-2" as WriterId;
-    const rowUid = makeRowUid(writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(writerId, 1 as CreatorRowSeq);
     const withOverlay: ClientDurableState = {
       ...initial,
       revision: 1 as Revision,
@@ -239,7 +239,7 @@ describe("SqliteClientStore", () => {
 // ---------------------------------------------------------------------------
 
 const WRITER = "w-mat" as WriterId;
-const ROW_UID: RowUid = makeRowUid(WRITER, 1 as CreatorRowSeq);
+const ROW_UID: RowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
 const TITLE_FIELD = ALL_FIELDS[0]; // "title"
 const BODY_FIELD = ALL_FIELDS[2]; // "body", declared diff3
 const ID_FIELD = "id" as (typeof ALL_FIELDS)[number];

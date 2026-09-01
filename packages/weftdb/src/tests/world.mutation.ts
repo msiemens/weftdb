@@ -48,7 +48,7 @@ import { initialHistory, stepHistory, type WorldHistory } from "./world.history.
 import {
   attemptHashOf,
   canonical,
-  makeRowUid,
+  encodeRowUid,
   SCOPE_ID,
   TABLE,
   type DemoMutation,
@@ -229,7 +229,7 @@ interface PushSpec {
 
 function buildPush(fixture: MutationFixture, spec: PushSpec, config: WorldConfig): PushRequest {
   const writerId = fixture.durable.writerId;
-  const rowUid = makeRowUid(writerId, (spec.creatorRowSeq ?? 1) as CreatorRowSeq);
+  const rowUid = encodeRowUid(writerId, (spec.creatorRowSeq ?? 1) as CreatorRowSeq);
   const wallMs = spec.futureClock ? fixture.nowMs + config.maxClockSkewMs * 10 : fixture.nowMs;
   const createHlc: Hlc = { wallMs, logicalCounter: 0, writerId };
   const setHlc: Hlc = { wallMs, logicalCounter: 1, writerId };

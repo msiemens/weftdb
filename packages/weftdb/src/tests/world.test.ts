@@ -30,6 +30,7 @@ import { createRelayProtocol, receiptKey, writerKey } from "../core/relay/index.
 import type {
   AttemptNo,
   AttemptReceipt,
+  ClientId,
   CreatorRowSeq,
   DeviceTxnSeq,
   Digest,
@@ -41,6 +42,7 @@ import type {
   LogicalIntentId,
   RelaySeq,
   RequestId,
+  RowUid,
   SchemaGeneration,
   RowRecord,
   SchemaHash,
@@ -59,6 +61,7 @@ import {
   compareHlc,
   createWorldModel,
   fieldKey,
+  findWriter,
   hlcEqual,
   rowKey,
   type WorldCommand,
@@ -69,6 +72,8 @@ import type { ClientEnvelope } from "../core/protocol/messages.ts";
 import {
   attemptHashOf,
   canonical,
+  craftPush,
+  craftPushEnvelope,
   createInitialWorld,
   DEFAULT_WORLD_CONFIG,
   demoAuthoringConfig,
@@ -79,10 +84,11 @@ import {
   INITIAL_EPOCH,
   LWW_FIELDS,
   initialDurableState,
-  makeRowUid,
+  encodeRowUid,
   relayConfigFrom,
   SCOPE_ID,
   TABLE,
+  valueDigest,
   type DemoMutation,
 } from "./world.fixtures.ts";
 import { createWorldInvariants, FACTORIES_FOR_TESTING, INVARIANTS_FOR_TESTING } from "./world.invariants.ts";
@@ -93,7 +99,13 @@ import { BEYOND_SWEEP_TARGETS, searchToward, traceReaches } from "./world.search
 import { DUPLICATE_AFTER_MIGRATION_TRACE, RETRY_EXHAUSTED_TRACE } from "./world.fuzz.trace.ts";
 import { formatRun, runDraws, runFailed } from "./world.run.ts";
 import { initialHistory, stepHistory } from "./world.history.ts";
-import { groundedEpoch, groundedSchemaGeneration, MUTATION_CASES, runMutation } from "./world.mutation.ts";
+import {
+  buildMutationFixture,
+  groundedEpoch,
+  groundedSchemaGeneration,
+  MUTATION_CASES,
+  runMutation,
+} from "./world.mutation.ts";
 
 const clientCore = createClientProtocol({ authoring: demoAuthoringConfig });
 const relayCore = createRelayProtocol(relayConfigFrom(DEFAULT_WORLD_CONFIG));
@@ -512,7 +524,7 @@ function holds(invariant: WorldInvariant, world: WorldState): void {
   );
 }
 
-const ROW_UID = makeRowUid("w-c1" as WriterId, 1 as CreatorRowSeq);
+const ROW_UID = encodeRowUid("w-c1" as WriterId, 1 as CreatorRowSeq);
 
 function liveRow(overrides: Partial<RowRecord> = {}): RowRecord {
   return {
@@ -671,7 +683,7 @@ describe("invariant negatives", () => {
     const w = withRelay(freshWorld(), {
       rows: {
         r: liveRow({
-          rowUid: makeRowUid("w-c1" as WriterId, 7 as CreatorRowSeq),
+          rowUid: encodeRowUid("w-c1" as WriterId, 7 as CreatorRowSeq),
         }),
       },
       writers: { [W_KEY]: writerState() },
@@ -1861,7 +1873,7 @@ describe("relay scenario (synthetic well-formed client)", () => {
     assert.strictEqual(Object.keys(drive.world.relay.writers).length, 1, "the handshake registered no writer");
 
     // --- push: create a row and set a field (§4.3, §4.6) -------------------
-    const rowUid = makeRowUid(d.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(d.writerId, 1 as CreatorRowSeq);
     const createHlc: Hlc = {
       wallMs: drive.world.nowMs,
       logicalCounter: 0,
@@ -2092,7 +2104,7 @@ describe("relay scenario (synthetic well-formed client)", () => {
         {
           kind: "create" as const,
           table: TABLE,
-          rowUid: makeRowUid(d.writerId, 1 as CreatorRowSeq),
+          rowUid: encodeRowUid(d.writerId, 1 as CreatorRowSeq),
           creatorRowSeq: 1 as CreatorRowSeq,
           hlc: {
             wallMs: drive.world.nowMs,
@@ -2230,7 +2242,7 @@ describe("client recovery scenarios (scripted)", () => {
   test("§4.9 a merge_required receipt is rebased onto the current exact version", () => {
     const base = freshWorld();
     const d = base.clients.c1.durable;
-    const rowUid = makeRowUid(d.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(d.writerId, 1 as CreatorRowSeq);
     const address = { table: TABLE, rowUid, field: EXACT_FIELDS[0] };
 
     const body: SemanticAttemptBody = {
@@ -2367,7 +2379,7 @@ describe("client recovery scenarios (scripted)", () => {
 
     // §3.13 has classified this slot as foreign: the relay gave it to a
     // different semantic transaction, so the writer has diverged (§3.14).
-    const rowUid = makeRowUid(fenced.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(fenced.writerId, 1 as CreatorRowSeq);
     const body: SemanticAttemptBody = {
       protocolVersion: WEFT_PROTOCOL_VERSION,
       writerId: fenced.writerId,
@@ -2463,7 +2475,7 @@ describe("client recovery scenarios (scripted)", () => {
     const fenced = drive.world.clients.c1.durable;
     assert.ok(fenced.writerFence !== null, "the handshake did not acquire a fence");
 
-    const rowUid = makeRowUid(fenced.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(fenced.writerId, 1 as CreatorRowSeq);
     const address = { table: TABLE, rowUid, field: EXACT_FIELDS[0] };
     const retryHlc = { wallMs: 2000, logicalCounter: 0, writerId: fenced.writerId };
     const retryBody: SemanticAttemptBody = {
@@ -2701,7 +2713,7 @@ describe("client recovery scenarios (scripted)", () => {
   test("§3.16 recover mints a fresh logical_intent_id", () => {
     const base = freshWorld();
     const d = base.clients.c1.durable;
-    const rowUid = makeRowUid(d.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(d.writerId, 1 as CreatorRowSeq);
     const address = { table: TABLE, rowUid, field: LWW_FIELDS[0] };
     const row = liveRow({ rowUid, relaySeq: 1 as RelaySeq });
 
@@ -2784,7 +2796,7 @@ describe("client recovery scenarios (scripted)", () => {
     const base = freshWorld();
     const clientKey = "c1";
     const d0 = base.clients[clientKey].durable;
-    const rowUid = makeRowUid(d0.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(d0.writerId, 1 as CreatorRowSeq);
     const shared = { table: TABLE, rowUid, field: LWW_FIELDS[0] };
     const solo = { table: TABLE, rowUid, field: LWW_FIELDS[1] };
     const row = liveRow({ rowUid, relaySeq: 1 as RelaySeq });
@@ -2885,7 +2897,7 @@ describe("client recovery scenarios (scripted)", () => {
     const base = freshWorld();
     const clientKey = "c1";
     const d = base.clients[clientKey].durable;
-    const rowUid = makeRowUid(d.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(d.writerId, 1 as CreatorRowSeq);
     // §6.3: the accepted observation floor has run so far ahead of relay
     // time that no stamp above it could be accepted, so the skew repair has
     // no valid correction. That is what holds `blockedClock` across the
@@ -3036,7 +3048,7 @@ describe("client recovery scenarios (scripted)", () => {
     assert.ok(body.kind === "mutation");
     const create = body.ops[0];
     assert.ok(create.kind === "create");
-    assert.strictEqual(String(create.rowUid), String(makeRowUid(resumed.durable.writerId, 2 as CreatorRowSeq)));
+    assert.strictEqual(String(create.rowUid), String(encodeRowUid(resumed.durable.writerId, 2 as CreatorRowSeq)));
     assert.strictEqual(
       String(create.rowUid),
       String(reserved[0].rowUid),
@@ -3066,7 +3078,7 @@ describe("client recovery scenarios (scripted)", () => {
         {
           kind: "create",
           table: TABLE,
-          rowUid: makeRowUid(d.writerId, 1 as CreatorRowSeq),
+          rowUid: encodeRowUid(d.writerId, 1 as CreatorRowSeq),
           creatorRowSeq: 1 as CreatorRowSeq,
           hlc: { wallMs: 1000, logicalCounter: 0, writerId: d.writerId },
         },
@@ -3144,7 +3156,7 @@ describe("client recovery scenarios (scripted)", () => {
   test("§3.9 entering DIVERGED begins §3.13's fenced status scan", () => {
     const base = freshWorld();
     const d = base.clients.c1.durable;
-    const rowUid = makeRowUid(d.writerId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(d.writerId, 1 as CreatorRowSeq);
     const body: SemanticAttemptBody = {
       protocolVersion: WEFT_PROTOCOL_VERSION,
       writerId: d.writerId,
@@ -3397,7 +3409,7 @@ describe("genesis client (§2.1, §7.5)", () => {
 
     // §2.6 the uid is `encode(this writer, this creation sequence)` and
     // the watermark moved with it, durably, or two held creates would collide.
-    const expectedUid = makeRowUid(held.writerId, seqBefore as CreatorRowSeq);
+    const expectedUid = encodeRowUid(held.writerId, seqBefore as CreatorRowSeq);
     assert.strictEqual(
       Number(held.nextCreatorRowSeq),
       seqBefore + 1,
@@ -3886,6 +3898,280 @@ describe("§8.1 mutation testing (relayPushWith)", () => {
 });
 
 // ===========================================================================
+// §7.1 adversary channel: an envelope no client core produced, targeting the
+// six outcomes a well-formed client cannot reach by construction.
+// ===========================================================================
+
+describe("§7.1 adversary channel", () => {
+  interface AdversaryFixture {
+    readonly world: WorldState;
+    readonly clientId: ClientId;
+    readonly sessionId: SessionId;
+    readonly writerId: WriterId;
+    readonly writerFence: WriterFence;
+    readonly epoch: Epoch;
+    readonly schemaGeneration: SchemaGeneration;
+  }
+
+  /** A client with a real, admitted handshake: a session and a registered writer. */
+  function adversaryFixture(): AdversaryFixture {
+    const fixture = buildMutationFixture(model, freshWorld());
+    return {
+      world: fixture.world,
+      clientId: fixture.clientId,
+      sessionId: fixture.sessionId,
+      writerId: fixture.durable.writerId,
+      writerFence: fixture.writer.fence,
+      epoch: fixture.scope.epoch,
+      schemaGeneration: fixture.scope.schemaGeneration,
+    };
+  }
+
+  /** Places `envelope` on the wire with no client core involved, then delivers it. */
+  function inject(world: WorldState, clientId: ClientId, envelope: ClientEnvelope, messageId: string): WorldState {
+    return model.step(
+      {
+        ...world,
+        network: [...world.network, { id: messageId as never, direction: "client_to_relay", clientId, envelope }],
+      },
+      { kind: "deliver", messageId: messageId as never },
+    ).state;
+  }
+
+  /** The relay's answer to the most recent `client_to_relay` message, by kind/code. */
+  function pushOutcomeAfter(
+    world: WorldState,
+    clientId: ClientId,
+  ): { readonly kind: string; readonly code: string | null } | null {
+    for (let i = world.network.length - 1; i >= 0; i -= 1) {
+      const message = world.network[i];
+      if (message.direction !== "relay_to_client") continue;
+      if (String(message.clientId) !== String(clientId)) continue;
+      if (message.envelope.kind !== "session_envelope") continue;
+      const body = message.envelope.body;
+      if (body.kind === "push_protocol_error") return { kind: body.kind, code: body.code };
+      if (body.kind === "push_receipt") {
+        const outcome = body.receipt.outcome;
+        return { kind: outcome.kind, code: outcome.kind === "rejected" ? outcome.code : null };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Commits one legitimate field write, hand-built and delivered the same
+   * way `world.mutation.ts`'s fixtures do, so an attack below has a genuine
+   * relay-held HLC to reuse. Not a real `local_mutation`: this fixture's
+   * client never received its own handshake response (only the relay side
+   * was delivered, to learn `sessionId`), so its ephemeral state has no
+   * session and would re-handshake instead of authoring.
+   */
+  function commitRealField(f: AdversaryFixture): { readonly world: WorldState; readonly record: FieldRecord } {
+    const rowUid = encodeRowUid(f.writerId, 1 as CreatorRowSeq);
+    const request = craftPush({
+      writerId: f.writerId,
+      writerFence: f.writerFence,
+      receiptAckSeq: 0 as DeviceTxnSeq,
+      deviceTxnSeq: 1 as DeviceTxnSeq,
+      txnId: "seed-txn" as TxnId,
+      attemptNo: 0 as AttemptNo,
+      authoredEpoch: f.epoch,
+      authoredSchemaGeneration: f.schemaGeneration,
+      ops: [
+        {
+          kind: "create",
+          table: TABLE,
+          rowUid,
+          creatorRowSeq: 1 as CreatorRowSeq,
+          hlc: { wallMs: 1, logicalCounter: 0, writerId: f.writerId },
+        },
+        {
+          kind: "set",
+          mode: "lww",
+          table: TABLE,
+          rowUid,
+          field: "title" as FieldName,
+          value: canonical("seed"),
+          hlc: { wallMs: 1, logicalCounter: 1, writerId: f.writerId },
+        },
+      ],
+    });
+    const envelope = craftPushEnvelope(f.sessionId, "seed-req" as RequestId, request);
+    const w = inject(f.world, f.clientId, envelope, "seed:push");
+    const key = Object.keys(w.relay.fields).sort()[0];
+    const record = w.relay.fields[key];
+    assert.ok(record !== undefined, "the seeding create/set never committed a field");
+    return { world: w, record };
+  }
+
+  test("row_uid_collision: a create op names a foreign writer's namespace", () => {
+    const f = adversaryFixture();
+    const request = craftPush({
+      writerId: f.writerId,
+      writerFence: f.writerFence,
+      receiptAckSeq: 0 as DeviceTxnSeq,
+      deviceTxnSeq: 1 as DeviceTxnSeq,
+      txnId: "adv-txn:row-uid" as TxnId,
+      attemptNo: 0 as AttemptNo,
+      authoredEpoch: f.epoch,
+      authoredSchemaGeneration: f.schemaGeneration,
+      ops: [
+        {
+          kind: "create",
+          table: TABLE,
+          rowUid: "foreign-writer#1" as RowUid,
+          creatorRowSeq: 1 as CreatorRowSeq,
+          hlc: { wallMs: 1, logicalCounter: 0, writerId: f.writerId },
+        },
+      ],
+    });
+    const envelope = craftPushEnvelope(f.sessionId, "adv-req:row-uid" as RequestId, request);
+    const after = inject(f.world, f.clientId, envelope, "adv:row-uid");
+    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", code: "row_uid_collision" });
+  });
+
+  test("hlc_reuse: an LWW set reasserts a stored HLC with a different value", () => {
+    const f = adversaryFixture();
+    const seeded = commitRealField(f);
+    const request = craftPush({
+      writerId: f.writerId,
+      writerFence: f.writerFence,
+      receiptAckSeq: 0 as DeviceTxnSeq,
+      deviceTxnSeq: 2 as DeviceTxnSeq,
+      txnId: "adv-txn:hlc-reuse" as TxnId,
+      attemptNo: 0 as AttemptNo,
+      authoredEpoch: f.epoch,
+      authoredSchemaGeneration: f.schemaGeneration,
+      ops: [
+        {
+          kind: "set",
+          mode: "lww",
+          table: seeded.record.table,
+          rowUid: seeded.record.rowUid,
+          field: seeded.record.field,
+          value: canonical("adversary-value"),
+          hlc: seeded.record.hlc,
+        },
+      ],
+    });
+    const envelope = craftPushEnvelope(f.sessionId, "adv-req:hlc-reuse" as RequestId, request);
+    const after = inject(seeded.world, f.clientId, envelope, "adv:hlc-reuse");
+    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", code: "hlc_reuse" });
+  });
+
+  /**
+   * `stamp_too_low`, then the three slot-identity codes that need an open
+   * retryable slot: `slot_identity_conflict`, `invalid_attempt_progression`,
+   * and (after driving `retryableCount` to the relay's ceiling with two more
+   * `stamp_too_low` attempts on the same slot) `protocol_retry_cap_exceeded`.
+   */
+  test("stamp_too_low opens a slot, then slot_identity_conflict, invalid_attempt_progression, and protocol_retry_cap_exceeded", () => {
+    const f = adversaryFixture();
+    const seeded = commitRealField(f);
+    const base = { kind: "present" as const, hlc: seeded.record.hlc, hash: valueDigest(seeded.record.value) };
+
+    const stampTooLowOps = [
+      {
+        kind: "set" as const,
+        mode: "exact_base" as const,
+        table: seeded.record.table,
+        rowUid: seeded.record.rowUid,
+        field: seeded.record.field,
+        value: canonical("adversary-stamp"),
+        hlc: seeded.record.hlc,
+        base,
+      },
+    ];
+    const txnId = "adv-txn:slot" as TxnId;
+
+    const pushAt = (world: WorldState, attemptNo: number, requestId: string): WorldState => {
+      const request = craftPush({
+        writerId: f.writerId,
+        writerFence: f.writerFence,
+        receiptAckSeq: 0 as DeviceTxnSeq,
+        deviceTxnSeq: 2 as DeviceTxnSeq,
+        txnId,
+        attemptNo: attemptNo as AttemptNo,
+        authoredEpoch: f.epoch,
+        authoredSchemaGeneration: f.schemaGeneration,
+        ops: stampTooLowOps,
+      });
+      const envelope = craftPushEnvelope(f.sessionId, requestId as RequestId, request);
+      return inject(world, f.clientId, envelope, `adv:${requestId}`);
+    };
+
+    // Attempt 0 opens the slot: retryableCount 1.
+    let world = pushAt(seeded.world, 0, "adv-req:slot-open");
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", code: null });
+    const openedWriter = findWriter(world.relay, SCOPE_ID, f.writerId);
+    assert.ok(openedWriter?.openSlot !== null && openedWriter !== null, "stamp_too_low did not open a retryable slot");
+
+    // slot_identity_conflict: the slot's own next attempt number, a
+    // different txn_id than the one bound to it. Does not consume the slot.
+    const conflictRequest = craftPush({
+      writerId: f.writerId,
+      writerFence: f.writerFence,
+      receiptAckSeq: 0 as DeviceTxnSeq,
+      deviceTxnSeq: 2 as DeviceTxnSeq,
+      txnId: "adv-txn:slot-foreign" as TxnId,
+      attemptNo: 1 as AttemptNo,
+      authoredEpoch: f.epoch,
+      authoredSchemaGeneration: f.schemaGeneration,
+      ops: stampTooLowOps,
+    });
+    const afterConflict = inject(
+      world,
+      f.clientId,
+      craftPushEnvelope(f.sessionId, "adv-req:slot-conflict" as RequestId, conflictRequest),
+      "adv:slot-conflict",
+    );
+    assert.deepEqual(pushOutcomeAfter(afterConflict, f.clientId), {
+      kind: "push_protocol_error",
+      code: "slot_identity_conflict",
+    });
+
+    // invalid_attempt_progression: the slot's own txn_id, an attempt number
+    // that is not its successor. Does not consume the slot.
+    const progressionRequest = craftPush({
+      writerId: f.writerId,
+      writerFence: f.writerFence,
+      receiptAckSeq: 0 as DeviceTxnSeq,
+      deviceTxnSeq: 2 as DeviceTxnSeq,
+      txnId,
+      attemptNo: 99 as AttemptNo,
+      authoredEpoch: f.epoch,
+      authoredSchemaGeneration: f.schemaGeneration,
+      ops: stampTooLowOps,
+    });
+    const afterProgression = inject(
+      world,
+      f.clientId,
+      craftPushEnvelope(f.sessionId, "adv-req:slot-progression" as RequestId, progressionRequest),
+      "adv:slot-progression",
+    );
+    assert.deepEqual(pushOutcomeAfter(afterProgression, f.clientId), {
+      kind: "push_protocol_error",
+      code: "invalid_attempt_progression",
+    });
+
+    // Two more legitimate-progression retryable attempts drive
+    // retryableCount to the relay's ceiling (R = 3).
+    world = pushAt(world, 1, "adv-req:slot-retry-1");
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", code: null });
+    world = pushAt(world, 2, "adv-req:slot-retry-2");
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", code: null });
+    const atCeiling = findWriter(world.relay, SCOPE_ID, f.writerId);
+    assert.equal(atCeiling?.openSlot?.retryableCount, DEFAULT_WORLD_CONFIG.maxRetryableReceiptsPerSlot);
+
+    // protocol_retry_cap_exceeded: the slot's own identity and correct
+    // successor attempt, which would ordinarily stamp_too_low again; at the
+    // ceiling the relay terminalizes it instead.
+    world = pushAt(world, 3, "adv-req:slot-ceiling");
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "rejected", code: "protocol_retry_cap_exceeded" });
+  });
+});
+
+// ===========================================================================
 // Witnesses: do generated traces reach the states the invariants describe?
 // ===========================================================================
 
@@ -4220,6 +4506,66 @@ const WITNESSES: readonly Witness[] = [
       ),
   },
   {
+    name: "w_batch_multi_create",
+    detail:
+      'a local mutation authored two or more `create` ops in one transaction: the only way {kind:"created", opIndex:n} for n>0 becomes reachable at all (§2.13)',
+    hit: (w) =>
+      Object.values(w.clients).some((c) =>
+        Object.values(c.durable.pendingTransactions).some((txn) => {
+          const body = txn.attempts.at(-1)?.semanticBody;
+          return (
+            body !== undefined && body.kind === "mutation" && body.ops.filter((op) => op.kind === "create").length >= 2
+          );
+        }),
+      ),
+  },
+  {
+    name: "w_batch_set_targets_late_create",
+    detail:
+      "a `set`/`delete`/`restore` op named a row this SAME transaction created at a non-zero op index (§2.13's CREATED target resolved away from opIndex 0)",
+    hit: (w) =>
+      Object.values(w.clients).some((c) =>
+        Object.values(c.durable.pendingTransactions).some((txn) => {
+          const body = txn.attempts.at(-1)?.semanticBody;
+          if (body === undefined || body.kind !== "mutation") return false;
+          const createIndexByRow = new Map<string, number>();
+          body.ops.forEach((op, i) => {
+            if (op.kind === "create") createIndexByRow.set(`${String(op.table)} ${String(op.rowUid)}`, i);
+          });
+          return body.ops.some((op) => {
+            if (op.kind === "create") return false;
+            const idx = createIndexByRow.get(`${String(op.table)} ${String(op.rowUid)}`);
+            return idx !== undefined && idx > 0;
+          });
+        }),
+      ),
+  },
+  {
+    /**
+     * `retargetInterRecordPending`'s precondition made observable: a still
+     * unresolved transaction PENDING-names a DIFFERENT record's op, and that
+     * origin record has already been rebased at least once (another attempt
+     * exists). Whether the referenced op's HLC actually moved is not visible
+     * from state alone; this is the closest a witness gets without re-running
+     * `retryMerge`/`retryRestamp` by hand.
+     */
+    name: "w_pending_ref_survives_rebase",
+    detail:
+      "an unresolved transaction still PENDING-names a different record's op after that record was rebased at least once (§4.10's queued-edit-meets-rebase case)",
+    hit: (w) =>
+      Object.values(w.clients).some((c) => {
+        const pending = c.durable.pendingTransactions;
+        return Object.entries(pending).some(([key, txn]) =>
+          txn.opMetadata.some((meta) => {
+            if (meta.baseSource === null || meta.baseSource.kind !== "pending") return false;
+            if (String(meta.baseSource.localTxnRecordId) === key) return false;
+            const origin = pending[String(meta.baseSource.localTxnRecordId)];
+            return origin !== undefined && origin.attempts.length > 1;
+          }),
+        );
+      }),
+  },
+  {
     name: "w_snapshot_requested",
     detail:
       "a snapshot carrier was outstanding: §5.13's carrier is exercised at all (admission, which is what §8.17 needs, is recorded in the history fold rather than in any single state)",
@@ -4228,14 +4574,15 @@ const WITNESSES: readonly Witness[] = [
 ];
 
 /**
- * Raised from 250 when the world gained its third (genesis) client.
- * The generator picks one client per draw, so a third client spreads the
- * same budget over more participants and deep per-client witnesses thinned
- * (at 250 seeds: `w_writer_rotated` 10→5). At 400 they measure at the
- * previous confidence. This raises the search budget; it does not change
- * what is checked.
+ * Raised from 250 when the world gained its third (genesis) client, and
+ * again from 400 when `world.arbitraries.ts` gained `skew_client_clock` and
+ * `regress_relay_clock`: two more choices `enabledCommands` offers on every
+ * step dilute every other choice's share, and the thinnest witness
+ * (`w_retired_writer_acknowledged`, a two-part writer-rotation-then-ack
+ * sequence) dropped to 0/400. At 600 it measures at its previous confidence.
+ * This raises the search budget; it does not change what is checked.
  */
-const WITNESS_SEEDS = 400;
+const WITNESS_SEEDS = 600;
 
 /**
  * Witness traces are longer than property traces. A property test asks
@@ -4802,7 +5149,7 @@ describe("§5.9 notification form", () => {
  * can never be committed, which owns nothing.
  */
 describe("§2.12 an accepted local write survives its target being purged", () => {
-  const PURGED_ROW = makeRowUid("w-other" as WriterId, 1 as CreatorRowSeq);
+  const PURGED_ROW = encodeRowUid("w-other" as WriterId, 1 as CreatorRowSeq);
   const address = { table: TABLE, rowUid: PURGED_ROW };
   const field = LWW_FIELDS[0];
 

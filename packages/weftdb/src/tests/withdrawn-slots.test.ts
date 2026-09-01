@@ -49,7 +49,7 @@ import {
   INITIAL_EPOCH,
   INITIAL_SCHEMA_GENERATION,
   LWW_FIELDS,
-  makeRowUid,
+  encodeRowUid,
   SCOPE_ID,
   TABLE,
 } from "./world.fixtures.ts";
@@ -58,7 +58,7 @@ import type { ClientId } from "../core/protocol/index.ts";
 
 const CLIENT = "c1" as ClientId;
 const WRITER = "w-c1" as WriterId;
-const ROW = makeRowUid(WRITER, 1 as CreatorRowSeq);
+const ROW = encodeRowUid(WRITER, 1 as CreatorRowSeq);
 const clientCore = createClientProtocol({ authoring: demoAuthoringConfig });
 
 const recordId = (seq: number): string => `L-${seq}`;

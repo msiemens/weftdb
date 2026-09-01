@@ -11,6 +11,7 @@ import type { ClientState } from "../core/client/index.ts";
 import { KEY_SEP } from "../core/shared/index.ts";
 import { isRecoverable, recoverSafe } from "../core/client/migration.ts";
 import type {
+  LocalFieldMergeMode,
   LocalMutationCommit,
   LocalMutationIntent,
   LocalMutationOp,
@@ -18,7 +19,7 @@ import type {
   QuarantinedIntent,
 } from "../core/client/index.ts";
 import { carrierOf, fieldKeyOf, heldIntentPressure, rowKeyOf } from "../core/client/index.ts";
-import type { RowUid, ScopeId, TableName, FieldName } from "../core/protocol/index.ts";
+import type { CanonicalBytes, RowUid, ScopeId, TableName, FieldName } from "../core/protocol/index.ts";
 import type {
   ClientRuntime,
   ClientTxnApplyResult,
@@ -305,6 +306,34 @@ export function localHost<DomainTx>(
     },
     ...(extras?.debug === undefined ? {} : { debug: extras.debug }),
   };
+}
+
+// ===========================================================================
+// Op construction
+// ===========================================================================
+
+export interface OpeningField {
+  readonly field: FieldName;
+  readonly value: CanonicalBytes;
+  readonly mode: LocalFieldMergeMode;
+}
+
+/**
+ * §7.13. A `create` op followed by a `set` for each opening field, every set
+ * targeting the row the create makes (`{ kind: "created", opIndex: 0 }`).
+ */
+export function buildCreateRowOps(table: TableName, fields: readonly OpeningField[]): LocalMutationOp[] {
+  const ops: LocalMutationOp[] = [{ kind: "create", table }];
+  for (const opening of fields) {
+    ops.push({
+      kind: "set",
+      target: { kind: "created", opIndex: 0 },
+      field: opening.field,
+      value: opening.value,
+      mode: opening.mode,
+    });
+  }
+  return ops;
 }
 
 // ===========================================================================
@@ -598,7 +627,7 @@ class Database<S extends SchemaShape> implements WeftDatabase<S> {
 
   private createOps(table: string, openingFields: object): LocalMutationOp[] {
     const descriptor = this.requireTable(table);
-    const ops: LocalMutationOp[] = [{ kind: "create", table: descriptor.table }];
+    const fields: OpeningField[] = [];
     for (const [name, value] of Object.entries(openingFields)) {
       const field = descriptor.fields.find((f) => String(f.field) === name);
       if (field === undefined) {
@@ -607,15 +636,13 @@ class Database<S extends SchemaShape> implements WeftDatabase<S> {
           detail: `${String(table)} has no field ${name}`,
         });
       }
-      ops.push({
-        kind: "set",
-        target: { kind: "created", opIndex: 0 },
+      fields.push({
         field: field.field,
         value: field.codec.encode(value),
         mode: field.merge === "diff3" ? "exact_base" : "lww",
       });
     }
-    return ops;
+    return buildCreateRowOps(descriptor.table, fields);
   }
 
   private setOp(table: string, rowUid: RowUid, field: string, value: unknown): LocalMutationOp {

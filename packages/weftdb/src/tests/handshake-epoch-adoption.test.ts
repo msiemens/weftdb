@@ -53,7 +53,7 @@ import {
   INITIAL_SCHEMA_GENERATION,
   INITIAL_SCHEMA_HASH,
   LWW_FIELDS,
-  makeRowUid,
+  encodeRowUid,
   SCOPE_ID,
   scopeOf,
   TABLE,
@@ -65,7 +65,7 @@ const CLIENT = "c1" as ClientId;
 const WRITER = "w-c1" as WriterId;
 const REPLACEMENT_EPOCH = "E2" as Epoch;
 const NOW_MS = 6_000;
-const ROW = makeRowUid(WRITER, 1 as CreatorRowSeq);
+const ROW = encodeRowUid(WRITER, 1 as CreatorRowSeq);
 
 const clientCore = createClientProtocol({ authoring: demoAuthoringConfig });
 

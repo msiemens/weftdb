@@ -14,7 +14,7 @@ import {
   canonical,
   demoAuthoringConfig,
   initialDurableState,
-  makeRowUid,
+  encodeRowUid,
 } from "../tests/world.fixtures.ts";
 
 const HLC = { wallMs: 1, logicalCounter: 0, writerId: "w-remote" } as unknown as Hlc;
@@ -38,7 +38,7 @@ function withRow(state: ClientDurableState, rowUid: RowUid): ClientDurableState 
 
 describe("intra-attempt exact-base prefix", () => {
   it("the second exact-base set names the first op as PENDING base_source", () => {
-    const rowUid = makeRowUid(`w-${String(CLIENT_IDS[0])}` as WriterId, 1 as CreatorRowSeq);
+    const rowUid = encodeRowUid(`w-${String(CLIENT_IDS[0])}` as WriterId, 1 as CreatorRowSeq);
     const field = EXACT_FIELDS[0];
     const authored = authorLocalMutation(
       withRow(initialDurableState(CLIENT_IDS[0]), rowUid),

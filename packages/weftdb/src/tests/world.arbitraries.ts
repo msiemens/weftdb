@@ -14,29 +14,63 @@
 
 import fc from "fast-check";
 
-import type { CheckpointId, ClientId, Epoch, MessageId, RequestId, SchemaVersion } from "../core/protocol/index.ts";
+import type {
+  AttemptNo,
+  CheckpointId,
+  ClientEnvelope,
+  ClientId,
+  CreatorRowSeq,
+  DeviceTxnSeq,
+  Epoch,
+  MessageId,
+  MutationOp,
+  RequestId,
+  RowUid,
+  SchemaVersion,
+  TxnId,
+} from "../core/protocol/index.ts";
 import type { ClientEvent } from "../core/client/index.ts";
-import { formatCommand, type WorldCommand, type WorldCommandGenerator, type WorldState } from "./world.ts";
+import {
+  clientNowMs,
+  findWriter,
+  formatCommand,
+  type WorldCommand,
+  type WorldCommandGenerator,
+  type WorldState,
+} from "./world.ts";
 import {
   ALL_FIELDS,
+  canonical,
   CLONE_CLIENT_IDS,
+  craftPush,
+  craftPushEnvelope,
   EXACT_FIELDS,
   SCOPE_ID,
+  TABLE,
   UPGRADE_SCHEMA_HASH,
   UPGRADE_SCHEMA_VERSION,
+  valueDigest,
   type DemoMutation,
+  type DemoOp,
+  type DemoOpTarget,
 } from "./world.fixtures.ts";
 
 /**
- * One structureless unit of randomness. Four small integers so fast-check can
+ * One structureless unit of randomness. Small integers so fast-check can
  * shrink each toward zero, and zero is a well-defined boring command in every
  * branch below.
+ *
+ * `d` and `e` are optional: `RETRY_EXHAUSTED_TRACE` builds `Draw`s by hand
+ * from 4-tuples predating them. Reading either falls back to 0, the same
+ * boring default every other field shrinks toward.
  */
 export interface Draw {
   readonly pick: number;
   readonly a: number;
   readonly b: number;
   readonly c: number;
+  readonly d?: number;
+  readonly e?: number;
 }
 
 export const drawArbitrary: fc.Arbitrary<Draw> = fc.record({
@@ -44,6 +78,8 @@ export const drawArbitrary: fc.Arbitrary<Draw> = fc.record({
   a: fc.integer({ min: 0, max: 63 }),
   b: fc.integer({ min: 0, max: 63 }),
   c: fc.integer({ min: 0, max: 63 }),
+  d: fc.integer({ min: 0, max: 63 }),
+  e: fc.integer({ min: 0, max: 63 }),
 });
 
 /**
@@ -99,6 +135,52 @@ function duplicateIdFor(world: WorldState, messageId: MessageId): MessageId {
 }
 
 /**
+ * §7.13's wider transaction grammar: 2-4 steps, each independently a create,
+ * a set, a delete, or a restore. A `set`/`delete`/`restore` step targets
+ * either the candidate list (`existing`) or a create already emitted earlier
+ * IN THIS SAME BATCH (`created`), so two or more creates land at successive
+ * op indexes and a later step can name the second one, reaching
+ * `{kind:"created", opIndex:n}` for n>0.
+ *
+ * A `create` step's field is often a DIFFERENT field than a later step edits
+ * on the same row (or omitted: `mix % 2 !== 0` leaves the row with no opening
+ * field at all), so the shadow is absent for the field a later step writes:
+ * the precondition for a §2.13 PENDING base.
+ */
+function batchOpsFrom(draw: Draw): readonly DemoOp[] {
+  const d = draw.d ?? 0;
+  const e = draw.e ?? 0;
+  const stepCount = 2 + (e % 3);
+  const ops: DemoOp[] = [];
+  let creates = 0;
+  for (let i = 0; i < stepCount; i += 1) {
+    const mix = (d * 7 + e * 11 + i * 23 + i * i) % 64;
+    if (mix % 3 === 0) {
+      ops.push({
+        kind: "create",
+        field: mix % 2 === 0 ? pickFrom(ALL_FIELDS, mix + 1) : null,
+        value: pickFrom(VALUES, mix),
+      });
+      creates += 1;
+      continue;
+    }
+    const target: DemoOpTarget =
+      creates > 0 && mix % 2 === 0
+        ? { kind: "created", createIndex: mix % creates }
+        : { kind: "existing", candidateIndex: mix };
+    const opKind = mix % 4;
+    if (opKind < 2) {
+      ops.push({ kind: "set", target, field: pickFrom(ALL_FIELDS, mix + 1), value: pickFrom(VALUES, mix) });
+    } else if (opKind === 2) {
+      ops.push({ kind: "delete", target });
+    } else {
+      ops.push({ kind: "restore", target });
+    }
+  }
+  return ops;
+}
+
+/**
  * Biased toward contention. §4.9 `merge_required` and §4.7 `stamp_too_low` :
  * the receipts that make §6.4 suffix repair and §3.20 abort reachable: need
  * two writers editing the same field of the same row, at least one without
@@ -106,9 +188,16 @@ function duplicateIdFor(world: WorldState, messageId: MessageId): MessageId {
  * conflict-free traffic.
  *
  * The bias is in the generator only. Un-contended shapes stay reachable
- * through the `draw.b % 4 === 0` branch.
+ * through the `draw.b % 4 === 0` branch. `(draw.d ?? 0) % 5 === 3` diverts
+ * about a fifth of local mutations to the wider `batch` grammar instead of
+ * this single-op switch. The remainder is 3, not 0: `d` defaults to 0 for a
+ * `Draw` built without it (`RETRY_EXHAUSTED_TRACE`'s hand-built 4-tuples), and
+ * that default must fall through to this switch, not always divert.
  */
 function mutationFrom(draw: Draw): DemoMutation {
+  if ((draw.d ?? 0) % 5 === 3) {
+    return { kind: "batch", ops: batchOpsFrom(draw) };
+  }
   const contended = draw.b % 4 !== 0;
   const targetIndex = contended ? 0 : draw.b;
   // The diff3-declared field: an exact-base edit produces `merge_required`;
@@ -133,7 +222,9 @@ function mutationFrom(draw: Draw): DemoMutation {
 }
 
 function clientEventFrom(world: WorldState, clientId: ClientId, draw: Draw): ClientEvent {
-  const nowMs = world.nowMs;
+  // §6.1/§6.2: this device's own clock, which `skew_client_clock` may have
+  // moved away from `world.nowMs`.
+  const nowMs = clientNowMs(world, clientId);
   // §5.1 admits a response per protocol phase, so several carriers may be
   // open; the draw picks which one to time out.
   const open = Object.values(world.clients[String(clientId)].ephemeral.carriers).filter((c) => c !== undefined);
@@ -157,6 +248,161 @@ function clientEventFrom(world: WorldState, clientId: ClientId, draw: Draw): Cli
         nowMs,
       };
   }
+}
+
+/**
+ * Any field record the relay already holds, deterministically chosen. `null`
+ * when the relay holds none yet, which several attack modes below need.
+ */
+function firstRelayField(world: WorldState) {
+  const keys = Object.keys(world.relay.fields).sort();
+  if (keys.length === 0) return null;
+  return world.relay.fields[keys[0]];
+}
+
+/**
+ * §7.1's adversary channel: a push request assembled directly from relay
+ * state, targeting one of the six outcomes no well-formed client can produce
+ * by construction. `null` when this world state affords none of them (no
+ * registered, active writer for this client; or a field-targeting mode with
+ * no relay field yet; or a slot-targeting mode with no open slot yet).
+ *
+ * Modes 0-2 need only a registered writer. Modes 3-5 also need an open
+ * retryable slot (`writer.openSlot`), which only ordinary contention (or an
+ * earlier adversary push) can open; the sixth (`protocol_retry_cap_exceeded`)
+ * additionally needs that slot's `retryableCount` to already be at the
+ * relay's ceiling, which repeated draws of mode 5 or ordinary retries build
+ * toward over a trace.
+ */
+function adversaryEnvelopeFrom(world: WorldState, clientId: ClientId, draw: Draw): ClientEnvelope | null {
+  const client = world.clients[String(clientId)];
+  if (client === undefined) return null;
+  const sessionId = client.ephemeral.sessionId;
+  if (sessionId === null) return null;
+  const writer = findWriter(world.relay, SCOPE_ID, client.durable.writerId);
+  if (writer === null || writer.status === "retired") return null;
+  const scope = world.relay.scopes[String(SCOPE_ID)];
+  if (scope === undefined) return null;
+
+  const pick = draw.pick;
+  const requestId = `adv:${String(clientId)}:${String(pick)}` as RequestId;
+  const nextSeq = (Number(writer.processedTxnSeq) + 1) as DeviceTxnSeq;
+  const openSlot = writer.openSlot;
+  const existingField = firstRelayField(world);
+  const hlc = { wallMs: world.nowMs, logicalCounter: pick, writerId: writer.writerId };
+
+  const common = {
+    writerId: writer.writerId,
+    writerFence: writer.fence,
+    receiptAckSeq: writer.acknowledgedReceiptSeq,
+    authoredEpoch: scope.epoch,
+    authoredSchemaGeneration: scope.schemaGeneration,
+  };
+
+  const mode = openSlot !== null ? (draw.d ?? 0) % 6 : (draw.d ?? 0) % 3;
+  let ops: MutationOp[];
+  let txnId: TxnId;
+  let attemptNo: AttemptNo;
+
+  switch (mode) {
+    case 0: {
+      // row_uid_collision: a foreign writer's namespace, so
+      // `parseRowUid(...).creatorWriterId !== ctx.writerId`.
+      const foreignRowUid = `adversary-writer#${String(pick)}` as RowUid;
+      ops = [{ kind: "create", table: TABLE, rowUid: foreignRowUid, creatorRowSeq: 1 as CreatorRowSeq, hlc }];
+      txnId = `adv-collision:${String(pick)}` as TxnId;
+      attemptNo = 0 as AttemptNo;
+      break;
+    }
+    case 1: {
+      // hlc_reuse: an LWW set naming an already-stored HLC with a different value.
+      if (existingField === null) return null;
+      ops = [
+        {
+          kind: "set",
+          mode: "lww",
+          table: existingField.table,
+          rowUid: existingField.rowUid,
+          field: existingField.field,
+          value: canonical(`adversary-${String(pick)}`),
+          hlc: existingField.hlc,
+        },
+      ];
+      txnId = `adv-reuse:${String(pick)}` as TxnId;
+      attemptNo = 0 as AttemptNo;
+      break;
+    }
+    case 2: {
+      // stamp_too_low: exact-base ancestry matches, but the new stamp does
+      // not advance past it.
+      if (existingField === null) return null;
+      ops = [
+        {
+          kind: "set",
+          mode: "exact_base",
+          table: existingField.table,
+          rowUid: existingField.rowUid,
+          field: existingField.field,
+          value: canonical(`adversary-${String(pick)}`),
+          hlc: existingField.hlc,
+          base: { kind: "present", hlc: existingField.hlc, hash: valueDigest(existingField.value) },
+        },
+      ];
+      txnId = `adv-stamp:${String(pick)}` as TxnId;
+      attemptNo = 0 as AttemptNo;
+      break;
+    }
+    case 3: {
+      // slot_identity_conflict: the slot's own next attempt number, a
+      // different txn_id than the one bound to it.
+      if (openSlot === null) return null;
+      const rowUid = `adversary-slot#${String(pick)}` as RowUid;
+      ops = [{ kind: "create", table: TABLE, rowUid, creatorRowSeq: (900_000 + pick) as CreatorRowSeq, hlc }];
+      txnId = `adv-slot-conflict:${String(pick)}` as TxnId;
+      attemptNo = (Number(openSlot.attemptNo) + 1) as AttemptNo;
+      break;
+    }
+    case 4: {
+      // invalid_attempt_progression: the slot's own txn_id, an attempt
+      // number that is not its successor.
+      if (openSlot === null) return null;
+      const rowUid = `adversary-progression#${String(pick)}` as RowUid;
+      ops = [{ kind: "create", table: TABLE, rowUid, creatorRowSeq: (901_000 + pick) as CreatorRowSeq, hlc }];
+      txnId = openSlot.txnId;
+      attemptNo = (Number(openSlot.attemptNo) + 7) as AttemptNo;
+      break;
+    }
+    default: {
+      // protocol_retry_cap_exceeded: the slot's own identity and correct
+      // successor attempt, so this would ordinarily stamp_too_low again;
+      // at the ceiling the relay terminalizes it instead.
+      if (openSlot === null || existingField === null) return null;
+      ops = [
+        {
+          kind: "set",
+          mode: "exact_base",
+          table: existingField.table,
+          rowUid: existingField.rowUid,
+          field: existingField.field,
+          value: canonical(`adversary-${String(pick)}`),
+          hlc: existingField.hlc,
+          base: { kind: "present", hlc: existingField.hlc, hash: valueDigest(existingField.value) },
+        },
+      ];
+      txnId = openSlot.txnId;
+      attemptNo = (Number(openSlot.attemptNo) + 1) as AttemptNo;
+      break;
+    }
+  }
+
+  const request = craftPush({
+    ...common,
+    deviceTxnSeq: nextSeq,
+    txnId,
+    attemptNo,
+    ops,
+  });
+  return craftPushEnvelope(sessionId, requestId, request);
 }
 
 /**
@@ -317,6 +563,48 @@ export function enabledCommands(world: WorldState, draw: Draw): readonly Choice<
         clientId: clientKey as ClientId,
         schemaVersion: UPGRADE_SCHEMA_VERSION,
         schemaHash: UPGRADE_SCHEMA_HASH,
+      }),
+    });
+  }
+
+  // §6.1/§6.2: this device's own clock walks away from `nowMs`, in either
+  // direction and often past `maxClockSkewMs` (5s in `DEFAULT_WORLD_CONFIG`),
+  // so both an in-tolerance skew and a `clock_skew` rejection stay reachable.
+  // Weighted low: unconditionally offered every step, so it dilutes every
+  // other choice's share; the sweep's already-thin witnesses need that kept small.
+  out.push({
+    weight: 1,
+    build: () => ({
+      kind: "skew_client_clock",
+      clientId,
+      deltaMs: (((draw.d ?? 0) % 21) - 10) * 1000,
+    }),
+  });
+
+  // §6.6: the relay host's own clock, skewed behind `nowMs`: an
+  // environmental regression, never ordinary time passage. `relayCore.step`
+  // still decides whether `safeRelayTimeMs` moves (it never will, backward).
+  // Weighted low for the same reason as `skew_client_clock` above.
+  out.push({
+    weight: 1,
+    build: () => ({
+      kind: "regress_relay_clock",
+      byMs: 1_000 + ((draw.e ?? 0) % 20) * 1_000,
+    }),
+  });
+
+  // §7.1: an envelope no client core produced, targeting one of the six
+  // relay outcomes a well-formed client cannot reach by construction.
+  // Computed eagerly (not inside `build`) so the choice is offered only when
+  // this state actually affords an attack.
+  const adversaryEnvelope = adversaryEnvelopeFrom(world, clientId, draw);
+  if (adversaryEnvelope !== null) {
+    out.push({
+      weight: 4,
+      build: () => ({
+        kind: "inject_envelope",
+        clientId,
+        envelope: adversaryEnvelope,
       }),
     });
   }

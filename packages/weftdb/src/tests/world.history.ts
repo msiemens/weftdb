@@ -211,11 +211,17 @@ interface NetworkCopiedPush {
  * The one `client_to_relay` push id §1.4 network duplication may introduce
  * this step, or `null` when this command duplicates nothing.
  *
- * `duplicate` is the only world command that can add a `client_to_relay`
- * message no client core emitted. It requires the original to still be in
- * flight, so it cannot resurrect a consumed or dropped request, and the copy
- * has the same bytes. The writer id is read off the original, so a
- * `duplicate` that fabricated a different envelope would stop being exempt.
+ * `duplicate` is the only ORDINARY world command that can add a
+ * `client_to_relay` message no client core emitted; §7.1's `inject_envelope`
+ * is the adversarial one. Every `inject_envelope` this codebase currently
+ * builds (`world.arbitraries.ts`'s generator, `world.test.ts`'s adversary
+ * fixtures) stamps the pushed writer id off the attributed client's own
+ * current writer, so none of them trip the check below; that is a property
+ * of today's callers, not something `inject_envelope`'s shape enforces.
+ * `duplicate` requires the original to still be in flight, so it cannot
+ * resurrect a consumed or dropped request, and the copy has the same bytes.
+ * The writer id is read off the original, so a `duplicate` that fabricated a
+ * different envelope would stop being exempt.
  */
 function networkCopiedPush<LocalMutation>(
   prev: WorldState,
@@ -1274,7 +1280,10 @@ export function stepHistory<LocalMutation>(
   //
   // The exemption covers exactly one message per step: the id `duplicate`
   // minted, for the client and writer of a push already in flight in `prev`.
-  // Every other `client_to_relay` message came from a client core `send`.
+  // Every other ORDINARY `client_to_relay` message came from a client core
+  // `send`; §7.1's `inject_envelope` is the adversarial exception, and every
+  // one this codebase builds today stamps the client's own current writer id
+  // (see `networkCopiedPush` above), so it passes this check rather than needing an exemption from it.
   // ------------------------------------------------------------------
   const before = new Set(prev.network.map((m) => String(m.id)));
   const networkCopy = networkCopiedPush(prev, command);

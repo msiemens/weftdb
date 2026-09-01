@@ -38,7 +38,7 @@ import {
   INITIAL_SCHEMA_HASH,
   INITIAL_SCHEMA_VERSION,
   LWW_FIELDS,
-  makeRowUid,
+  encodeRowUid,
   relayConfigFrom,
   SCOPE_ID,
   scopeOf,
@@ -103,7 +103,7 @@ function shake(state: RelayState, acquire: boolean, receiptAckSeq: number) {
 }
 
 function mutationBody(seq: number): SemanticAttemptBody {
-  const rowUid = makeRowUid(WRITER, seq as CreatorRowSeq);
+  const rowUid = encodeRowUid(WRITER, seq as CreatorRowSeq);
   return {
     protocolVersion: 1,
     writerId: WRITER,

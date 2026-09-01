@@ -1865,6 +1865,75 @@ const world_timers_wellformed = inv("world_timers_wellformed", (w, name) => {
 });
 
 // ===========================================================================
+// Partition: relay-side (holds against ANY input) vs client-side (assumes
+// every client in the trace is a well-formed `ClientProtocol`).
+//
+// `relayInvariants` reads `w.relay` (plus `w.network`/`w.timers` wire
+// bookkeeping) only, never a client's own durable state, so none of them can
+// be made to fire by a client that never went through `ClientProtocol.step`:
+// an adversarial envelope placed directly on the wire is exactly such an
+// input, and this is the list a check against one must run.
+//
+// `clientInvariants` reads `w.clients[...].durable`, sometimes cross-checked
+// against `w.relay` (`inv_converged`, `inv_equal_version_agrees`,
+// `inv_hlc_order_total`'s `allHlcs`). Checking these against a trace that used
+// an adversary channel toward the relay risks a state a well-formed client
+// would never produce failing a check that assumes one did.
+// ===========================================================================
+
+export function relayInvariants(config: WorldConfig): readonly WorldInvariant[] {
+  return [
+    inv_server_seq_bound,
+    inv_no_orphan_fields,
+    inv_tombstone_floor,
+    inv_tombstone_generation_shape,
+    inv_tombstone_age_relay_sourced,
+    inv_row_uid_below_watermark,
+    makeReceiptBound(config),
+    makeRetryBudget(config),
+    makeRetryableReceiptsPerSlot(config),
+    makeAckWindow(config),
+    inv_receipts_above_ack_watermark,
+    inv_terminal_absorbing,
+    inv_one_terminal_per_slot,
+    inv_retryable_set_is_narrow,
+    inv_conflicts_are_terminal,
+    inv_open_slot_binding,
+    inv_writer_state_wellformed,
+    inv_schema_selection_is_registered,
+    inv_schema_registry_wellformed,
+    inv_pinned_selection_stable,
+    world_network_wellformed,
+    world_timers_wellformed,
+  ];
+}
+
+export function clientInvariants(config: WorldConfig): readonly WorldInvariant[] {
+  return [
+    makeClientRetryLimit(config),
+    inv_hlc_order_total,
+    inv_equal_version_agrees,
+    inv_shadow_epoch_coherent,
+    inv_epoch_stamp_recoverable,
+    inv_local_identity_independent,
+    inv_slot_state_coherent,
+    inv_no_writer_sequence_hole,
+    inv_pending_refs_consistent,
+    inv_no_split_transaction,
+    inv_below_floor_needs_snapshot,
+    inv_cursor_bound,
+    inv_shadow_sound,
+    inv_shadow_complete,
+    inv_overlay_matches_shadow_per_key,
+    inv_converged,
+    inv_no_ungrounded_epoch_stamp,
+    inv_no_ungrounded_schema_generation_stamp,
+    inv_held_intent_is_visible,
+    makeHeldIntentBound(config),
+  ];
+}
+
+// ===========================================================================
 
 export function createWorldInvariants(config: WorldConfig): readonly WorldInvariant[] {
   return [

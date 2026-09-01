@@ -53,7 +53,7 @@ import {
   INITIAL_EPOCH,
   INITIAL_SCHEMA_GENERATION,
   LWW_FIELDS,
-  makeRowUid,
+  encodeRowUid,
   relayConfigFrom,
   scopeOf,
   TABLE,
@@ -74,7 +74,7 @@ const clientCore = createClientProtocol({ authoring: demoAuthoringConfig });
 // ---------------------------------------------------------------------------
 
 function bodyAt(generation: SchemaGeneration, attemptNo: AttemptNo): SemanticAttemptBody {
-  const rowUid = makeRowUid(WRITER, 1 as CreatorRowSeq);
+  const rowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
   return {
     protocolVersion: 1,
     writerId: WRITER,

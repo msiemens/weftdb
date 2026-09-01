@@ -9,8 +9,11 @@
  */
 
 import {
+  WEFT_PROTOCOL_VERSION,
   type AttemptHash,
+  type AttemptNo,
   type CanonicalBytes,
+  type ClientEnvelope,
   type ClientId,
   type CreatorRowSeq,
   type DeviceTxnSeq,
@@ -22,18 +25,21 @@ import {
   type LocalTxnRecordId,
   type LogicalIntentId,
   type MutationOp,
+  type PushRequest,
   type RelaySeq,
+  type RequestId,
   type Revision,
   type RowAddress,
-  type RowUid,
   type SchemaGeneration,
   type SchemaHash,
   type SchemaVersion,
   type ScopeId,
   type SemanticAttemptBody,
+  type SessionId,
   type TableName,
   type TombstoneSeq,
   type TxnId,
+  type WriterFence,
   type WriterId,
 } from "../core/protocol/index.ts";
 import type { ClientAuthoringConfig } from "../core/client/index.ts";
@@ -42,11 +48,17 @@ import type {
   ClientState,
   LocalFieldMergeMode,
   LocalMutationIntent,
+  LocalMutationOp,
   LocalMutationTarget,
   PendingTransaction,
 } from "../core/client/index.ts";
 import type { AuthContext, RelayConfig, RelayState, ScopeState } from "../core/relay/index.ts";
+import { UNNEGOTIATED_EPOCH } from "../client/bootstrap.ts";
+import { buildCreateRowOps, type OpeningField } from "../client/database.ts";
+import { encodeRowUid, parseRowUid } from "../shared/codec/row-uid.ts";
 import { rowKey, type WorldLocalMutationModel, type WorldState } from "./world.ts";
+
+export { encodeRowUid, parseRowUid, UNNEGOTIATED_EPOCH };
 
 // ---------------------------------------------------------------------------
 // Protocol constants
@@ -129,17 +141,6 @@ export const UPGRADE_SCHEMA_VERSION = 2 as SchemaVersion;
 export const UPGRADE_SCHEMA_HASH = "sha-v2" as SchemaHash;
 export const INITIAL_SCHEMA_GENERATION = 1 as SchemaGeneration;
 export const INITIAL_NOW_MS = 1_000;
-
-/**
- * Placeholders a fresh database holds until §7.5's handshake reports the
- * relay's answers. Copied from `client/bootstrap.ts` (they are not exported);
- * if those change, these must change or the world's genesis client stops
- * matching the implementation.
- *
- * `shadowEpoch` keeps a sentinel; `writerEpoch` does not (§2.1: the epoch is
- * learned, never assumed, so "never confirmed" is `Epoch | null`).
- */
-export const UNNEGOTIATED_EPOCH = "epoch:unnegotiated" as Epoch;
 
 /**
  * Clients that start already negotiated: a real `writerId` and a confirmed
@@ -256,6 +257,57 @@ export function attemptHashOf(body: SemanticAttemptBody): AttemptHash {
   return `h:${digest(`${header}||${payload}`)}` as AttemptHash;
 }
 
+// ---------------------------------------------------------------------------
+// Adversarial pushes (§7.1): a request built directly from world state, with
+// no client core in the loop, so a field a well-formed client would never
+// misdeclare (a foreign row uid, a stale HLC, a wrong slot identity) can be
+// put on the wire anyway.
+// ---------------------------------------------------------------------------
+
+export interface CraftedPushSpec {
+  readonly writerId: WriterId;
+  readonly writerFence: WriterFence;
+  readonly receiptAckSeq: DeviceTxnSeq;
+  readonly deviceTxnSeq: DeviceTxnSeq;
+  readonly txnId: TxnId;
+  readonly attemptNo: AttemptNo;
+  readonly authoredEpoch: Epoch;
+  readonly authoredSchemaGeneration: SchemaGeneration;
+  readonly ops: readonly MutationOp[];
+}
+
+export function craftPush(spec: CraftedPushSpec): PushRequest {
+  const attempt: SemanticAttemptBody = {
+    protocolVersion: WEFT_PROTOCOL_VERSION,
+    writerId: spec.writerId,
+    deviceTxnSeq: spec.deviceTxnSeq,
+    txnId: spec.txnId,
+    attemptNo: spec.attemptNo,
+    authoredEpoch: spec.authoredEpoch,
+    authoredSchemaGeneration: spec.authoredSchemaGeneration,
+    kind: "mutation",
+    ops: spec.ops,
+  };
+  return {
+    kind: "push",
+    writerId: spec.writerId,
+    writerFence: spec.writerFence,
+    receiptAckSeq: spec.receiptAckSeq,
+    attempt,
+    attemptHash: attemptHashOf(attempt),
+  };
+}
+
+export function craftPushEnvelope(sessionId: SessionId, requestId: RequestId, request: PushRequest): ClientEnvelope {
+  return {
+    kind: "session_envelope",
+    scopeId: SCOPE_ID,
+    sessionId,
+    requestId,
+    body: request,
+  };
+}
+
 /**
  * §2.12 durable local identity, minted as a pure function of the state it is
  * minted against so a replayed trace mints the same ids. `purpose` separates
@@ -276,7 +328,7 @@ export const demoAuthoringConfig: ClientAuthoringConfig = {
    */
   heldIntentLimitBytes: DEFAULT_WORLD_CONFIG.heldIntentLimitBytes,
   digest: valueDigest,
-  encodeRowUid: makeRowUid,
+  encodeRowUid,
   /**
    * §2.1 / §2.7 a writer identity this installation has never used. `revision`
    * is durable and monotone, so appending it cannot collide with a writer this
@@ -305,35 +357,6 @@ export const demoAuthoringConfig: ClientAuthoringConfig = {
     };
   },
 };
-
-// ---------------------------------------------------------------------------
-// Physical row identity
-// ---------------------------------------------------------------------------
-
-/**
- * §2.6 `row_uid = (creator_writer_id, creator_row_seq)`. `core/protocol`
- * declares `RowUidParts` but exports no codec, so the world publishes one.
- * The relay must not parse it: §8.8's watermark check is a relay-side claim
- * about `WriterState.maxCreatedRowSeq`; the harness only decodes it to state
- * that invariant.
- */
-export function makeRowUid(creatorWriterId: WriterId, creatorRowSeq: CreatorRowSeq): RowUid {
-  return `${String(creatorWriterId)}#${String(creatorRowSeq)}` as RowUid;
-}
-
-export function parseRowUid(
-  uid: RowUid,
-): { readonly creatorWriterId: WriterId; readonly creatorRowSeq: CreatorRowSeq } | null {
-  const raw = String(uid);
-  const at = raw.lastIndexOf("#");
-  if (at <= 0) return null;
-  const seq = Number(raw.slice(at + 1));
-  if (!Number.isInteger(seq)) return null;
-  return {
-    creatorWriterId: raw.slice(0, at) as WriterId,
-    creatorRowSeq: seq as CreatorRowSeq,
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Initial world
@@ -506,6 +529,8 @@ export function createInitialWorld(
     timers: [],
     clientCheckpoints: {},
     relayBackups: {},
+    clientClockSkewMs: {},
+    relayClockSkewMs: 0,
   };
 }
 
@@ -517,6 +542,12 @@ export function createInitialWorld(
  * Application-level intent. `targetIndex` selects from a deterministic,
  * state-derived candidate list so the value stays shrinkable and cannot name
  * a row that does not exist.
+ *
+ * `batch` is the wider grammar: several ops in one transaction, including
+ * more than one `create`, so `{kind:"created", opIndex:n}` for n>0 and a
+ * `set` naming a created row at a non-zero index both become reachable
+ * (§2.13). The other variants stay as single-op shapes that many existing
+ * fixtures build by hand.
  */
 export type DemoMutation =
   | {
@@ -537,7 +568,31 @@ export type DemoMutation =
       readonly value: string;
     }
   | { readonly kind: "delete_row"; readonly targetIndex: number }
-  | { readonly kind: "restore_row"; readonly targetIndex: number };
+  | { readonly kind: "restore_row"; readonly targetIndex: number }
+  | { readonly kind: "batch"; readonly ops: readonly DemoOp[] };
+
+/**
+ * A batch op's target: a row the candidate list already names, or a row an
+ * earlier `create` step of the SAME batch makes. `createIndex` selects among
+ * only the creates already emitted when this step resolves, by construction:
+ * a step cannot name a create that has not happened yet.
+ */
+export type DemoOpTarget =
+  | { readonly kind: "existing"; readonly candidateIndex: number }
+  | { readonly kind: "created"; readonly createIndex: number };
+
+/**
+ * One step of a `batch` mutation. `create`'s optional `field` mirrors
+ * `create_row`: with a field, the create ships its own opening set; without
+ * one, the row is left with every field absent, which is what makes a LATER
+ * step's edit to that row land on an absent shadow field (§2.13's PENDING
+ * precondition).
+ */
+export type DemoOp =
+  | { readonly kind: "create"; readonly field: FieldName | null; readonly value: string }
+  | { readonly kind: "set"; readonly target: DemoOpTarget; readonly field: FieldName; readonly value: string }
+  | { readonly kind: "delete"; readonly target: DemoOpTarget }
+  | { readonly kind: "restore"; readonly target: DemoOpTarget };
 
 /**
  * A row the application may address: one the client's relay shadow holds, or
@@ -593,6 +648,73 @@ export function latestBody(txn: PendingTransaction): SemanticAttemptBody | null 
 }
 
 /**
+ * A `batch` mutation's target: the candidate list for an `existing` target,
+ * or an earlier step's create for a `created` one. Unresolvable target (an
+ * empty candidate list, or a `created` reference before any create has
+ * landed) fails the whole batch, matching §7.13: one transaction or none.
+ */
+function resolveDemoTarget(
+  target: DemoOpTarget,
+  candidates: readonly RowAddress[],
+  createIndexes: readonly number[],
+): LocalMutationTarget | null {
+  if (target.kind === "created") {
+    if (createIndexes.length === 0) return null;
+    return { kind: "created", opIndex: createIndexes[target.createIndex % createIndexes.length] };
+  }
+  if (candidates.length === 0) return null;
+  return { kind: "row", row: candidates[target.candidateIndex % candidates.length] };
+}
+
+/**
+ * Assembles a `batch` mutation's ops. Each `create` step is built through
+ * `buildCreateRowOps` (the same function `client/database.ts` builds its own
+ * create through) and then retargeted from its own opIndex 0 onto the index
+ * the create actually lands at in the combined array, exactly as
+ * `Database.create` retargets an ambient transaction's opening sets.
+ */
+function batchIntentOf(steps: readonly DemoOp[], candidates: readonly RowAddress[]): LocalMutationIntent | null {
+  const ops: LocalMutationOp[] = [];
+  const createIndexes: number[] = [];
+
+  for (const step of steps) {
+    if (step.kind === "create") {
+      const opening: OpeningField[] =
+        step.field === null ? [] : [{ field: step.field, value: canonical(step.value), mode: mergeModeOf(step.field) }];
+      const built = buildCreateRowOps(TABLE, opening);
+      const actualCreateIndex = ops.length;
+      for (const builtOp of built) {
+        ops.push(
+          builtOp.kind === "set" && builtOp.target.kind === "created"
+            ? { ...builtOp, target: { kind: "created", opIndex: actualCreateIndex } }
+            : builtOp,
+        );
+      }
+      createIndexes.push(actualCreateIndex);
+      continue;
+    }
+
+    const target = resolveDemoTarget(step.target, candidates, createIndexes);
+    if (target === null) return null;
+
+    if (step.kind === "set") {
+      ops.push({
+        kind: "set",
+        target,
+        field: step.field,
+        value: canonical(step.value),
+        mode: mergeModeOf(step.field),
+      });
+    } else {
+      ops.push({ kind: step.kind, target });
+    }
+  }
+
+  if (ops.length === 0) return null;
+  return { ops };
+}
+
+/**
  * §7.13. The world names the row and the value; the core does everything else.
  * Protocol-derived fields (HLCs, writer sequence, row uids, expected
  * registers, exact bases, overlay write) live in `core/client/mutation.ts`,
@@ -606,21 +728,14 @@ export const demoLocalMutationModel: WorldLocalMutationModel<DemoMutation> = {
     const candidates = rowCandidates(client.durable);
 
     if (mutation.kind === "create_row") {
-      return {
-        ops: [
-          { kind: "create", table: TABLE },
-          {
-            kind: "set",
-            // §2.13: the register this set is guarded against is the one the
-            // create in this transaction installs. The world says "the row
-            // op 0 makes"; the core resolves it (§4.16).
-            target: { kind: "created", opIndex: 0 },
-            field: mutation.field,
-            value: canonical(mutation.value),
-            mode: mergeModeOf(mutation.field),
-          },
-        ],
-      };
+      const opening: OpeningField[] = [
+        { field: mutation.field, value: canonical(mutation.value), mode: mergeModeOf(mutation.field) },
+      ];
+      return { ops: buildCreateRowOps(TABLE, opening) };
+    }
+
+    if (mutation.kind === "batch") {
+      return batchIntentOf(mutation.ops, candidates);
     }
 
     if (candidates.length === 0) return null;

@@ -24,7 +24,7 @@ import type {
 import type { SchemaDescriptor } from "./schema.ts";
 
 /** Replaced by the relay epoch during the §7.5 handshake. */
-const UNNEGOTIATED_EPOCH = "epoch:unnegotiated" as Epoch;
+export const UNNEGOTIATED_EPOCH = "epoch:unnegotiated" as Epoch;
 
 export interface BootstrapIdentity {
   readonly scopeId: ScopeId;

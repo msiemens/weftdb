@@ -23,7 +23,7 @@ import {
   canonical,
   demoAuthoringConfig,
   initialDurableState,
-  makeRowUid,
+  encodeRowUid,
 } from "../../tests/world.fixtures.ts";
 import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
 import { defineSchema, S } from "../../schema.ts";
@@ -40,7 +40,7 @@ const schema = buildSchemaDescriptor(definition, { scopeId: SCOPE_ID });
 
 const base = (): ClientDurableState => initialDurableState(CLIENT_IDS[0]);
 
-const rowUidFor = (n: number): RowUid => makeRowUid(`w-${String(CLIENT_IDS[0])}` as WriterId, n as CreatorRowSeq);
+const rowUidFor = (n: number): RowUid => encodeRowUid(`w-${String(CLIENT_IDS[0])}` as WriterId, n as CreatorRowSeq);
 
 const HLC = { wallMs: 1, counter: 1, writerId: "w-remote" } as unknown as Hlc;
 

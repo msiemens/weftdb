@@ -45,7 +45,7 @@ import {
   INITIAL_SCHEMA_GENERATION,
   INITIAL_SCHEMA_HASH,
   LWW_FIELDS,
-  makeRowUid,
+  encodeRowUid,
   SCOPE_ID,
   TABLE,
 } from "./world.fixtures.ts";
@@ -56,7 +56,7 @@ const WRITER = "w-c1" as WriterId;
 const REPLACEMENT_EPOCH = "E2" as Epoch;
 const SESSION = "s1" as SessionId;
 const REQUEST = "req:1" as RequestId;
-const ROW = makeRowUid(WRITER, 1 as CreatorRowSeq);
+const ROW = encodeRowUid(WRITER, 1 as CreatorRowSeq);
 
 const clientCore = createClientProtocol({ authoring: demoAuthoringConfig });
 

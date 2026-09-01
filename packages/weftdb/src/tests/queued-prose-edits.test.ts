@@ -51,7 +51,7 @@ import {
   initialDurableState,
   initialRelayState,
   initialScopeState,
-  makeRowUid,
+  encodeRowUid,
   relayConfigFrom,
   valueDigest,
 } from "./world.fixtures.ts";
@@ -61,7 +61,7 @@ const text = (value: Uint8Array): string => DECODER.decode(value);
 
 const REMOTE = "w-remote" as WriterId;
 const FIELD = EXACT_FIELDS[0];
-const ROW_UID: RowUid = makeRowUid(REMOTE, 1 as CreatorRowSeq);
+const ROW_UID: RowUid = encodeRowUid(REMOTE, 1 as CreatorRowSeq);
 const ADDRESS = { table: TABLE, rowUid: ROW_UID, field: FIELD };
 const NOW_MS = 1_000;
 const RELAY_CONFIG = relayConfigFrom(DEFAULT_WORLD_CONFIG);

@@ -41,7 +41,7 @@ import {
   INITIAL_EPOCH,
   INITIAL_SCHEMA_GENERATION,
   LWW_FIELDS,
-  makeRowUid,
+  encodeRowUid,
   SCOPE_ID,
   TABLE,
 } from "./world.fixtures.ts";
@@ -56,7 +56,7 @@ function recordId(seq: number): string {
 }
 
 function bodyFor(writerId: WriterId, seq: number): SemanticAttemptBody {
-  const rowUid: RowUid = makeRowUid(writerId, seq as CreatorRowSeq);
+  const rowUid: RowUid = encodeRowUid(writerId, seq as CreatorRowSeq);
   return {
     protocolVersion: 1,
     writerId,

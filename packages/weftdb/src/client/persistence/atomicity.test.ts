@@ -34,7 +34,7 @@ import {
 } from "../../core/client/index.ts";
 import type { MessageTransport } from "../../shared/transport.ts";
 import type { ClientEnvelope, RelayEnvelope, Revision, RowUid, TimerId } from "../../core/protocol/index.ts";
-import { CLIENT_IDS, SCOPE_ID, TABLE, initialDurableState, makeRowUid } from "../../tests/world.fixtures.ts";
+import { CLIENT_IDS, SCOPE_ID, TABLE, initialDurableState, encodeRowUid } from "../../tests/world.fixtures.ts";
 import type { CanonicalBytes, CreatorRowSeq, FieldName, Hlc, RelaySeq, WriterId } from "../../core/protocol/index.ts";
 
 const definition = defineSchema({
@@ -46,13 +46,13 @@ const definition = defineSchema({
 const generated = buildSchemaDescriptor(definition, { scopeId: SCOPE_ID });
 
 const WRITER = "w-atomic" as WriterId;
-const ROW_UID: RowUid = makeRowUid(WRITER, 1 as CreatorRowSeq);
+const ROW_UID: RowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
 /**
  * A second row, so materialization is more than one statement. A single
  * row cannot fail between two domain writes: the shape of a partially
  * materialized pull.
  */
-const ROW_UID_2: RowUid = makeRowUid(WRITER, 2 as CreatorRowSeq);
+const ROW_UID_2: RowUid = encodeRowUid(WRITER, 2 as CreatorRowSeq);
 const STAMP: Hlc = { wallMs: 1_000, logicalCounter: 0, writerId: WRITER };
 const encoder = new TextEncoder();
 

@@ -70,6 +70,35 @@ export interface WorldState {
   readonly timers: readonly SimulatedTimer[];
   readonly clientCheckpoints: StringKeyed<ClientCheckpoint>;
   readonly relayBackups: StringKeyed<RelayBackup>;
+  /**
+   * §6.1/§6.2. A device's own clock offset from `nowMs`, the world's shared
+   * notion of wall time. `skew_client_clock` moves it; every event this
+   * module builds FOR that client (authoring, delivery, timers, restart) uses
+   * `clientNowMs` instead of `nowMs` directly, so an emitted HLC can land
+   * ahead of or behind the relay's own clock without moving the relay's.
+   */
+  readonly clientClockSkewMs: StringKeyed<number>;
+  /**
+   * §6.6. A relay HOST's own clock offset from `nowMs`: one machine, not one
+   * per scope. `regress_relay_clock` moves it negative. Every relay-inbound
+   * event this module builds (`receive_authenticated`, `gc`) uses
+   * `relayNowMs` instead of `nowMs`, so the relay core's own monotone
+   * `withRelayTime` guard is what is under test: `safeRelayTimeMs` must stay
+   * non-decreasing (`hist_safe_time_monotone`) no matter what an inbound
+   * event claims the time is.
+   */
+  readonly relayClockSkewMs: number;
+}
+
+/** §6.1/§6.2. The wall time `clientId`'s own device reads right now. */
+export function clientNowMs(world: WorldState, clientId: ClientId): number {
+  const skew = world.clientClockSkewMs[String(clientId)] ?? 0;
+  return world.nowMs + skew;
+}
+
+/** §6.6. The wall time the relay host itself reads right now. */
+export function relayNowMs(world: WorldState): number {
+  return Math.max(0, world.nowMs + world.relayClockSkewMs);
 }
 
 /**
@@ -166,6 +195,45 @@ export type WorldCommand<LocalMutation = never> =
       readonly clientId: ClientId;
       readonly schemaVersion: SchemaVersion;
       readonly schemaHash: SchemaHash;
+    }
+  | {
+      /**
+       * §6.1/§6.2. Moves ONE device's own clock away from `nowMs`, the
+       * world's shared wall time, without moving `nowMs` itself. Positive
+       * `deltaMs` is a fast/ahead clock; negative is slow/behind. Cumulative:
+       * repeated skews add, so a trace can walk a clock arbitrarily far.
+       */
+      readonly kind: "skew_client_clock";
+      readonly clientId: ClientId;
+      readonly deltaMs: number;
+    }
+  | {
+      /**
+       * §6.6. Moves the relay HOST's own clock behind `nowMs`: environmental
+       * (NTP correction, a stalled clock), never the ordinary passage of time
+       * `advance_time` models. Unlike `restore_relay`'s direct state surgery,
+       * this stays inside `relayCore.step`: every relay-inbound event after
+       * this command carries the skewed `nowMs`, and `withRelayTime`'s own
+       * monotone guard is what decides `safeRelayTimeMs` never moves
+       * backward. `hist_safe_time_monotone` is the theorem that checks it.
+       */
+      readonly kind: "regress_relay_clock";
+      readonly byMs: number;
+    }
+  | {
+      /**
+       * §7.1. Places a fully-formed envelope on the wire toward the relay
+       * without any `ClientProtocol.step` producing it. Every other
+       * `client_to_relay` message in this model is built by a real client
+       * core, so a field a well-formed client would never misdeclare (a
+       * foreign row uid, a stale HLC, a wrong slot identity) has had no way
+       * onto the wire until this. `clientId` is bookkeeping only, for the
+       * relay's `AuthContext` lookup: the envelope's own claims are what a
+       * conforming client would never make.
+       */
+      readonly kind: "inject_envelope";
+      readonly clientId: ClientId;
+      readonly envelope: ClientEnvelope;
     };
 
 interface WorldTransition {
@@ -488,17 +556,19 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           return noop(world, `local_mutation: no client ${key} (no-op)`);
         }
         const before = world.clients[key];
-        const intent = localMutationModel.intent(before, command.mutation, world.nowMs);
+        const authorNowMs = clientNowMs(world, command.clientId);
+        const intent = localMutationModel.intent(before, command.mutation, authorNowMs);
         if (intent === null) {
           return noop(world, `local_mutation ${key}: no target in this state (no-op)`);
         }
         // §7.13. Application supplies intent; the core commits domain
         // change and protocol transaction together via `step`, so §8 invariants cover it.
+        // §6.1/§6.2: this device's own clock, which may be skewed from `nowMs`.
         return stepClient(
           world,
           command.clientId,
           before,
-          { kind: "local_mutation", intent, nowMs: world.nowMs },
+          { kind: "local_mutation", intent, nowMs: authorNowMs },
           `lm:${key}:${String(before.durable.revision)}`,
           [`local_mutation ${key} rev ${String(before.durable.revision)} intent ${describeIntent(intent)}`],
         );
@@ -551,7 +621,10 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
               clientId: message.clientId,
               auth: world.authByClient[authKey],
               envelope: message.envelope,
-              nowMs: world.nowMs,
+              // §6.6: the relay host's own clock, which `regress_relay_clock`
+              // may have skewed behind `nowMs`. `withRelayTime`'s monotone
+              // guard is what decides whether this actually moves anything.
+              nowMs: relayNowMs(world),
               // §5.1: fresh session id a handshake would be answered with.
               // Identity is a world input, never generated inside the core.
               sessionId: `session:${id}` as SessionId,
@@ -573,7 +646,8 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           {
             kind: "receive",
             envelope: message.envelope,
-            nowMs: world.nowMs,
+            // §6.1/§6.2: this device's own clock, which may be skewed from `nowMs`.
+            nowMs: clientNowMs(world, message.clientId),
           },
           `dl:${id}`,
           [`deliver ${id} -> client ${clientKey}: ${describeRelayEnvelope(message.envelope)}`],
@@ -654,7 +728,8 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           {
             kind: "timer_fired",
             timerId: command.timerId,
-            nowMs: world.nowMs,
+            // §6.1/§6.2: this device's own clock, which may be skewed from `nowMs`.
+            nowMs: clientNowMs(world, command.clientId),
           },
           `ft:${key}:${String(command.timerId)}:${world.nowMs}`,
           [`fire_timer ${key}/${String(command.timerId)} (due ${timer.dueAtMs}, now ${world.nowMs})`],
@@ -665,7 +740,8 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
       case "gc":
         return stepRelay(
           world,
-          { kind: "gc", scopeId: command.scopeId, nowMs: world.nowMs },
+          // §6.6: the relay host's own clock; see `receive_authenticated` above.
+          { kind: "gc", scopeId: command.scopeId, nowMs: relayNowMs(world) },
           `gc:${String(command.scopeId)}:${world.nowMs}`,
           `gc ${String(command.scopeId)} at ${world.nowMs}`,
         );
@@ -689,7 +765,8 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           },
           command.clientId,
           hydrated,
-          { kind: "restart", nowMs: world.nowMs },
+          // §6.1/§6.2: this device's own clock, which may be skewed from `nowMs`.
+          { kind: "restart", nowMs: clientNowMs(world, command.clientId) },
           `rs:${key}:${world.nowMs}`,
           [
             `restart_client ${key}: rehydrated from durable rev ${String(durable.revision)}; ephemeral state and timers lost; in-flight responses retained (§8.11)`,
@@ -750,7 +827,8 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           },
           command.clientId,
           hydrated,
-          { kind: "restart", nowMs: world.nowMs },
+          // §6.1/§6.2: this device's own clock, which may be skewed from `nowMs`.
+          { kind: "restart", nowMs: clientNowMs(world, command.clientId) },
           `rb:${key}:${ckey}`,
           [
             `rollback_client ${key} to ${ckey}: durable rev ${String(fromRev)} -> ${String(checkpoint.state.durable.revision)}; transmission history is NOT restored evidence (§2.5, §8.34)`,
@@ -889,6 +967,51 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           ],
         };
       }
+
+      // ---------------------------------------------------------------
+      case "skew_client_clock": {
+        const key = String(command.clientId);
+        if (!hasEntry(world.clients, key)) {
+          return noop(world, `skew_client_clock ${key}: no client (no-op)`);
+        }
+        const before = world.clientClockSkewMs[key] ?? 0;
+        const after = before + command.deltaMs;
+        return {
+          state: { ...world, clientClockSkewMs: withEntry(world.clientClockSkewMs, key, after) },
+          traceNotes: [
+            `skew_client_clock ${key}: ${before}ms -> ${after}ms away from nowMs=${world.nowMs} (§6.1/§6.2 this device's own clock, not the relay's)`,
+          ],
+        };
+      }
+
+      // ---------------------------------------------------------------
+      case "regress_relay_clock": {
+        const before = world.relayClockSkewMs;
+        const after = before - command.byMs;
+        return {
+          state: { ...world, relayClockSkewMs: after },
+          traceNotes: [
+            `regress_relay_clock: ${before}ms -> ${after}ms away from nowMs=${world.nowMs}; relayCore.step's own withRelayTime guard decides whether safeRelayTimeMs moves at all (§6.6)`,
+          ],
+        };
+      }
+
+      // ---------------------------------------------------------------
+      case "inject_envelope": {
+        const id = freshMessageId(world.network, `adv:${String(command.clientId)}`);
+        return {
+          state: {
+            ...world,
+            network: [
+              ...world.network,
+              { id, direction: "client_to_relay", clientId: command.clientId, envelope: command.envelope },
+            ],
+          },
+          traceNotes: [
+            `inject_envelope ${String(command.clientId)}: ${describeClientEnvelope(command.envelope)} (§7.1 adversarial: no client core produced this)`,
+          ],
+        };
+      }
     }
   }
 
@@ -943,5 +1066,11 @@ export function formatCommand<LocalMutation>(command: WorldCommand<LocalMutation
       return `schema_rollback(${String(command.scopeId)}, v${String(command.schemaVersion)})`;
     case "upgrade_client_schema":
       return `upgrade_client_schema(${String(command.clientId)}, v${String(command.schemaVersion)})`;
+    case "skew_client_clock":
+      return `skew_client_clock(${String(command.clientId)}, ${command.deltaMs}ms)`;
+    case "regress_relay_clock":
+      return `regress_relay_clock(-${command.byMs}ms)`;
+    case "inject_envelope":
+      return `inject_envelope(${String(command.clientId)}, ${describeClientEnvelope(command.envelope)})`;
   }
 }
