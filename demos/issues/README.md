@@ -23,19 +23,24 @@ The schema declares four relationships:
 | `comments.issue`  | `hasOne`  | declared for the reverse lookup; the page does not read it             |
 
 `weft generate` writes one accessor per relationship into `src/generated/relationships.ts`.
-`projects_issuesRelation(issues)` indexes the rows a hook returned by the field the join names and
-returns a lookup, which `src/app.tsx` builds once per render in `joinsOver` and calls per row. No
-foreign key is written down anywhere on the page, and the accessor carries the row type through, so
-a lookup against `IssueView[]` yields `IssueView[]` rather than the bare generated row.
+`projects_issuesRelation(issues)` indexes the rows a watch returned by the field the join names and
+returns a lookup, which `src/app.tsx` memoises and calls per row. No foreign key is written down
+anywhere on the page, and the accessor keeps the row type, so a lookup against `IssueView[]` yields
+`IssueView[]` rather than the bare generated row.
+
+A join reads declared fields, and a row's protocol identity (`RowUid`) is not one, so each joined
+collection declares an `id` the application mints. It is `immutable`, which the client refuses to
+write again after the transaction that created the row, so a foreign key cannot be pointed
+somewhere else later. Mutations still address rows by `RowUid`.
 
 Counts are resolved from rows rather than stored on the row they describe. A comment arriving from
 another device changes the count on the issue row without anything writing to the issue.
 
 The rail's counts read every issue the tracker holds, which is why they do not move when the list
-below them is narrowed. That narrowing is the other half: the issue list is `useIssuesQuery` with
-the rail's project and the chosen status compiled into one statement, run against SQLite in the
-storage worker, so what crosses the port is the rows on screen. A relationship accessor answers a
-question about the tracker; a statement answers a question about what to show.
+below them is narrowed. A comment thread is the other case: it is a statement narrowed to one
+issue, run against SQLite in the storage worker, so only that thread crosses the port. A
+relationship accessor answers a question about the tracker; a statement answers a question about
+what to show.
 
 Nothing cascades. Deleting a project leaves its issues in place, and their project name falls back
 to `unknown project`. A row that points at a row this device does not hold is an ordinary state
@@ -54,41 +59,39 @@ merge.
 ## First-run data
 
 A new scope is seeded once with two projects, five issues across all three statuses, and one
-thread of three comments. `IssueStore.seed` does it, guarded by a `localStorage` key beside the
-scope's own. The guard is what makes it once per visitor: a second tab reads the same key, and a
-visitor who deletes the seeded rows does not get them back. The ranks are chained as the seed is
-written rather than read back per row, because a mutator posts to the storage worker and returns
-before the row it wrote has come back.
+thread of three comments. `seedTracker` does it, guarded by a `localStorage` key beside the scope's
+own. The guard is what makes it once per visitor: a second tab reads the same key, and a visitor who
+deletes the seeded rows does not get them back. The ranks are chained as the seed is written rather
+than read back per row, because React re-renders no subscription between two awaits inside that loop.
 
-A device that hydrates empty is not evidence of a fresh scope, because every new tab is a new
-device and hydrates empty until it has synced. The key decides; the row count only keeps a cleared
-key from seeding a scope that already has rows.
+A device that opens empty is not evidence of a fresh scope, because every new tab is a new device
+and stays empty until it has pulled. The key decides; the row count only keeps a cleared key from
+seeding a scope that already holds rows.
 
-## Nested mappers
+## Comment authors
 
-A comment's author is stored in two flat columns, `author__label` and `author__device`. The `__`
-separator marks a nested path. `weft generate` writes `mapCommentsRow` into
-`src/generated/nested-mappers.ts`, which folds those columns into an object, and `commentView` in
-`src/store.ts` calls it. The page reads `comment.author.label`.
+A comment's author is stored in two flat columns, `author_label` and `author_device`, and the page
+reads them directly. Storing them on the row is what lets the thread render without a join back to
+whatever wrote it.
 
 ## Merge behaviour
 
-| Field                          | Annotation         | Effect                                                                                               |
-| ------------------------------ | ------------------ | ---------------------------------------------------------------------------------------------------- |
-| `issues.body`                  | `diff3`            | Two devices editing different lines both keep their work. Overlapping edits come back behind markers |
-| `issues.status`                | `enum` under `lww` | The later write wins, and the column rejects any value outside the set                               |
-| `projects.rank`, `issues.rank` | `fracIndex`        | Reordering writes one field, so two devices reordering at once do not undo each other                |
+| Field                          | Annotation         | Effect                                                                                                                                                                   |
+| ------------------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `issues.body`                  | `diff3`            | Two devices editing different lines both keep their work. Overlapping edits come back behind markers                                                                     |
+| `issues.status`                | `enum` under `lww` | The later write wins, and the column rejects any value outside the set                                                                                                   |
+| `projects.rank`, `issues.rank` | `lww`, indexed     | Reordering writes one field, and the run around a key that has grown past `RANK_CORE_LIMIT` with it. The keys are fractional indexes minted by `weftdb-demo-shared/rank` |
+| `projects.id`, `issues.id`     | `immutable`        | Refused after the transaction that wrote it, so a join key cannot be repointed                                                                                           |
 
 ## Layout
 
 ```
 src/schema.ts          collections, relationships, and merge annotations
-src/generated/         weft generate output: row types, queries, decoders, mutators, hooks,
-                       relationship accessors, nested mappers
-src/store.ts           what codegen cannot know: which scope, the seed, what a row shows
+src/generated/         weft generate output: row types, decoders, watches, mutators,
+                       relationship accessors
+src/store.ts           what codegen cannot know: the statements, the writes, the seed
 src/app.tsx            the page
-src/storage-worker.ts  this tab's database, and the sync session beside it
-src/broker.ts          the SharedWorker that moves a port between tabs
+src/storage-worker.ts  this origin's databases, and the sync sessions beside them
 src/relay-worker.ts    the relay, as a SharedWorker of this browser
 dev.ts                 the page, through Vite's API
 ```
@@ -101,14 +104,22 @@ the page builds without a codegen step.
 Identity comes from `weftdb-demo-shared/identity` and has two levels. The scope lives in
 `localStorage`, so every tab of one browser opens the same tracker and another visitor opens their
 own. The per-tab key lives in `sessionStorage`, and this tab's database is named after it: a
-database is a namespace and a scope together, so a namespace per tab is one election, one storage
-worker, one OPFS pool and one device id per tab. Reloading keeps your unsent work, and a new tab is
-a new device.
+database is a namespace and a scope together, so a namespace per tab is one client, one file and one
+writer per tab. Reloading keeps your unsent work, and a new tab is a new device.
 
 The relay authorises nobody, because every device it serves is a tab of one person's browser and
 the rows never leave the machine. One visitor's rows are separated from the next visitor's by a
 scope id that is long and random. That is unguessable rather than authorised, and anything modelled
 on this relay needs the scope taken out of the caller's hands before a second person sees it.
+
+## Watching the protocol
+
+The relay is a `SharedWorker` and the traffic is `postMessage`, so there is no socket to open in a
+network panel. The demos open with `debug: true` and print every envelope to the console instead
+(`weftdb-demo-shared/wire-log`): the handshake and the fence it acquired, each push with its writer
+slot and attempt hash, each receipt's outcome, and each pull with the cut it covers and how many
+records came back. File an issue in one tab and the other tab's `← advance` and the `→ pull`
+answering it are both there. Envelope shape and counts only, never field values.
 
 ## Scripts
 

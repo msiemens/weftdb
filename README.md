@@ -13,7 +13,7 @@ WeftDB provides:
 - Local client state with outbox, tombstones, conflict handling, and durable persistence.
 - A browser storage worker: SQLite over WebAssembly in one `SharedWorker` per origin, serving every tab.
 - A schema-blind relay/server.
-- Generated SQL, TypeScript types, mutators, query bindings, and React hooks.
+- Generated SQL, TypeScript types, mutators, and typed watch stores.
 
 ## Packages
 
@@ -30,6 +30,14 @@ Demos live under [`demos/`](./demos) and are not published:
 
 ## Install
 
+In an application:
+
+```sh
+pnpm add weftdb weftdb-cli
+```
+
+In this repository:
+
 ```sh
 pnpm install
 ```
@@ -43,22 +51,25 @@ pnpm demo
 ## Define A Schema
 
 ```ts
-import { defineSchema, S, type DatabaseOf } from "weftdb/schema";
+import { defineSchema, S } from "weftdb/schema";
 
 export const schema = defineSchema({
   tasks: S.collection({
     title: S.string(),
-    notes: S.string({ merge: "diff3" }),
-    rank: S.string({ merge: "fracIndex" }),
+    notes: S.string({ merge: "diff3", default: "" }),
+    done: S.boolean(),
+    rank: S.string({ index: true }),
   }),
   task_events: S.eventLog({
     task_id: S.string(),
     status: S.string(),
   }),
 });
-
-export type Database = DatabaseOf<typeof schema>;
 ```
+
+A field's `merge` option is one of `lww`, `diff3` or `immutable`, and `lww` is the default. Ordering
+by hand is an ordinary `lww` string holding a sort key the application mints — see
+`demos/shared/src/rank.ts` for one way to do it.
 
 ## Generate Artifacts
 
@@ -66,51 +77,91 @@ export type Database = DatabaseOf<typeof schema>;
 weft generate --schema src/schema.ts --out src/generated
 ```
 
-Programmatic generation:
+That writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts`, `client.sql` and
+`weft.lock.json`. A project that would rather write them from its own build script calls the
+generator directly:
 
 ```ts
-import { generateArtifacts } from "weftdb/codegen";
+import { generateClientDdl } from "weftdb/codegen";
+import { generate } from "weftdb/codegen/generate";
 import { schema } from "./schema.ts";
 
-const artifacts = generateArtifacts(schema);
+const files = generate(schema, {
+  clientModule: "weftdb/client",
+  queryModule: "weftdb/client/query",
+  runtimeModule: "weftdb/schema",
+  schemaModule: "../schema.ts",
+});
+const ddl = generateClientDdl(schema);
 ```
 
-## Sync
+## Open A Database
+
+`configureClient` comes out of the generated `client.ts`, already bound to the schema. It takes a
+storage connector, which is where the relay transport is named too, and `open` names the scope.
 
 ```ts
-import { deviceId, fieldName, rowId, scopeId, tableName } from "weftdb/core";
-import { schemaHash } from "weftdb/schema";
-import { inProcessTransport, WeftClient } from "weftdb/client";
-import { WeftServer } from "weftdb/server";
+import { http } from "weftdb/client";
+import { nodeSqlite } from "weftdb/client/storage/node";
 import { schema } from "./schema.ts";
+import { configureClient } from "./generated/client.ts";
+import { createTasks } from "./generated/mutators.ts";
+import { watchTasks } from "./generated/hooks.ts";
 
-const server = new WeftServer();
-const client = new WeftClient(scopeId("user-1"), deviceId("laptop"), schema);
-
-await client.create(tableName("tasks"), rowId("task-1"), {
-  [fieldName("title")]: "Write the sync spec",
-  [fieldName("notes")]: "Keep protocol state typed.",
+const client = configureClient({
+  namespace: "laptop",
+  storage: nodeSqlite({
+    file: "./laptop.db",
+    definition: schema,
+    relay: http({ url: "http://127.0.0.1:8787" }),
+  }),
 });
 
-await client.syncWith(inProcessTransport(server), schemaHash(schema));
+const db = await client.open("user-1", { credential: () => "dev-token" });
+await db.start();
+
+await createTasks(db, {
+  title: "Write the sync spec",
+  notes: "",
+  done: false,
+  rank: "m:laptop",
+});
+
+const tasks = watchTasks(db.query);
+const stop = tasks.subscribe(() => {
+  console.log(tasks.getSnapshot());
+});
 ```
 
-Every write returns a promise that resolves once the change has committed and rejects when it was
-refused. Reads — `getRow`, `listRows`, `isRowDirty` — stay synchronous.
+A write resolves once the change is durable and visible on this device, and rejects with a
+`MutationError` when it was refused; none of them waits on a round trip. `db.transact` puts several
+writes into one transaction. There is no read path on the database handle: reads are the generated
+`watch<Collection>` stores, run against `db.query`.
+
+`namespace` is the half of a database's identity beside the scope, so two namespaces over one scope
+are two devices rather than two views of one. `packages/weftdb/package.json` is the authority on the
+export surface; an application usually names `weftdb/schema`, `weftdb/client`, `weftdb/client/query`
+and one storage subpath, and the generated files import the rest.
 
 ## Run The Relay
 
 ```sh
-pnpm build:server
-WEFT_TOKENS=secret:user-1:laptop WEFT_DB=./weft.sqlite node dist/server.mjs
+weft serve --db ./relay.sqlite --tokens dev-token:user-1:user-1
 ```
+
+A `--tokens` entry is `token:subject:scope1|scope2`, and a relay with no way to authenticate anyone
+refuses to start. Every flag has an environment variable of the same name — `WEFT_DB`,
+`WEFT_TOKENS`, `WEFT_HOST`, `WEFT_PORT` — and the flag wins.
 
 Docker:
 
 ```sh
 docker build -t weftdb-server .
-docker run -p 8787:8787 -v weft-data:/data -e WEFT_TOKENS=secret:user-1:laptop weftdb-server
+docker run -p 8787:8787 -v weft-data:/data -e WEFT_TOKENS=dev-token:user-1:user-1 weftdb-server
 ```
+
+`pnpm build:server` is what the image builds with: it bundles the workspace into `dist/server.mjs`,
+and the image sets `WEFT_DB=/data/weft.sqlite` over the volume it declares.
 
 ## Development
 

@@ -1,28 +1,30 @@
-// One browser, for the demos to be opened in.
-//
-// Everything the demos ship is real here and only the browser is stood in for. The shipped
-// `serveDemoStorageWorker` runs once per browser, with one `SharedWorker` serving an origin, and
-// each tab reaches it over a `MessageChannel`, syncing through the shipped `serveDemoRelay` over a
-// port that is genuinely transferred into that worker. The device ids, the routing and the storage
-// are the library's own, driven through `openWeftDatabase` exactly as a page drives them.
-//
-// A namespace here means what it means in a browser, the identity of one database. Each tab of a
-// demo takes one of its own, which is what makes a second tab a second device, so the file each
-// client is read out of is keyed on it. A database whose last tab has gone is dropped and reopened
-// with what it committed still in it, which is what makes a reload a reload.
-import { MessageChannel, type MessagePort } from "node:worker_threads";
-import type { SessionStatus, StorageLike, WorkerLike } from "weftdb/client";
-import type { SchemaDefinition } from "weftdb/schema";
-import { tabIdentity, type TabIdentity } from "weftdb-demo-shared/identity";
-import { openDemoDatabase, type DemoDatabase, type DemoOpenOverrides } from "weftdb-demo-shared/open";
-import type { RelayPortLike } from "weftdb-demo-shared/port-transport";
-import { serveDemoRelay, type WeftDemoRelay } from "weftdb-demo-shared/relay-worker";
-import { serveDemoStorageWorker, type DemoStorageWorker } from "weftdb-demo-shared/storage-worker";
-import { memorySqlite } from "./storage-fixtures.ts";
-import { PortEndpoint } from "./multitab-fixtures.ts";
+/**
+ * A browser, as much of one as these demos need, under Node.
+ *
+ * The demos assemble a page, a storage `SharedWorker` and a relay
+ * `SharedWorker` over `MessagePort`s. Node has ports, so what the tests swap
+ * is only how the three find each other, and the client, the relay and the
+ * envelopes between them are the ones that ship.
+ *
+ * Node's `MessagePort` starts delivering when a listener is attached and a
+ * browser's needs `start()`. Both sides call `start?.()`, so a missing call
+ * would be invisible here. `PortEndpoint` therefore withholds delivery until
+ * `start()` arrives, which is the browser's weaker guarantee.
+ */
 
-/** Storage that behaves like the browser's, string in and string out, nothing shared by accident. */
-export function memoryStorage(): StorageLike {
+import { MessageChannel, type MessagePort } from "node:worker_threads";
+import { openSqliteExecutor } from "weftdb/relay/storage/node-sqlite";
+import { asyncSqlExecutor } from "weftdb/shared/sql/executor";
+import { sqlite } from "weftdb/client";
+import type { ClientConfig } from "weftdb/client";
+import type { SchemaDefinition } from "weftdb/codegen/dsl";
+import type { KeyValueStorage } from "weftdb-demo-shared/identity";
+import type { DemoOpenOverrides } from "weftdb-demo-shared/open";
+import type { RelayEndpoint } from "weftdb-demo-shared/relay-port";
+import { serveDemoRelay, type DemoRelay } from "weftdb-demo-shared/relay-worker";
+import { serveDemoStorageWorker, type DemoStorage, type DemoStorageWorker } from "weftdb-demo-shared/storage-worker";
+
+export function memoryStorage(): KeyValueStorage {
   const entries = new Map<string, string>();
   return {
     getItem: (key) => entries.get(key) ?? null,
@@ -31,120 +33,185 @@ export function memoryStorage(): StorageLike {
   };
 }
 
-export interface DemoBrowserOptions {
-  /** The demo's schema, which is what its storage worker opens databases for. */
-  readonly schema: SchemaDefinition;
-  /** The demo's slug, which is what its scope and its namespaces are named after. */
-  readonly demo: string;
-}
-
-export interface TabOptions {
-  /**
-   * Whether this tab is given a port to the relay. `false` is a browser with nowhere to run one,
-   * which is a demo that works and does not sync, the state a local-first page is built for.
-   */
-  readonly relay?: boolean;
-  /** Where a failure with no caller to reject is reported. */
-  readonly onError?: (error: Error) => void;
-}
-
-/** One tab's half of a demo, who it says it is and the database it opened. */
-export interface DemoTab {
-  readonly identity: TabIdentity;
-  readonly database: DemoDatabase;
-}
-
-/**
- * Runs syncs until a device has nothing left to send.
- *
- * The worker's session starts a sync of its own the moment a token reaches it, before anything the
- * page did has crossed the port, and a status published from inside that sync reports an outbox
- * that is empty only because nothing has been put in it yet. Checking `syncing` alongside `pending`
- * is what makes "nothing pending" mean it.
- */
-export async function drain(
-  store: { sync(): Promise<void>; status(): SessionStatus },
-  message = "this tab never drained its outbox",
-): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
-    await store.sync();
-    await delay(2);
-    const status = store.status();
-    if (!status.syncing && status.pending === 0) return;
-  }
-  throw new Error(message);
-}
-
-function delay(ms: number): Promise<void> {
+export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Waits for `condition`, polling, and fails with `message` rather than a
+ * timeout nobody can read.
+ */
+export async function eventually(
+  condition: () => boolean | Promise<boolean>,
+  /** A function is evaluated only on failure, so it may read live state. */
+  message: string | (() => string),
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await condition()) return;
+    if (Date.now() > deadline) throw new Error(typeof message === "string" ? message : message());
+    await delay(10);
+  }
+}
+
+/**
+ * Waits until a device has a session and an epoch.
+ *
+ * `openDemoDatabase` resolves before either, because §1.4 lets a client run
+ * indefinitely without reaching a relay, and the first sends go out before the
+ * tab's credential has crossed to the worker. A test that takes a device
+ * offline before this is toggling something already off.
+ */
+export function ready(app: {
+  readonly db: { status(): { readonly online: boolean; readonly epoch: unknown } };
+}): Promise<void> {
+  return eventually(
+    () => app.db.status().epoch !== null && app.db.status().online,
+    "the device never established a session",
+  );
+}
+
+/**
+ * A `MessagePort` that delivers nothing before `start()`, the way a browser's
+ * does. Node's own port would deliver on the first listener and hide a missing
+ * `start()` from every test that ran here.
+ */
+export class PortEndpoint implements RelayEndpoint {
+  readonly #port: MessagePort;
+  readonly #listeners = new Set<(event: MessageEvent<unknown>) => void>();
+  readonly #queued: unknown[] = [];
+  #started = false;
+
+  constructor(port: MessagePort) {
+    this.#port = port;
+    this.#port.on("message", (data: unknown) => {
+      if (!this.#started) {
+        this.#queued.push(data);
+        return;
+      }
+      this.#deliver(data);
+    });
+  }
+
+  /**
+   * A browser transfers a `MessagePort`, and what travels here is this wrapper
+   * around one. Both directions swap it for the port underneath, so the demo's
+   * relay handoff transfers something Node will actually accept, and the far
+   * end still receives an endpoint that withholds delivery until `start()`.
+   */
+  postMessage(message: unknown, transfer: readonly unknown[] = []): void {
+    const unwrapped = unwrapPorts(message);
+    this.#port.postMessage(
+      unwrapped,
+      transfer.map((entry) => (entry instanceof PortEndpoint ? entry.raw : entry)) as never,
+    );
+  }
+
+  get raw(): MessagePort {
+    return this.#port;
+  }
+
+  addEventListener(_type: "message", listener: (event: MessageEvent<unknown>) => void): void {
+    this.#listeners.add(listener);
+  }
+
+  removeEventListener(_type: "message", listener: (event: MessageEvent<unknown>) => void): void {
+    this.#listeners.delete(listener);
+  }
+
+  start(): void {
+    if (this.#started) return;
+    this.#started = true;
+    const queued = this.#queued.splice(0);
+    for (const data of queued) this.#deliver(data);
+  }
+
+  close(): void {
+    this.#port.close();
+  }
+
+  #deliver(data: unknown): void {
+    const wrapped = wrapPorts(data);
+    for (const listener of [...this.#listeners]) {
+      listener({ data: wrapped } as MessageEvent<unknown>);
+    }
+  }
+}
+
+/** The demo's relay handoff is the one message holding a port. */
+function unwrapPorts(message: unknown): unknown {
+  if (typeof message !== "object" || message === null) return message;
+  const port = (message as { readonly port?: unknown }).port;
+  if (!(port instanceof PortEndpoint)) return message;
+  return { ...(message as Record<string, unknown>), port: port.raw };
+}
+
+function wrapPorts(message: unknown): unknown {
+  if (typeof message !== "object" || message === null) return message;
+  const port = (message as { readonly port?: unknown }).port;
+  if (port === null || port === undefined || port instanceof PortEndpoint) return message;
+  if (typeof (port as { postMessage?: unknown }).postMessage !== "function") return message;
+  return { ...(message as Record<string, unknown>), port: new PortEndpoint(port as MessagePort) };
+}
+
+/**
+ * In-memory SQLite, one database per identity.
+ *
+ * Distinct identities must not share an executor: `_weft_client_doc` holds
+ * one row, so a second scope would overwrite the first's protocol state.
+ */
+function memoryConnector(definition: SchemaDefinition): DemoStorage {
+  const executors = new Map<string, ReturnType<typeof asyncSqlExecutor>>();
+  return (relay, sync) => {
+    const connect: ClientConfig["storage"] = (identity, schema, openOptions) => {
+      const key = `${identity.namespace} ${identity.scopeId}`;
+      let executor = executors.get(key);
+      if (executor === undefined) {
+        executor = asyncSqlExecutor(openSqliteExecutor(":memory:"));
+        executors.set(key, executor);
+      }
+      return sqlite({
+        executor,
+        definition,
+        relay,
+        ...(sync === undefined ? {} : { sync }),
+      })(identity, schema, openOptions);
+    };
+    return connect;
+  };
+}
+
+export interface DemoBrowserOptions {
+  readonly schema: SchemaDefinition;
+  /** Slug this demo namespaces its storage under. */
+  readonly demo: string;
+  /** Faster than the page's, because a test should not wait out a poll. */
+  readonly pollIntervalMs?: number;
+}
+
+/**
+ * One origin: local storage every tab shares, one relay worker, and one
+ * storage worker holding a database per tab.
+ */
 export class DemoBrowser {
-  /** One `localStorage` for the whole browser, holding the visitor's scope and every device id. */
   readonly local = memoryStorage();
-  /** One relay `SharedWorker`, which is what stands in for a deployment. */
-  readonly relay: WeftDemoRelay = serveDemoRelay();
-  /** One storage `SharedWorker`, holding a client per `(namespace, scope)` any tab has asked for. */
+  readonly relay: DemoRelay = serveDemoRelay();
   storage: DemoStorageWorker;
+
   readonly #schema: SchemaDefinition;
-  readonly #demo: string;
-  readonly #sessions = new Map<string, StorageLike>();
-  /** The files, kept across a restart of the worker that serves them, as a browser's storage is. */
-  readonly #sqlite = memorySqlite();
+  readonly #pollIntervalMs: number;
+  readonly #sessions = new Map<string, KeyValueStorage>();
   readonly #ports: MessagePort[] = [];
-  /** The worker's own end of each tab connection, which a restart takes with it. */
-  readonly #served: MessagePort[] = [];
 
   constructor(options: DemoBrowserOptions) {
     this.#schema = options.schema;
-    this.#demo = options.demo;
+    this.#pollIntervalMs = options.pollIntervalMs ?? 50;
     this.storage = this.#serveStorage();
   }
 
-  /**
-   * The browser stopping this origin's storage worker and starting it again over the same files.
-   *
-   * A closed port is what a page actually hears when a worker stops, so the worker's end of every
-   * tab connection is closed here, which is the notice `openWeftDatabase` reconnects on, and the
-   * connection it makes is served by the new worker, one that has none of the relay ports the
-   * tabs handed to the old one.
-   */
-  async restartStorage(): Promise<void> {
-    await this.storage.stop();
-    for (const port of this.#served) port.close();
-    this.#served.length = 0;
-    this.storage = this.#serveStorage();
-  }
-
-  /**
-   * Opens one tab's database, the way each demo's own `open` does.
-   *
-   * The namespace is the tab's, which is the whole arrangement these demos rest on. Two tabs of
-   * one browser take two namespaces under one scope, so they are two databases holding one list,
-   * with separate clients, separate files and separate device ids, and everything they show each
-   * other has been through the relay.
-   */
-  async tab(name: string, options: TabOptions = {}): Promise<DemoTab> {
-    const identity = await tabIdentity(this.session(name), this.local, { demo: this.#demo });
-    const database = await openDemoDatabase({
-      schema: this.#schema,
-      scopeId: identity.scopeId,
-      namespace: `weftdb-demo/${this.#demo}/${identity.deviceId}`,
-      // `overrides` is what actually turns these into a connection and a relay port, since Node
-      // has no `SharedWorker` constructor, so neither string here is ever dereferenced.
-      worker: "./storage-worker.ts",
-      relayWorker: "./relay-worker.ts",
-      ...(options.onError === undefined ? {} : { onError: options.onError }),
-      overrides: this.overrides(options),
-    });
-    return { identity, database };
-  }
-
-  /**
-   * A tab's `sessionStorage`, which is what makes a tab a tab. Reusing a name is that tab
-   * reloading, and a new name is a new tab and therefore a new device.
-   */
-  session(name: string): StorageLike {
+  /** Session storage for one tab, which is what makes it its own device. */
+  session(name: string): KeyValueStorage {
     const existing = this.#sessions.get(name);
     if (existing !== undefined) return existing;
     const created = memoryStorage();
@@ -152,18 +219,16 @@ export class DemoBrowser {
     return created;
   }
 
-  /** What a demo's `open` is handed instead of the browser it cannot have. */
-  overrides(options: TabOptions = {}): DemoOpenOverrides {
+  window(name: string): { readonly sessionStorage: KeyValueStorage; readonly localStorage: KeyValueStorage } {
+    return { sessionStorage: this.session(name), localStorage: this.local };
+  }
+
+  /** `relay: false` opens a device with no line to the relay at all. */
+  overrides(options: { readonly relay?: boolean } = {}): DemoOpenOverrides {
     return {
-      deviceStorage: this.local,
       connect: () => this.#connect(),
       relayPort: options.relay === false ? null : () => this.#relayPort(),
     };
-  }
-
-  /** A `WindowLike` for one tab, this browser's local storage and that tab's session storage. */
-  window(name: string): { readonly sessionStorage: StorageLike; readonly localStorage: StorageLike } {
-    return { sessionStorage: this.session(name), localStorage: this.local };
   }
 
   async close(): Promise<void> {
@@ -173,37 +238,34 @@ export class DemoBrowser {
       try {
         port.close();
       } catch {
-        // Transferred into a worker, which took it with it.
+        // A transferred port may already belong to a stopped worker.
+        continue;
       }
     }
     this.#ports.length = 0;
   }
 
-  /** This tab's end of a connection to the one relay, ready to be moved into the storage worker. */
-  #relayPort(): RelayPortLike {
+  #relayPort(): RelayEndpoint {
     const channel = new MessageChannel();
     this.#ports.push(channel.port2);
-    this.relay.connect(channel.port2 as unknown as RelayPortLike);
-    return channel.port1 as unknown as RelayPortLike;
+    this.relay.connect(new PortEndpoint(channel.port2));
+    return new PortEndpoint(channel.port1);
   }
 
-  /** This tab's end of a connection to the one storage worker, as `onconnect` would deliver it. */
-  #connect(): WorkerLike {
+  #connect(): RelayEndpoint {
     const channel = new MessageChannel();
     this.#ports.push(channel.port1, channel.port2);
-    this.#served.push(channel.port2);
     this.storage.connect(new PortEndpoint(channel.port2));
-    return new PortEndpoint(channel.port1) as unknown as WorkerLike;
+    const page = new PortEndpoint(channel.port1);
+    page.start();
+    return page;
   }
 
   #serveStorage(): DemoStorageWorker {
     return serveDemoStorageWorker({
       schema: this.#schema,
-      sqlite: this.#sqlite,
-      // Long, because every test here syncs when it means to. A device whose line has been cut is
-      // blind, and a poll that retried every few milliseconds would publish a status twice a poll
-      // for the whole of a test that is counting renders.
-      pollWhileBlindMs: 5_000,
+      storage: memoryConnector(this.#schema),
+      sync: { pollIntervalMs: this.#pollIntervalMs, requestTimeoutMs: 5_000 },
     });
   }
 }

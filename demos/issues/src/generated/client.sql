@@ -1,168 +1,104 @@
--- weft schema 1 e8279556a58f7a355065bb4df2440d7e57397e43b6c7392efe33468e58eddd1a
-CREATE TABLE IF NOT EXISTS outbox (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  scope_id TEXT NOT NULL,
-  table_name TEXT NOT NULL,
-  row_id TEXT NOT NULL,
-  field TEXT,
-  value TEXT,
-  hlc TEXT NOT NULL,
-  base_hash TEXT,
-  base_value TEXT,
-  txn_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('create','set','delete','restore','append'))
-);
-
-CREATE TABLE IF NOT EXISTS outbox_quarantine (
-  seq INTEGER,
-  scope_id TEXT NOT NULL,
-  table_name TEXT NOT NULL,
-  row_id TEXT NOT NULL,
-  field TEXT,
-  value TEXT,
-  hlc TEXT NOT NULL,
-  base_hash TEXT,
-  base_value TEXT,
-  txn_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  rejected_at INTEGER NOT NULL,
-  reason TEXT NOT NULL,
-  server_value TEXT,
-  row_identity INTEGER
-);
-
-CREATE TABLE IF NOT EXISTS sync_state (
-  scope_id TEXT PRIMARY KEY,
-  last_server_seq INTEGER NOT NULL DEFAULT 0,
-  hlc_last TEXT,
-  resync_required INTEGER NOT NULL DEFAULT 0,
-  server_epoch TEXT
-);
-
+-- weft schema 1 1bdee22de6769aa0149fa274301148283049fcd2a12ef17052ca1f6b71ca301d
 CREATE TABLE IF NOT EXISTS "projects" (
-  "id" TEXT NOT NULL,
-  "scope_id" TEXT NOT NULL,
-  "created" TEXT NOT NULL,
-  "name" TEXT NOT NULL,
-  "rank" TEXT NOT NULL,
-  "_weft_hlc_id" TEXT,
-  "_weft_relay_id" TEXT,
+  "_weft_row_uid" TEXT NOT NULL,
+  "id" TEXT,
+  "name" TEXT,
+  "rank" TEXT,
+  "_weft_relay_id" BLOB,
   "_weft_relay_hlc_id" TEXT,
-  "_weft_hlc_scope_id" TEXT,
-  "_weft_relay_scope_id" TEXT,
-  "_weft_relay_hlc_scope_id" TEXT,
-  "_weft_hlc_created" TEXT,
-  "_weft_relay_created" TEXT,
-  "_weft_relay_hlc_created" TEXT,
-  "_weft_hlc_name" TEXT,
-  "_weft_relay_name" TEXT,
+  "_weft_relay_name" BLOB,
   "_weft_relay_hlc_name" TEXT,
-  "_weft_hlc_rank" TEXT,
-  "_weft_relay_rank" TEXT,
+  "_weft_relay_rank" BLOB,
   "_weft_relay_hlc_rank" TEXT,
-  _weft_first_synced_at INTEGER,
-  _weft_rev INTEGER NOT NULL DEFAULT 0,
-  _weft_dirty INTEGER NOT NULL DEFAULT 0,
-  _weft_deleted_hlc TEXT,
-  _weft_relay_deleted_hlc TEXT,
-  _weft_relay_register_hlc TEXT,
-  _weft_server_seq INTEGER,
-  _weft_null_fields TEXT,
-  PRIMARY KEY (scope_id, id)
+  "_weft_relay_liveness_state" TEXT CHECK ("_weft_relay_liveness_state" IS NULL OR "_weft_relay_liveness_state" IN ('live','deleted')),
+  "_weft_relay_liveness_hlc" TEXT,
+  "_weft_row_server_seq" INTEGER,
+  "_weft_tombstone_seq" INTEGER,
+  "_weft_rev" INTEGER NOT NULL DEFAULT 0,
+  "_weft_dirty" INTEGER NOT NULL DEFAULT 0,
+  "_weft_liveness_state" TEXT NOT NULL DEFAULT 'live' CHECK ("_weft_liveness_state" IN ('live','deleted')),
+  "_weft_deleted_hlc" TEXT,
+  PRIMARY KEY ("_weft_row_uid")
 );
+CREATE INDEX IF NOT EXISTS "projects__weft_liveness_state" ON "projects" ("_weft_liveness_state");
+
+CREATE INDEX IF NOT EXISTS "projects_rank" ON "projects" ("rank");
 
 CREATE TABLE IF NOT EXISTS "issues" (
-  "id" TEXT NOT NULL,
-  "scope_id" TEXT NOT NULL,
-  "created" TEXT NOT NULL,
-  "project_id" TEXT NOT NULL,
-  "title" TEXT NOT NULL,
-  "body" TEXT NOT NULL,
-  "status" TEXT NOT NULL CHECK ("status" IN ('open', 'started', 'closed')),
-  "rank" TEXT NOT NULL,
-  "_weft_hlc_id" TEXT,
-  "_weft_relay_id" TEXT,
+  "_weft_row_uid" TEXT NOT NULL,
+  "id" TEXT,
+  "project_id" TEXT,
+  "title" TEXT,
+  "body" TEXT,
+  "status" TEXT CHECK ("status" IN ('open', 'started', 'closed')),
+  "rank" TEXT,
+  "_weft_relay_id" BLOB,
   "_weft_relay_hlc_id" TEXT,
-  "_weft_hlc_scope_id" TEXT,
-  "_weft_relay_scope_id" TEXT,
-  "_weft_relay_hlc_scope_id" TEXT,
-  "_weft_hlc_created" TEXT,
-  "_weft_relay_created" TEXT,
-  "_weft_relay_hlc_created" TEXT,
-  "_weft_hlc_project_id" TEXT,
-  "_weft_relay_project_id" TEXT,
+  "_weft_relay_project_id" BLOB,
   "_weft_relay_hlc_project_id" TEXT,
-  "_weft_hlc_title" TEXT,
-  "_weft_relay_title" TEXT,
+  "_weft_relay_title" BLOB,
   "_weft_relay_hlc_title" TEXT,
-  "_weft_hlc_body" TEXT,
-  "_weft_relay_body" TEXT,
+  "_weft_relay_body" BLOB,
   "_weft_relay_hlc_body" TEXT,
-  "_weft_hlc_status" TEXT,
-  "_weft_relay_status" TEXT,
+  "_weft_relay_status" BLOB,
   "_weft_relay_hlc_status" TEXT,
-  "_weft_hlc_rank" TEXT,
-  "_weft_relay_rank" TEXT,
+  "_weft_relay_rank" BLOB,
   "_weft_relay_hlc_rank" TEXT,
-  _weft_first_synced_at INTEGER,
-  _weft_rev INTEGER NOT NULL DEFAULT 0,
-  _weft_dirty INTEGER NOT NULL DEFAULT 0,
-  _weft_deleted_hlc TEXT,
-  _weft_relay_deleted_hlc TEXT,
-  _weft_relay_register_hlc TEXT,
-  _weft_server_seq INTEGER,
-  _weft_null_fields TEXT,
-  PRIMARY KEY (scope_id, id)
+  "_weft_relay_liveness_state" TEXT CHECK ("_weft_relay_liveness_state" IS NULL OR "_weft_relay_liveness_state" IN ('live','deleted')),
+  "_weft_relay_liveness_hlc" TEXT,
+  "_weft_row_server_seq" INTEGER,
+  "_weft_tombstone_seq" INTEGER,
+  "_weft_rev" INTEGER NOT NULL DEFAULT 0,
+  "_weft_dirty" INTEGER NOT NULL DEFAULT 0,
+  "_weft_liveness_state" TEXT NOT NULL DEFAULT 'live' CHECK ("_weft_liveness_state" IN ('live','deleted')),
+  "_weft_deleted_hlc" TEXT,
+  PRIMARY KEY ("_weft_row_uid")
 );
+CREATE INDEX IF NOT EXISTS "issues__weft_liveness_state" ON "issues" ("_weft_liveness_state");
 
-CREATE INDEX IF NOT EXISTS "issues_project_id" ON "issues" (scope_id, "project_id");
+CREATE INDEX IF NOT EXISTS "issues_project_id" ON "issues" ("project_id");
 
-CREATE INDEX IF NOT EXISTS "issues_status" ON "issues" (scope_id, "status");
+CREATE INDEX IF NOT EXISTS "issues_status" ON "issues" ("status");
 
-CREATE INDEX IF NOT EXISTS "issues_rank" ON "issues" (scope_id, "rank");
+CREATE INDEX IF NOT EXISTS "issues_rank" ON "issues" ("rank");
 
 CREATE TABLE IF NOT EXISTS "comments" (
-  "id" TEXT NOT NULL,
-  "scope_id" TEXT NOT NULL,
-  "created" TEXT NOT NULL,
-  "issue_id" TEXT NOT NULL,
-  "body" TEXT NOT NULL,
-  "rank" TEXT NOT NULL,
-  "author__label" TEXT NOT NULL,
-  "author__device" TEXT NOT NULL,
-  "_weft_hlc_id" TEXT,
-  "_weft_relay_id" TEXT,
+  "_weft_row_uid" TEXT NOT NULL,
+  "id" TEXT,
+  "issue_id" TEXT,
+  "body" TEXT,
+  "rank" TEXT,
+  "created" INTEGER,
+  "author_label" TEXT,
+  "author_device" TEXT,
+  "_weft_relay_id" BLOB,
   "_weft_relay_hlc_id" TEXT,
-  "_weft_hlc_scope_id" TEXT,
-  "_weft_relay_scope_id" TEXT,
-  "_weft_relay_hlc_scope_id" TEXT,
-  "_weft_hlc_created" TEXT,
-  "_weft_relay_created" TEXT,
-  "_weft_relay_hlc_created" TEXT,
-  "_weft_hlc_issue_id" TEXT,
-  "_weft_relay_issue_id" TEXT,
+  "_weft_relay_issue_id" BLOB,
   "_weft_relay_hlc_issue_id" TEXT,
-  "_weft_hlc_body" TEXT,
-  "_weft_relay_body" TEXT,
+  "_weft_relay_body" BLOB,
   "_weft_relay_hlc_body" TEXT,
-  "_weft_hlc_rank" TEXT,
-  "_weft_relay_rank" TEXT,
+  "_weft_relay_rank" BLOB,
   "_weft_relay_hlc_rank" TEXT,
-  "_weft_hlc_author__label" TEXT,
-  "_weft_relay_author__label" TEXT,
-  "_weft_relay_hlc_author__label" TEXT,
-  "_weft_hlc_author__device" TEXT,
-  "_weft_relay_author__device" TEXT,
-  "_weft_relay_hlc_author__device" TEXT,
-  _weft_first_synced_at INTEGER,
-  _weft_rev INTEGER NOT NULL DEFAULT 0,
-  _weft_dirty INTEGER NOT NULL DEFAULT 0,
-  _weft_deleted_hlc TEXT,
-  _weft_relay_deleted_hlc TEXT,
-  _weft_relay_register_hlc TEXT,
-  _weft_server_seq INTEGER,
-  _weft_null_fields TEXT,
-  PRIMARY KEY (scope_id, id)
+  "_weft_relay_created" BLOB,
+  "_weft_relay_hlc_created" TEXT,
+  "_weft_relay_author_label" BLOB,
+  "_weft_relay_hlc_author_label" TEXT,
+  "_weft_relay_author_device" BLOB,
+  "_weft_relay_hlc_author_device" TEXT,
+  "_weft_relay_liveness_state" TEXT CHECK ("_weft_relay_liveness_state" IS NULL OR "_weft_relay_liveness_state" IN ('live','deleted')),
+  "_weft_relay_liveness_hlc" TEXT,
+  "_weft_row_server_seq" INTEGER,
+  "_weft_tombstone_seq" INTEGER,
+  "_weft_rev" INTEGER NOT NULL DEFAULT 0,
+  "_weft_dirty" INTEGER NOT NULL DEFAULT 0,
+  "_weft_liveness_state" TEXT NOT NULL DEFAULT 'live' CHECK ("_weft_liveness_state" IN ('live','deleted')),
+  "_weft_deleted_hlc" TEXT,
+  PRIMARY KEY ("_weft_row_uid")
 );
+CREATE INDEX IF NOT EXISTS "comments__weft_liveness_state" ON "comments" ("_weft_liveness_state");
 
-CREATE INDEX IF NOT EXISTS "comments_issue_id" ON "comments" (scope_id, "issue_id");
+CREATE INDEX IF NOT EXISTS "comments_issue_id" ON "comments" ("issue_id");
+
+CREATE INDEX IF NOT EXISTS "comments_rank" ON "comments" ("rank");
+
+CREATE INDEX IF NOT EXISTS "comments_created" ON "comments" ("created");

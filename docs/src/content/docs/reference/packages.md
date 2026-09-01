@@ -1,82 +1,106 @@
 ---
 title: Packages
-description: The published packages, the weftdb subpath exports, their environments, and the runtime dependencies.
+description: The three packages, the subpaths an application imports from, the environment each one runs in, and the dependencies.
 sidebar:
   order: 4
 ---
 
-weftdb publishes three packages: `weftdb`, the runtime; `weftdb-cli`, which provides the `weft`
-command; and `weftdb-react`, React bindings for applications that use React. `demos/` holds two
-further workspace packages that are not published.
+Three packages are published: `weftdb`, the runtime; `weftdb-cli`, which provides the `weft`
+command; and `weftdb-react`, the React binding. `demos/` holds four further workspace packages
+that are not published.
 
 ## Published packages
 
-| Package        | Provides                                        | Install                                                                                      |
-| -------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `weftdb`       | Schema, client, server, relay, and codegen APIs | Every application built with weftdb                                                          |
-| `weftdb-cli`   | The `weft` command                              | A project that generates artifacts, hashes a schema, or runs the relay from the command line |
-| `weftdb-react` | React hooks over a `weftdb` client              | React applications only                                                                      |
+| Package        | Provides                                             | Install in                                           |
+| -------------- | ---------------------------------------------------- | ---------------------------------------------------- |
+| `weftdb`       | Schema, codegen, client, relay, and protocol modules | Every application built with weftdb                  |
+| `weftdb-cli`   | The `weft` command                                   | A project that generates artifacts or runs the relay |
+| `weftdb-react` | Hooks and a provider over an open `WeftDatabase`     | React applications                                   |
 
-The complete command surface is at [CLI reference](/reference/cli/).
+`weftdb` depends on neither of the others. [CLI reference](/reference/cli/) holds the command
+surface.
 
 ## Dependencies
 
-| Package        | Depends on                                          |
-| -------------- | --------------------------------------------------- |
-| `weftdb`       | `kysely` (`^0.29.5`)                                |
-| `weftdb-cli`   | `weftdb` (workspace dependency)                     |
-| `weftdb-react` | `weftdb`, `react` (`>=18.0.0`) as peer dependencies |
+| Package        | Depends on                                                                         |
+| -------------- | ---------------------------------------------------------------------------------- |
+| `weftdb`       | `kysely` (`^0.29.5`) and `wa-sqlite`, pinned to a commit of `rhashimoto/wa-sqlite` |
+| `weftdb-cli`   | `weftdb`                                                                           |
+| `weftdb-react` | `weftdb` and `react` (`>=18.0.0`), both as peer dependencies                       |
 
-`weftdb` has no dependency on `weftdb-cli` or `weftdb-react`. Command-line and React concerns
-stay outside the runtime package; the dependency runs from `weftdb-cli` and `weftdb-react` toward
-`weftdb`, never the other way.
+`wa-sqlite` is loaded by dynamic import on the first `browserSqlite` open, so a build that uses
+another connector pulls no WebAssembly.
 
 ## Subpath exports
 
-`weftdb`'s `package.json` declares one subpath per part of the runtime, so a build imports only
-what it uses.
+There is no bare `weftdb` specifier, so every import names a subpath, and a build pulls in what it
+names and nothing else. The subpaths below are the ones an application imports from. The package
+declares further subpaths that the runtime, the command line, and the generated artifacts use
+between themselves, and the `exports` map in `weftdb`'s `package.json` is the authority on the whole
+set.
 
-| Subpath                          | Provides                                                                                                   | Environment      |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------- |
-| `weftdb`                         | Re-exports `weftdb/core`, `weftdb/shared`, `weftdb/schema`, and `weftdb/client`                            | Browser and Node |
-| `weftdb/core`                    | Branded ids, operation types, hybrid logical clocks (HLCs), diff3, and fractional ranks                    | Browser and Node |
-| `weftdb/shared`                  | Hashing, the wire-value codec, and the `SqlExecutor` and `AsyncSqlExecutor` ports                          | Browser and Node |
-| `weftdb/schema`                  | The schema DSL and schema hashing                                                                          | Browser and Node |
-| `weftdb/client`                  | `WeftClient`, `openWeftDatabase`, sync transports, subscriptions, query keys, and a `kysely` query builder | Browser and Node |
-| `weftdb/client/sqlite`           | `SqliteClientStore`, a client store generic over an `AsyncSqlExecutor`                                     | Browser and Node |
-| `weftdb/client/wasm-sqlite`      | `openWebSqliteExecutor` and `waSqliteExecutor`, SQLite compiled to WebAssembly as an `AsyncSqlExecutor`    | Browser only     |
-| `weftdb/client/worker-entry`     | `serveWeftStorageWorker`, the storage worker an application's `SharedWorker` module is                     | Browser only     |
-| `weftdb/client/worker-host`      | `serveWeftWorker`, the protocol host that owns one database's client                                       | Browser and Node |
-| `weftdb/server`                  | `WeftServer`, the in-memory schema-blind server                                                            | Browser and Node |
-| `weftdb/server/sqlite`           | `SqliteWeftServer`, the same server backed by a `SqlExecutor`                                              | Browser and Node |
-| `weftdb/server/node-sqlite`      | `openSqliteExecutor`, an executor built on `node:sqlite`                                                   | Node only        |
-| `weftdb/server/snapshot`         | `contentAddressSnapshot`, the snapshot serialisation format                                                | Browser and Node |
-| `weftdb/server/relay`            | `createRelayHandler` and the token verifiers it takes                                                      | Browser and Node |
-| `weftdb/server/serve`            | `main`, `startRelay`, and `serveOptionsFromEnv`: the Node HTTP relay run by `weft serve`                   | Node only        |
-| `weftdb/server/websocket`        | `SyncSocketHub`, the `/sync` connection registry                                                           | Node only        |
-| `weftdb/server/websocket-frames` | `decodeFrame` and `encodeFrame`, the WebSocket frame codec                                                 | Node only        |
-| `weftdb/server/jwt`              | `jwtVerifier`, for the `--jwt-*` flags                                                                     | Node only        |
-| `weftdb/codegen`                 | `generateArtifacts`, generated SQL, types, mutators, and bindings                                          | Browser and Node |
+### Schemas and artifacts
 
-Five subpaths are Node-only: `weftdb/server/node-sqlite` imports `node:sqlite`,
-`weftdb/server/serve` imports `node:http`, `weftdb/server/websocket` imports `node:crypto`,
-`node:http`, and `node:stream`, and `weftdb/server/jwt` imports `node:crypto`.
-`weftdb/server/websocket-frames` has no `node:*` import; it is Node-only because it builds frames
-with the `Buffer` global, which Node provides and a browser does not.
+| Subpath                   | Provides                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------- |
+| `weftdb/schema`           | `S`, `defineSchema`, `schemaHash`, and `buildSchemaDescriptor`                        |
+| `weftdb/codegen`          | Client DDL, Kysely table types, relationship helpers, and the additive-evolution lint |
+| `weftdb/codegen/dsl`      | The schema types the DSL builds, and `schemaHash`                                     |
+| `weftdb/codegen/generate` | `generate`, which returns one schema's files as strings                               |
 
-`weftdb/client/wasm-sqlite` has no `node:*` import either, and no dependency on any WebAssembly
-build of SQLite. The caller passes in an initialised wa-sqlite API, the module it was built over,
-and a function that builds the VFS to store in. It is browser-only because that VFS stores in
-IndexedDB, and `weftdb/client/worker-entry` is browser-only because it opens a database through it
-and serves that database to a `SharedWorker`'s ports.
+### Device databases
 
-`weft serve`'s flags, environment variables, and limits are at
-[Configuration reference](/reference/configuration/).
+| Subpath                      | Provides                                                                                     |
+| ---------------------------- | -------------------------------------------------------------------------------------------- |
+| `weftdb/client`              | `configureClient`, the connectors, the transports, `startWeftWorker`, and the database types |
+| `weftdb/client/query`        | The query context, reactive statements, and the external-store adapters                      |
+| `weftdb/client/storage/node` | `nodeSqlite`, a connector over `node:sqlite`                                                 |
 
-## SQLite
+### Relay processes
 
-`weftdb` takes no runtime dependency on any SQLite build. `weftdb/server/node-sqlite` opens
-`node:sqlite`, part of Node's standard library. `weftdb/client/wasm-sqlite` takes a `WaSqliteBuild`
-from the caller: the initialised API, the module it was built over, and the VFS its databases live
-in. Which WebAssembly build of SQLite ships, and which VFS stores it, stays the application's
-choice. [Storage on the device](/guides/device-storage/) covers the build the demos ship.
+| Subpath                            | Provides                                                                                     |
+| ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| `weftdb/relay/http/serve`          | `startRelay`, `serveOptionsFromEnv`, `main`, and the `ServeOptions` and `RunningRelay` types |
+| `weftdb/relay/http/handler`        | `createRelayHttpHandler`, `staticTokenAuthenticator`, and `authContext`                      |
+| `weftdb/relay`                     | `RelayRuntime`, the store interfaces, the in-memory store, and `createRelayProtocol`         |
+| `weftdb/relay/storage/node-sqlite` | `openSqliteExecutor`, an executor over `node:sqlite`                                         |
+
+### Identifiers and SQL ports
+
+| Subpath                      | Provides                                                                      |
+| ---------------------------- | ----------------------------------------------------------------------------- |
+| `weftdb/core/protocol`       | Branded identifiers, wire messages, and hybrid logical clock (HLC) comparison |
+| `weftdb/shared/sql/executor` | `SqlExecutor` and `AsyncSqlExecutor`, the ports a SQLite binding satisfies    |
+
+`weftdb/client/storage/node` and `weftdb/relay/storage/node-sqlite` import `node:sqlite`, and
+`weftdb/relay/http/handler` imports `node:crypto`. `weftdb/relay/http/serve` imports `node:crypto`,
+`node:http`, and `node:stream`, and opens `node:sqlite` when it is given a database path. Those
+subpaths need Node, and every other subpath above imports in a browser and in Node alike.
+
+`weftdb/relay` leaves out the HTTP and socket adapters, so a relay hosted in a browser worker
+assembles itself from that subpath and supplies its own transport.
+
+Some exports of `weftdb/client` need a browser at call time even though the subpath imports in both
+environments: `browserSqlite` reaches for IndexedDB, `sharedWorker` constructs a `SharedWorker`, and
+`startWeftWorker` wires the worker global's `onconnect`.
+
+## Command and binding entry points
+
+`weftdb-cli` exports one entry point and installs the `weft` binary from it. `weftdb-react` exports
+one entry point holding `WeftProvider`, `useWeft`, `useWeftDatabase`, `useWeftQueryContext`,
+`useWeftStatus`, and `conflictsIn`.
+
+## Workspace packages
+
+`weftdb-demo-shared`, `weftdb-demo-todo`, `weftdb-demo-chat`, and `weftdb-demo-issues` are private
+workspace packages. `weftdb-demo-shared` holds what the three applications have in common: opening
+a database, tab identity, the development relay, and shared styles.
+
+## SQLite bindings
+
+`weftdb` names no SQLite build in its own code. `weftdb/relay/storage/node-sqlite` and
+`weftdb/client/storage/node` open `node:sqlite`, part of Node's standard library. The `sqlite`
+connector from `weftdb/client` takes an `AsyncSqlExecutor` the caller opened, so any binding that
+satisfies that port serves it. `browserSqlite` is the shipped WebAssembly path, and it registers an
+IndexedDB store per database. [Storing data on the device](/guides/device-storage/) covers the
+choice.

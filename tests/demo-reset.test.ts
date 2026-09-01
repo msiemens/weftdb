@@ -1,3 +1,4 @@
+// Verifies demo reset clears only per-demo identity and storage.
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { tabIdentity } from "weftdb-demo-shared/identity";
@@ -22,7 +23,7 @@ test("a reset takes only the keys of the demo it was asked for", async () => {
   const session = new MemoryStorage();
   const chat = await tabIdentity(session, local, { demo: "chat" });
   await tabIdentity(session, local, { demo: DEMO });
-  // The host page's own storage, which a demo embedded in a docs site shares.
+
   local.setItem("theme", "dark");
 
   await reset(local, session);
@@ -39,8 +40,7 @@ test("a reset drops the databases this demo's namespaces named", async () => {
   const local = new MemoryStorage();
   const session = new MemoryStorage();
   const identity = await tabIdentity(session, local, { demo: DEMO });
-  // What the storage worker calls the file for a namespace of `weftdb-demo/<demo>/<device>`, and
-  // one from a demo sharing the origin.
+
   const mine = `weft-${encodeURIComponent(`weftdb-demo/${DEMO}/${identity.deviceId}`)}`;
   const theirs = `weft-${encodeURIComponent("weftdb-demo/chat/tab-1-a")}`;
   const databases = new MemoryDatabases([mine, theirs, "some-other-app"]);
@@ -64,8 +64,6 @@ test("a reset tells the other tabs before it reloads", async () => {
     reload: () => order.push("reload"),
   });
 
-  // A tab that reloads before the others are told comes back on a scope they were never given,
-  // and the two go on syncing under scopes that have come apart.
   assert.deepEqual(order, ["announce", "reload"], "the other tabs were told after this one had gone");
 });
 
@@ -84,7 +82,6 @@ async function reset(
   });
 }
 
-/** `Storage`, in the part `resetDemoData` uses, over a map. */
 class MemoryStorage implements EnumerableStorage {
   readonly #entries = new Map<string, string>();
 
@@ -109,10 +106,6 @@ class MemoryStorage implements EnumerableStorage {
   }
 }
 
-/**
- * `IDBFactory` in the `databases` and `deleteDatabase` members a reset touches, recording what it
- * was asked to delete.
- */
 class MemoryDatabases {
   readonly deleted: string[] = [];
   readonly #names: readonly string[];

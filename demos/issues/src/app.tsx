@@ -1,133 +1,146 @@
-// The page. An issue tracker with three collections and three relationships between them, one
-// device per tab, talking to the relay over HTTP. The list joins each issue to its project and
-// counts its comments; the detail view below reads a comment's author out of the nested shape
-// the generated mapper produces. Nothing here is scripted. Open a second tab, take one offline,
-// and edit the same issue body in both.
+/**
+ * The page. An issue tracker with three collections and three relationships
+ * between them, one device per tab. The list joins each issue to its project
+ * and counts its comments. Nothing here is scripted, so open a second tab,
+ * take one offline, and edit the same issue body in both.
+ *
+ * Reads are `useWeft` over a generated watch, writes are the functions in
+ * `store.ts` over the generated mutators, and the database comes from
+ * `WeftProvider`.
+ */
 import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type RefObject,
   type SyntheticEvent,
 } from "react";
-import { Diff3EditorBuffer } from "weftdb/client";
-import { fieldName, hasConflictMarkers, rowId as toRowId, tableName, type TableName } from "weftdb/core";
+import { Diff3EditorBuffer, MutationError, hasConflictMarkers, type RowUid, type SyncStatus } from "weftdb/client";
+import { useWeft, useWeftStatus } from "weftdb-react";
+import type { TabIdentity } from "weftdb-demo-shared/identity";
 import { resetDemoData, watchDemoReset } from "weftdb-demo-shared/reset";
-import { dropIfRowIsGone } from "weftdb-demo-shared/open";
 import {
-  issues_commentsRelation,
+  addComment,
+  addIssue,
+  addProject,
+  commentView,
+  commentsStore,
+  dirtyCommentsStore,
+  dirtyIssuesStore,
+  dirtyProjectsStore,
+  issueView,
   issues_projectRelation,
-  newCommentId,
-  newIssueId,
-  newProjectId,
+  issuesStore,
+  moveIssue,
   nextStatus,
+  projectView,
   projects_issuesRelation,
+  projectsStore,
+  removeIssue,
+  removeProject,
+  seedTracker,
+  setIssueBody,
+  setIssueStatus,
+  setIssueTitle,
+  uidSet,
   STATUSES,
-  useComments,
-  useIssues,
-  useIssuesQuery,
-  useProjects,
+  type CommentsRow,
   type CommentView,
-  type IssueStore,
+  type IssueApp,
+  type IssueDatabase,
+  type IssuesRow,
   type IssueView,
   type ProjectView,
   type Status,
-  type StoreStatus,
 } from "./store.ts";
 import { DEMO } from "./scope.ts";
 
-/**
- * Every join the page makes, built once per render from the rows the hooks return.
- *
- * Each accessor comes from `weft generate`, which indexes the rows it is given and hands back a
- * lookup, so the rail's counts and the list's project tags cost a lookup per row instead of a
- * scan per row. The generated signatures carry the target row type through, which is why
- * `issuesOfProject` yields `IssueView` and not the bare `IssuesRow` the schema describes.
- */
-function joinsOver(
-  projects: readonly ProjectView[],
-  issues: readonly IssueView[],
-  comments: readonly CommentView[],
-): {
-  /** `issues.project`, a `hasOne`. */
-  readonly projectOfIssue: (issue: IssueView) => ProjectView | undefined;
-  /** `issues.comments`, a `hasMany`. */
-  readonly commentsOfIssue: (issue: IssueView) => readonly CommentView[];
-  /** `projects.issues`, a `hasMany`. */
-  readonly issuesOfProject: (project: ProjectView) => readonly IssueView[];
-} {
-  return {
-    projectOfIssue: issues_projectRelation(projects),
-    commentsOfIssue: issues_commentsRelation(comments),
-    issuesOfProject: projects_issuesRelation(issues),
-  };
-}
+export function App({ app }: { readonly app: IssueApp }): ReactNode {
+  const { db, identity } = app;
 
-type Joins = ReturnType<typeof joinsOver>;
+  // Each watch comes straight from `weft generate`, with rows already decoded
+  // into the type the schema describes. Unsent work and a conflicted merge
+  // come from the client and not the schema, and are added on top.
+  const projectRows = useWeft(useMemo(() => projectsStore(db), [db]));
+  const issueRows = useWeft(useMemo(() => issuesStore(db), [db]));
+  const dirtyProjects = uidSet(useWeft(useMemo(() => dirtyProjectsStore(db), [db])));
+  const dirtyIssues = uidSet(useWeft(useMemo(() => dirtyIssuesStore(db), [db])));
+  const status = useWeftStatus();
 
-export function App({ store }: { readonly store: IssueStore }): ReactNode {
-  useEffect(() => store.start(), [store]);
-  // Each hook comes straight from `weft generate`, with rows already decoded into the type the
-  // schema describes. Unsent work, a conflicted merge and a comment's nested author come from
-  // the client, not the schema, and are added on top of what the hooks return.
-  const projects = useProjects(store.source, "rank").map((row) => store.projectView(row));
-  const issues = useIssues(store.source, "rank").map((row) => store.issueView(row));
-  const comments = useComments(store.source, "rank").map((row) => store.commentView(row));
-  const status = useStatus(store);
+  const projects = useMemo(
+    () => projectRows.map((row) => projectView(row, dirtyProjects)),
+    [projectRows, dirtyProjects],
+  );
+  const issues = useMemo(() => issueRows.map((row) => issueView(row, dirtyIssues)), [issueRows, dirtyIssues]);
 
-  // The accessors carry both sides of each join, so nothing below names a foreign key.
-  const joins = joinsOver(projects, issues, comments);
+  // The seed decides once per scope and waits on a sync to do it, so it reads
+  // the count from watches of its own instead of from this render. Depending
+  // on the rows would ask the question again after answering it, and a ref
+  // written during render is a value React may not have finished with.
+  useEffect(() => {
+    const projects = projectsStore(db);
+    const issues = issuesStore(db);
+    const stops = [projects.subscribe(() => undefined), issues.subscribe(() => undefined)];
+    const count = (): number => projects.getSnapshot().length + issues.getSnapshot().length;
+    void seedTracker(app, window.localStorage, count).finally(() => {
+      for (const stop of stops) stop();
+    });
+  }, [app, db]);
 
   const [filter, setFilter] = useState<string | undefined>(undefined);
   const [only, setOnly] = useState<Status | undefined>(undefined);
   const [openIssue, setOpenIssue] = useState<string | undefined>(undefined);
-  // A project or an issue can be deleted from another tab while it is on screen here, so both
-  // selections are checked against the rows that actually arrived instead of assumed to still be
-  // there.
+  // A project or an issue can be deleted from another tab while it is on
+  // screen here, so both selections are checked against the rows that actually
+  // arrived instead of assumed to still be there.
   const project = projects.find((row) => row.id === filter);
-  // The list itself is narrowed where the rows are. `useIssuesQuery` compiles the project and the
-  // status into one statement, and the storage worker runs it against SQLite, so what crosses the
-  // port is only the rows on screen, and the rest is never fetched. The joins above still read
-  // the whole collection, because a rail count and a project tag describe the tracker, not the
-  // slice being looked at.
-  const shown = useIssuesQuery(store.source, (statement) => {
-    const scoped = filter === undefined ? statement : statement.where("project_id", "=", filter);
-    return (only === undefined ? scoped : scoped.where("status", "=", only)).orderBy("rank");
-  }).map((row) => store.issueView(row));
+
+  // The rail's project and the status filter narrow the list here, because
+  // `rank` orders the whole collection and one statement in rank order serves
+  // both the list and the joins. The joins read every row, because a rail
+  // count and a project tag describe the tracker and not the slice on screen.
+  const shown = useMemo(
+    () =>
+      issues.filter(
+        (row) => (filter === undefined || row.project_id === filter) && (only === undefined || row.status === only),
+      ),
+    [issues, filter, only],
+  );
   const issue = shown.find((row) => row.id === openIssue);
 
   return (
     <main>
-      <Header store={store} status={status} />
-      {status.quarantined > 0 ? (
-        <Quarantine store={store} count={status.quarantined} reasons={status.quarantineReasons} />
-      ) : null}
+      <Header identity={identity} db={db} status={status} />
+      <Quarantine db={db} count={status.quarantinedCount} />
       <div className="board">
         <Rail
-          store={store}
+          db={db}
+          identity={identity}
           projects={projects}
-          joins={joins}
+          issues={issues}
           selected={project?.id}
           onSelect={setFilter}
           only={only}
           onOnly={setOnly}
         />
         <section className="list">
-          <IssueComposer store={store} projects={projects} selected={project?.id} />
+          <IssueComposer db={db} identity={identity} projects={projects} issues={issues} selected={project?.id} />
           <ol className="issues">
             {shown.map((row, index) => (
               <IssueRow
                 key={row.id}
-                store={store}
+                db={db}
+                identity={identity}
                 issue={row}
-                joins={joins}
+                projects={projects}
                 index={index}
                 rows={shown}
+                issues={issues}
                 open={row.id === openIssue}
                 onOpen={() => setOpenIssue(row.id === openIssue ? undefined : row.id)}
               />
@@ -143,14 +156,35 @@ export function App({ store }: { readonly store: IssueStore }): ReactNode {
         </section>
       </div>
       {issue === undefined ? null : (
-        <Detail store={store} issue={issue} joins={joins} onClose={() => setOpenIssue(undefined)} />
+        <Detail db={db} identity={identity} issue={issue} projects={projects} onClose={() => setOpenIssue(undefined)} />
       )}
       <Guide />
     </main>
   );
 }
 
-function Header({ store, status }: { readonly store: IssueStore; readonly status: StoreStatus }): ReactNode {
+/**
+ * A write from an event handler that nobody awaits. §7.13 makes the local
+ * write durable before the promise settles, so a refusal is the one outcome
+ * left worth reporting.
+ */
+function accept(write: Promise<unknown>): void {
+  void write.catch((error: unknown) => {
+    if (error instanceof MutationError) console.warn("not authored:", error.refusal.kind);
+    else throw error;
+  });
+}
+
+function Header({
+  identity,
+  db,
+  status,
+}: {
+  readonly identity: TabIdentity;
+  readonly db: IssueDatabase;
+  readonly status: SyncStatus;
+}): ReactNode {
+  const syncing = status.outstandingPhases.length > 0;
   return (
     <header>
       <div className="title">
@@ -165,11 +199,11 @@ function Header({ store, status }: { readonly store: IssueStore; readonly status
         </p>
       </div>
       <div className="badges">
-        <span className="badge device">{store.identity.label}</span>
+        <span className="badge device">{identity.label}</span>
         <button
           type="button"
           className={status.online ? "badge toggle ok" : "badge toggle warn"}
-          onClick={() => store.setOnline(!status.online)}
+          onClick={() => void db.setOnline(!status.online)}
         >
           {status.online ? "online" : "offline"}
         </button>
@@ -179,18 +213,26 @@ function Header({ store, status }: { readonly store: IssueStore; readonly status
         <span
           className="badge connection"
           title={
-            status.live
-              ? "The relay tells this tab the moment anything changes."
-              : "No wake-up socket, so this tab is asking every few seconds instead."
+            status.sessionEstablished
+              ? "This tab has a session with the relay, which tells it when the tracker moves."
+              : "No session yet, so this tab has nothing to sync against."
           }
         >
-          {status.syncing ? "syncing…" : status.live ? "live" : "polling"}
+          {syncing ? "syncing…" : status.sessionEstablished ? "live" : "connecting"}
         </span>
         <span className="badge">cursor {status.cursor}</span>
-        {status.pending > 0 ? <span className="badge warn">{status.pending} unsent</span> : null}
-        {status.lastError !== undefined ? (
-          <span className="badge bad" title={status.lastError}>
-            relay unreachable
+        {status.pendingIntentCount > 0 ? <span className="badge warn">{status.pendingIntentCount} unsent</span> : null}
+        {/* §5.5. Settled by the relay, and this device has not pulled far
+            enough to show it. Naming the window keeps "saved" from claiming
+            more than the protocol supports. */}
+        {status.awaitingVisibilityCount > 0 ? (
+          <span className="badge" title="Settled by the relay, waiting for this device's cursor to reach it.">
+            {status.awaitingVisibilityCount} confirming
+          </span>
+        ) : null}
+        {status.schemaRefusal !== null ? (
+          <span className="badge bad" title={`The relay refused this build's schema: ${status.schemaRefusal}`}>
+            schema refused
           </span>
         ) : null}
       </div>
@@ -199,43 +241,61 @@ function Header({ store, status }: { readonly store: IssueStore; readonly status
 }
 
 const WHY: Record<string, string> = {
-  row_absent: "the row is no longer on the server — deleted and then purged.",
-  row_exists: "the row was created again elsewhere, so this is a different row now.",
-  merge_required: "the server moved on from the version this edit was written against.",
-  rebase_exhausted: "the edit was rebased onto the server's version repeatedly and still did not fit.",
-  append_class_violation: "the row is append-only and cannot be changed after it is written.",
-  base_field_violation: "the edit touches a field that is fixed when a row is created.",
-  clock_skew: "this device's clock is too far ahead of the server's.",
-  scope_mismatch: "the edit belongs to a different scope than this session.",
+  missing_row: "the row it edits is not on this device any more, so the edit has nothing to land on.",
+  inbox: "this device changed writer while the edit was unresolved, and it was set aside instead of resent.",
+  retry_exhausted: "the edit was rebased onto the relay's version repeatedly and still did not fit.",
+  lineage_uncertain: "this device cannot prove which writer the edit belonged to.",
+  writer_diverged: "two copies of this database wrote under one writer, so the edit cannot be replayed safely.",
 };
 
-function Quarantine({
-  store,
-  count,
-  reasons,
-}: {
-  readonly store: IssueStore;
-  readonly count: number;
-  readonly reasons: readonly string[];
-}): ReactNode {
+/**
+ * §3.15 asks a question the machine cannot answer, so the panel shows both
+ * costs and offers both answers. There is no resolve-everything button,
+ * because recovering may repeat work that already ran and discarding may lose
+ * work that never did.
+ */
+function Quarantine({ db, count }: { readonly db: IssueDatabase; readonly count: number }): ReactNode {
+  const [entries, setEntries] = useState<Awaited<ReturnType<IssueDatabase["quarantine"]["list"]>>>([]);
+
+  useEffect(() => {
+    const subscription = db.quarantine.subscribe(setEntries);
+    void db.quarantine.list().then(setEntries);
+    return () => subscription.unsubscribe();
+  }, [db]);
+
+  if (count === 0 || entries.length === 0) return null;
+
   return (
     <section className="quarantine">
       <p>
         <strong>
-          {count} change{count === 1 ? "" : "s"} could not be applied.
+          {entries.length} change{entries.length === 1 ? "" : "s"} could not be applied.
         </strong>{" "}
         They were set aside rather than dropped or forced through, and nothing is retried behind your back.
       </p>
       <ul className="reasons">
-        {reasons.map((reason) => (
-          <li key={reason}>
-            <code>{reason}</code> — {WHY[reason] ?? "the server refused it."}
+        {entries.map((entry) => (
+          <li key={entry.id}>
+            <code>{entry.intent.reason}</code> {WHY[entry.intent.reason] ?? "the relay refused it."}
+            {entry.undecidable ? (
+              <p className="hint bad">
+                The protocol no longer holds evidence of whether this ran. Recovering it {entry.risk.recoverRisk}.
+                Discarding it {entry.risk.discardRisk}.
+              </p>
+            ) : null}
+            <span className="row-actions">
+              {entry.recoverable ? (
+                <button type="button" onClick={() => void db.quarantine.recover(entry.id)}>
+                  Try it again
+                </button>
+              ) : null}
+              <button type="button" className="danger" onClick={() => void db.quarantine.discard(entry.id)}>
+                Discard it
+              </button>
+            </span>
           </li>
         ))}
       </ul>
-      <button type="button" onClick={() => store.discardQuarantine()}>
-        Discard them and take the server's version
-      </button>
     </section>
   );
 }
@@ -249,27 +309,32 @@ function Quarantine({
  * status below it is a bound parameter of the list's statement, set in `App`.
  */
 function Rail({
-  store,
+  db,
+  identity,
   projects,
-  joins,
+  issues,
   selected,
   onSelect,
   only,
   onOnly,
 }: {
-  readonly store: IssueStore;
+  readonly db: IssueDatabase;
+  readonly identity: TabIdentity;
   readonly projects: readonly ProjectView[];
-  readonly joins: Joins;
+  readonly issues: readonly IssueView[];
   readonly selected: string | undefined;
   readonly onSelect: (id: string | undefined) => void;
   readonly only: Status | undefined;
   readonly onOnly: (status: Status | undefined) => void;
 }): ReactNode {
   const [name, setName] = useState("");
+  // `weft generate` indexes the rows it is given and hands back a lookup, so
+  // a rail count costs a lookup per project instead of a scan per project.
+  const issuesOfProject = useMemo(() => projects_issuesRelation(issues), [issues]);
   const add = (): void => {
     const trimmed = name.trim();
     if (trimmed === "") return;
-    void store.projects.create(newProjectId(), { name: trimmed, rank: store.nextProjectRank() });
+    accept(addProject(db, identity, trimmed, projects));
     setName("");
   };
 
@@ -294,7 +359,7 @@ function Rail({
               onClick={() => onSelect(project.id)}
             >
               <span className="project-name">{project.name}</span>
-              <span className="count">{joins.issuesOfProject(project).length}</span>
+              <span className="count">{issuesOfProject(project).length}</span>
             </button>
             <button
               type="button"
@@ -302,7 +367,7 @@ function Rail({
               aria-label={`Delete project ${project.name}`}
               onClick={() => {
                 if (project.id === selected) onSelect(undefined);
-                void store.projects.delete(project.id);
+                accept(removeProject(db, project.rowUid));
               }}
             >
               ×
@@ -339,12 +404,16 @@ function Rail({
 }
 
 function IssueComposer({
-  store,
+  db,
+  identity,
   projects,
+  issues,
   selected,
 }: {
-  readonly store: IssueStore;
+  readonly db: IssueDatabase;
+  readonly identity: TabIdentity;
   readonly projects: readonly ProjectView[];
+  readonly issues: readonly IssuesRow[];
   readonly selected: string | undefined;
 }): ReactNode {
   const [title, setTitle] = useState("");
@@ -355,13 +424,9 @@ function IssueComposer({
   const add = (): void => {
     const trimmed = title.trim();
     if (trimmed === "" || projectId === undefined) return;
-    void store.issues.create(newIssueId(), {
-      project_id: projectId,
-      title: trimmed,
-      body: "",
-      status: "open",
-      rank: store.nextIssueRank(),
-    });
+    // Ranked against every issue, not the slice on screen, because `rank`
+    // orders the whole collection.
+    accept(addIssue(db, identity, { projectId, title: trimmed }, issues));
     setTitle("");
   };
 
@@ -397,27 +462,33 @@ function IssueComposer({
 }
 
 function IssueRow({
-  store,
+  db,
+  identity,
   issue,
-  joins,
+  projects,
   index,
   rows,
+  issues,
   open,
   onOpen,
 }: {
-  readonly store: IssueStore;
+  readonly db: IssueDatabase;
+  readonly identity: TabIdentity;
   readonly issue: IssueView;
-  readonly joins: Joins;
+  readonly projects: readonly ProjectView[];
   readonly index: number;
   /** The list this row is in, which is what the arrows move it within. */
   readonly rows: readonly IssueView[];
+  /** Every issue, which is the list `rank` orders and a respacing is spread over. */
+  readonly issues: readonly IssueView[];
   readonly open: boolean;
   readonly onOpen: () => void;
 }): ReactNode {
-  // The `hasOne` back to the project, and the `hasMany` forward to the comments. A row can point
-  // at a project this device has not synced yet, which is why the name has a fallback.
-  const owner = joins.projectOfIssue(issue);
-  const count = joins.commentsOfIssue(issue).length;
+  // The `hasOne` back to the project. A row can name a project this device has
+  // not synced yet, which is why the name has a fallback.
+  const owner = useMemo(() => issues_projectRelation(projects), [projects])(issue);
+  const thread = useWeft(useMemo(() => commentsStore(db, issue.id), [db, issue.id]));
+  const count = thread.length;
 
   return (
     <li className={open ? "issue open" : "issue"}>
@@ -426,11 +497,11 @@ function IssueRow({
           type="button"
           className={`status ${issue.status}`}
           aria-label={`Status of ${issue.title} is ${issue.status}`}
-          onClick={() => store.issues.update(issue.id, { status: nextStatus(issue.status) })}
+          onClick={() => accept(setIssueStatus(db, issue.rowUid, nextStatus(issue.status)))}
         >
           {issue.status}
         </button>
-        <TitleField store={store} issue={issue} />
+        <TitleField db={db} issue={issue} />
         <span className="meta">
           <span className="project-tag">{owner?.name ?? "unknown project"}</span>
           <span className="comment-count" title={`${count} comment${count === 1 ? "" : "s"}`}>
@@ -449,7 +520,7 @@ function IssueRow({
             type="button"
             aria-label={`Move ${issue.title} up`}
             disabled={index === 0}
-            onClick={() => store.moveIssue(rows, index, "up")}
+            onClick={() => accept(moveIssue(db, identity, issues, rows, index, "up"))}
           >
             ↑
           </button>
@@ -457,7 +528,7 @@ function IssueRow({
             type="button"
             aria-label={`Move ${issue.title} down`}
             disabled={index === rows.length - 1}
-            onClick={() => store.moveIssue(rows, index, "down")}
+            onClick={() => accept(moveIssue(db, identity, issues, rows, index, "down"))}
           >
             ↓
           </button>
@@ -473,7 +544,7 @@ function IssueRow({
             type="button"
             className="danger"
             aria-label={`Delete ${issue.title}`}
-            onClick={() => store.issues.delete(issue.id)}
+            onClick={() => accept(removeIssue(db, issue.rowUid))}
           >
             ×
           </button>
@@ -483,10 +554,8 @@ function IssueRow({
   );
 }
 
-function TitleField({ store, issue }: { readonly store: IssueStore; readonly issue: IssueView }): ReactNode {
-  const field = useBufferedField(ISSUES, issue.id, "title", issue.title, (title) =>
-    store.issues.update(issue.id, { title }),
-  );
+function TitleField({ db, issue }: { readonly db: IssueDatabase; readonly issue: IssueView }): ReactNode {
+  const field = useBufferedField(issue.rowUid, "title", issue.title, (title) => setIssueTitle(db, issue.rowUid, title));
   return (
     <input
       className="issue-title"
@@ -505,21 +574,27 @@ function TitleField({ store, issue }: { readonly store: IssueStore; readonly iss
  * scrolls nothing behind it, so closing puts the reader back on the row they came from.
  */
 function Detail({
-  store,
+  db,
+  identity,
   issue,
-  joins,
+  projects,
   onClose,
 }: {
-  readonly store: IssueStore;
+  readonly db: IssueDatabase;
+  readonly identity: TabIdentity;
   readonly issue: IssueView;
-  readonly joins: Joins;
+  readonly projects: readonly ProjectView[];
   readonly onClose: () => void;
 }): ReactNode {
   const dialog = useRef<HTMLDialogElement>(null);
   const modal = useModal(dialog, onClose);
   const heading = useId();
-  const owner = joins.projectOfIssue(issue);
-  const thread = joins.commentsOfIssue(issue);
+  const owner = useMemo(() => issues_projectRelation(projects), [projects])(issue);
+  // The thread is narrowed in SQL, so only this issue's comments cross the
+  // port. `issues_commentsRelation` is what would join them in memory instead.
+  const rows = useWeft(useMemo(() => commentsStore(db, issue.id), [db, issue.id]));
+  const dirty = uidSet(useWeft(useMemo(() => dirtyCommentsStore(db), [db])));
+  const thread = useMemo(() => rows.map((row) => commentView(row, dirty)), [rows, dirty]);
 
   // The dialog only exists while an issue is open, decided by the row's own control, so the
   // effect opens it as soon as it mounts.
@@ -538,14 +613,14 @@ function Detail({
         {issue.title}
         <span className="in-project">in {owner?.name ?? "unknown project"}</span>
       </h2>
-      <Body store={store} issue={issue} />
+      <Body db={db} issue={issue} />
       <ol className="comments">
         {thread.map((comment) => (
           <Comment key={comment.id} comment={comment} />
         ))}
       </ol>
       {thread.length === 0 ? <p className="hint">No comments on this issue yet.</p> : null}
-      <CommentComposer store={store} issue={issue} />
+      <CommentComposer db={db} identity={identity} issue={issue} thread={rows} />
       <button type="button" className="primary modal-close" onClick={modal.close}>
         Close
       </button>
@@ -553,10 +628,8 @@ function Detail({
   );
 }
 
-function Body({ store, issue }: { readonly store: IssueStore; readonly issue: IssueView }): ReactNode {
-  const field = useBufferedField(ISSUES, issue.id, "body", issue.body, (body) =>
-    store.issues.update(issue.id, { body }),
-  );
+function Body({ db, issue }: { readonly db: IssueDatabase; readonly issue: IssueView }): ReactNode {
+  const field = useBufferedField(issue.rowUid, "body", issue.body, (body) => setIssueBody(db, issue.rowUid, body));
   return (
     <div className={issue.conflicted ? "body conflicted" : "body"}>
       <textarea
@@ -570,8 +643,8 @@ function Body({ store, issue }: { readonly store: IssueStore; readonly issue: Is
       />
       {hasConflictMarkers(issue.body) ? (
         <p className="hint bad">
-          Two tabs edited the same line. Both versions are kept verbatim — edit the markers away to resolve it; there is
-          no conflict record left behind afterwards.
+          Two tabs edited the same line, so §4.10 kept both versions verbatim behind markers. Editing the markers away
+          resolves it, and there is no conflict record left behind afterwards.
         </p>
       ) : null}
     </div>
@@ -579,20 +652,17 @@ function Body({ store, issue }: { readonly store: IssueStore; readonly issue: Is
 }
 
 /**
- * `comment.author` does not exist in the field store, because the columns there are
- * `author__label` and `author__device`, and the generated nested mapper folds them into an
- * object on the way out.
- *
- * There is nothing to edit here. `comments` is an event log, so the row is append-class from
- * the transaction that wrote it. The generated mutators carry `create` alone, and the server
- * refuses a later `set` or `delete` whatever a client sends.
+ * There is nothing to edit here. `comments` is an event log, so §4.4 makes the
+ * row append-class from the transaction that wrote it. Codegen emits `create`
+ * alone, and the relay refuses a later `set` or `delete` whatever a client
+ * sends.
  */
 function Comment({ comment }: { readonly comment: CommentView }): ReactNode {
   return (
     <li className="comment">
       <div className="byline">
-        <span className="who">{comment.author.label}</span>
-        <span className="device">{comment.author.device}</span>
+        <span className="who">{comment.author_label}</span>
+        <span className="device">{comment.author_device}</span>
         {comment.dirty ? <span className="badge warn small">unsent</span> : null}
       </div>
       <p className="comment-body">{comment.body}</p>
@@ -600,19 +670,22 @@ function Comment({ comment }: { readonly comment: CommentView }): ReactNode {
   );
 }
 
-function CommentComposer({ store, issue }: { readonly store: IssueStore; readonly issue: IssueView }): ReactNode {
+function CommentComposer({
+  db,
+  identity,
+  issue,
+  thread,
+}: {
+  readonly db: IssueDatabase;
+  readonly identity: TabIdentity;
+  readonly issue: IssueView;
+  readonly thread: readonly CommentsRow[];
+}): ReactNode {
   const [body, setBody] = useState("");
   const add = (): void => {
     const trimmed = body.trim();
     if (trimmed === "") return;
-    // The author is written flat, one column per nested leaf. The mapper reverses it on read.
-    void store.comments.create(newCommentId(), {
-      issue_id: issue.id,
-      body: trimmed,
-      rank: store.nextCommentRank(issue.id),
-      author__label: store.identity.label,
-      author__device: store.deviceId,
-    });
+    accept(addComment(db, identity, issue.id, trimmed, thread));
     setBody("");
   };
 
@@ -850,17 +923,22 @@ function useModal(dialog: RefObject<HTMLDialogElement | null>, onClosed?: () => 
 }
 /** How long a field waits after the last keystroke before it becomes a transaction. */
 const COMMIT_IDLE_MS = 600;
-const ISSUES = tableName("issues");
+
+// `Diff3EditorBuffer` keys held edits by address, and this hook is asked about
+// one row at a time, so the table is a constant.
+const ISSUES = "issues" as Parameters<Diff3EditorBuffer["receiveRemote"]>[0]["tableName"];
+type FieldNameOf = Parameters<Diff3EditorBuffer["receiveRemote"]>[0]["fieldName"];
 
 /**
- * A text field that behaves the way a text field has to in a syncing app. Typing is local until
- * you pause, so a whole word becomes one transaction instead of one per keystroke, and a value
- * arriving from another tab while you are typing is held by `Diff3EditorBuffer` until you leave
- * the field, so nothing rewrites the text under your caret mid-word.
+ * A text field that behaves the way a text field has to in a syncing app.
+ *
+ * Typing is local until you pause, so a whole word becomes one transaction
+ * instead of one per keystroke. A value arriving from another tab while you
+ * are typing is held by `Diff3EditorBuffer` until you leave the field, so
+ * nothing rewrites the text under your caret mid-word.
  */
 function useBufferedField(
-  table: TableName,
-  id: string,
+  rowUid: RowUid,
   field: string,
   value: string,
   commit: (next: string) => Promise<void>,
@@ -877,15 +955,15 @@ function useBufferedField(
 
   useEffect(() => {
     for (const edit of buffer.current.receiveRemote({
-      tableName: table,
-      rowId: toRowId(id),
-      fieldName: fieldName(field),
+      tableName: ISSUES,
+      rowUid,
+      fieldName: field as FieldNameOf,
       value,
     })) {
       committed.current = edit.value;
       setDraft(edit.value);
     }
-  }, [value, table, id, field]);
+  }, [value, rowUid, field]);
 
   useEffect(
     () => () => {
@@ -898,10 +976,11 @@ function useBufferedField(
     if (idle.current !== undefined) clearTimeout(idle.current);
     if (next === committed.current) return;
     committed.current = next;
-    // A keystroke becomes a transaction after the typing stops, and the row can go in between,
-    // deleted here, or deleted elsewhere and pulled in while the write is on its way to the
-    // worker. Clearing the timer covers the first case and cannot cover the second.
-    dropIfRowIsGone(commit(next));
+    // A keystroke becomes a transaction once the typing stops, and the row can
+    // go in between, deleted here or deleted elsewhere and pulled in. The
+    // intent is still authored, and §5.19 reconciles the whole transaction
+    // against what the next pull says.
+    accept(commit(next));
   };
 
   return {
@@ -924,11 +1003,4 @@ function useBufferedField(
       }
     },
   };
-}
-
-function useStatus(store: IssueStore): StoreStatus {
-  return useSyncExternalStore(
-    (listener) => store.subscribeStatus(listener),
-    () => store.status(),
-  );
 }

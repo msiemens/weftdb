@@ -152,16 +152,16 @@ function orphanedDoc(sourceLines, entry) {
 }
 
 /**
- * Section numbers `DESIGN.md` answers to.
+ * Section numbers `SPEC.md` answers to.
  *
- * Headings carry their own number (`### 5.10 …`). Section 9's invariants are an ordered markdown
- * list, so its numbers exist only once rendered, and what can be checked there is how far the list
+ * Headings carry their own number (`### 5.10 …`). A section whose parts are an ordered markdown
+ * list has numbers that exist only once rendered, and what can be checked there is how far the list
  * runs. Suffixed references like `9.23b` name a part of an invariant and are checked as `9.23`.
  */
 function designSections() {
   // Both numbered specifications answer to `§`. `docs/STYLE.md` is cited by the prose checker beside
   // this one, and a number either document has is a number a comment may name.
-  const sources = ["DESIGN.md", "docs/STYLE.md"].flatMap((path) => {
+  const sources = ["SPEC.md", "docs/STYLE.md"].flatMap((path) => {
     try {
       return [readFileSync(path, "utf8")];
     } catch {
@@ -312,7 +312,7 @@ for (const file of files) {
       hits.push({ ...entry, tier: "error", rule: "documents nothing: the next thing is another doc block" });
     }
     for (const cited of danglingSections(entry.text, sections)) {
-      hits.push({ ...entry, tier: "error", rule: `cites §${cited}, which DESIGN.md does not answer to` });
+      hits.push({ ...entry, tier: "error", rule: `cites §${cited}, which SPEC.md does not answer to` });
     }
   }
   if (hits.length === 0) continue;

@@ -1,19 +1,12 @@
-import type { Database } from "./database.d.ts";
+import type { Database } from "./database.ts";
 
-// One array for every miss in the file. A fresh `[]` per lookup is a new identity per render,
-// which is what a memoised child compares against.
+// Shared empty array so unmatched source rows keep referential equality.
 const weftNoRows: readonly never[] = [];
 
-/** The `issues` rows `projects.issues` joins to, in the order given. */
+/** The `issues` rows `projects.issues` joins to. */
 export type ProjectsIssuesResult<Target = Database["issues"]> = readonly Target[];
 
-/**
- * `projects.issues`, over rows the caller already holds.
- *
- * The targets are indexed on `project_id` here, once; the function this returns
- * answers a source row from that index in a single lookup, instead of a fresh filter over every
- * target per call. A source row with nothing on the far side gets the same empty list every time.
- */
+/** Lookup function for the `projects.issues` relation, indexed once from `targets`. */
 export function projects_issuesRelation<Target extends Pick<Database["issues"], "project_id">>(
   targets: readonly Target[],
 ): (source: Pick<Database["projects"], "id">) => ProjectsIssuesResult<Target> {
@@ -30,14 +23,7 @@ export function projects_issuesRelation<Target extends Pick<Database["issues"], 
 /** The `projects` row `issues.project` joins to, or none this device holds. */
 export type IssuesProjectResult<Target = Database["projects"]> = Target | undefined;
 
-/**
- * `issues.project`, over rows the caller already holds.
- *
- * The targets are indexed on `id` here, once; the function this returns
- * answers a source row from that index in a single lookup, instead of a fresh filter over every
- * target per call. A row may point at a target this device has not synced, which is what
- * `undefined` is.
- */
+/** Lookup function for the `issues.project` relation, indexed once from `targets`. */
 export function issues_projectRelation<Target extends Pick<Database["projects"], "id">>(
   targets: readonly Target[],
 ): (source: Pick<Database["issues"], "project_id">) => IssuesProjectResult<Target> {
@@ -49,16 +35,10 @@ export function issues_projectRelation<Target extends Pick<Database["projects"],
   return (source) => index.get(String(source["project_id"]));
 }
 
-/** The `comments` rows `issues.comments` joins to, in the order given. */
+/** The `comments` rows `issues.comments` joins to. */
 export type IssuesCommentsResult<Target = Database["comments"]> = readonly Target[];
 
-/**
- * `issues.comments`, over rows the caller already holds.
- *
- * The targets are indexed on `issue_id` here, once; the function this returns
- * answers a source row from that index in a single lookup, instead of a fresh filter over every
- * target per call. A source row with nothing on the far side gets the same empty list every time.
- */
+/** Lookup function for the `issues.comments` relation, indexed once from `targets`. */
 export function issues_commentsRelation<Target extends Pick<Database["comments"], "issue_id">>(
   targets: readonly Target[],
 ): (source: Pick<Database["issues"], "id">) => IssuesCommentsResult<Target> {
@@ -75,14 +55,7 @@ export function issues_commentsRelation<Target extends Pick<Database["comments"]
 /** The `issues` row `comments.issue` joins to, or none this device holds. */
 export type CommentsIssueResult<Target = Database["issues"]> = Target | undefined;
 
-/**
- * `comments.issue`, over rows the caller already holds.
- *
- * The targets are indexed on `id` here, once; the function this returns
- * answers a source row from that index in a single lookup, instead of a fresh filter over every
- * target per call. A row may point at a target this device has not synced, which is what
- * `undefined` is.
- */
+/** Lookup function for the `comments.issue` relation, indexed once from `targets`. */
 export function comments_issueRelation<Target extends Pick<Database["issues"], "id">>(
   targets: readonly Target[],
 ): (source: Pick<Database["comments"], "issue_id">) => CommentsIssueResult<Target> {

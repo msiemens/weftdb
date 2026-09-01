@@ -5,8 +5,7 @@
   "license": "MPL-2.0",
   "type": "module",
   "dependencies": {
-    "weftdb": "workspace:*",
-    "wa-sqlite": "github:rhashimoto/wa-sqlite#2bf1c59d89eb6497535a4217bc62fec68a0bb994"
+    "weftdb": "workspace:*"
   },
   "devDependencies": {
     "vite": "^8.2.2"
@@ -15,13 +14,14 @@
     "./auth": "./src/auth.ts",
     "./identity": "./src/identity.ts",
     "./open": "./src/open.ts",
-    "./port-transport": "./src/port-transport.ts",
+    "./rank": "./src/rank.ts",
+    "./relay-port": "./src/relay-port.ts",
     "./relay-worker": "./src/relay-worker.ts",
     "./reset": "./src/reset.ts",
     "./relay-worker-entry": "./src/relay-worker-entry.ts",
     "./storage-worker": "./src/storage-worker.ts",
     "./dev": "./src/dev.ts",
     "./tokens.css": "./src/tokens.css",
-    "./sqlite": "./src/sqlite.ts"
+    "./wire-log": "./src/wire-log.ts"
   }
 }

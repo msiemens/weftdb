@@ -1,145 +1,362 @@
-// The world every case measures against: the demo schema, a todo row shaped the way the
-// generated mutators write one, and how a relay gets stood up, in process or as a loopback
-// server. Transaction ids follow what `weft generate` emits: a deterministic one per create, a
-// fresh one per update, so the numbers describe the calls an application actually makes.
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
 import {
-  deviceId,
-  fieldName,
-  rowId,
-  scopeId,
-  tableName,
-  txnId,
-  type DeviceId,
-  type FieldName,
-  type RowId,
-  type TxnId,
-  type WireValue,
-} from "weftdb/core";
-import { inProcessTransport, type SocketTransport, WeftClient } from "weftdb/client";
-import { WeftServer } from "weftdb/server";
-import { startRelay, type RunningServer } from "weftdb/server/serve";
-import { authContext } from "weftdb/server/relay";
-import { schemaHash } from "weftdb/schema";
-import { schema } from "weftdb-demo-todo/schema";
+  configureClient,
+  sqlite,
+  type RelayTransport,
+  type WeftDatabase,
+} from "../packages/weftdb/src/client/index.ts";
+import type { ClientSyncConfig } from "../packages/weftdb/src/core/client/index.ts";
+import type {
+  ClientEnvelope,
+  ClientId,
+  Epoch,
+  FieldName,
+  HandshakeResponse,
+  InstallationId,
+  PullResponse,
+  RelayEnvelope,
+  RelaySeq,
+  RequestId,
+  RowUid,
+  SchemaGeneration,
+  ScopeId,
+  SessionId,
+  SnapshotResponse,
+} from "../packages/weftdb/src/core/protocol/index.ts";
+import {
+  createRelayProtocol,
+  digestCanonicalBytes,
+  emptyRelayState,
+  parseRowUid,
+  DEFAULT_RELAY_LIMITS,
+  InMemoryLinearizableStore,
+  RelayRuntime,
+  type AuthContext,
+  type AuthenticatedInboundEnvelope,
+  type LinearizableStore,
+  type RelayResponseSink,
+} from "../packages/weftdb/src/relay/index.ts";
+import { authContext, staticTokenAuthenticator } from "../packages/weftdb/src/relay/http/handler.ts";
+import { startRelay } from "../packages/weftdb/src/relay/http/serve.ts";
+import { installRelaySchema, SqliteRelayStore } from "../packages/weftdb/src/relay/persistence/sqlite.ts";
+import { openSqliteExecutor } from "../packages/weftdb/src/relay/storage/node-sqlite.ts";
+import { buildSchemaDescriptor, defineSchema, S } from "../packages/weftdb/src/schema.ts";
+import { asyncSqlExecutor, type AsyncSqlExecutor } from "../packages/weftdb/src/shared/sql/executor.ts";
+import {
+  compileOnlyKysely,
+  reactiveSqlQuery,
+  type ReactiveSqlQuery,
+  type TableName,
+} from "../packages/weftdb/src/client/query/index.ts";
+import type { MessageTransport } from "../packages/weftdb/src/shared/transport.ts";
+import { HttpTransport } from "../packages/weftdb/src/client/transport/http.ts";
+import { SocketTransport, type WebSocketLike } from "../packages/weftdb/src/client/transport/socket.ts";
 
-export { schema };
+export const SCOPE = "bench-scope";
+export const TODOS = "todos";
+export const TITLE = "title";
+export const NOTES = "notes";
 
-export const SCOPE = scopeId("bench-scope");
-export const TODOS = tableName("todos");
-export const TITLE = fieldName("title");
-export const NOTES = fieldName("notes");
-export const DONE = fieldName("done");
-export const RANK = fieldName("rank");
-export const DUE_AT = fieldName("due_at");
-export const AUTO_DELETE_DAYS = fieldName("auto_delete_days");
-export const HASH = schemaHash(schema);
+export const schema = defineSchema({
+  todos: S.collection({
+    title: S.string(),
+    notes: S.string({ merge: "diff3", default: "" }),
+    done: S.boolean(),
+    rank: S.string({ index: true }),
+    due_at: S.number({ nullable: true }),
+    auto_delete_days: S.number({ nullable: true }),
+  }),
+});
 
-/** How many protocol ops one `create` of this row enqueues: the row op, three base fields, six values. */
-export const OPS_PER_CREATE = 10;
-
-export function todoValues(title: string, notes: string, rank: string): Record<FieldName, WireValue> {
-  return {
-    [TITLE]: title,
-    [NOTES]: notes,
-    [DONE]: false,
-    [RANK]: rank,
-    [DUE_AT]: null,
-    [AUTO_DELETE_DAYS]: null,
+export type BenchSchema = {
+  todos: {
+    row: {
+      title: string;
+      notes: string;
+      done: boolean;
+      rank: string;
+      due_at: number | null;
+      auto_delete_days: number | null;
+    };
   };
-}
+};
 
-/** Ranks are compared as strings, so a padded base-36 counter orders the seeded rows. */
+export type BenchDatabase = WeftDatabase<BenchSchema>;
+export type TodoFields = BenchSchema["todos"]["row"];
+
+export const DESCRIPTOR = buildSchemaDescriptor(schema, { scopeId: SCOPE as ScopeId });
+
+export const OPS_PER_CREATE = 7;
+
 export function rankFor(index: number): string {
   return `a${index.toString(36).padStart(6, "0")}`;
 }
 
-export function todoId(index: number): RowId {
-  return rowId(`todo-${index.toString(36).padStart(6, "0")}`);
-}
-
-export function benchClient(device: string): WeftClient {
-  return new WeftClient(SCOPE, deviceId(device), schema);
-}
-
-/** A note long enough that a diff3 merge has something to do. */
 export function notesFor(index: number): string {
   return Array.from({ length: 8 }, (_unused, line) => `line ${line} of note ${index}`).join("\n");
 }
 
-export async function seedRows(client: WeftClient, count: number, from = 0): Promise<void> {
-  for (let index = from; index < from + count; index += 1) {
-    const id = todoId(index);
-    await client.create(TODOS, id, todoValues(`todo ${index}`, notesFor(index), rankFor(index)), txnId(`create-${id}`));
-  }
+export function todoFields(index: number): TodoFields {
+  return {
+    title: `todo ${index}`,
+    notes: notesFor(index),
+    done: false,
+    rank: rankFor(index),
+    due_at: null,
+    auto_delete_days: null,
+  };
 }
 
-/** A client holding `count` rows with an empty outbox, as a device that has synced looks. */
-export async function syncedClient(count: number, device = "device-a"): Promise<WeftClient> {
-  const client = benchClient(device);
-  await seedRows(client, count);
-  await client.syncWith(inProcessTransport(new WeftServer()), HASH);
-  return client;
+export interface TempDirectory extends Disposable {
+  readonly path: string;
+  file(name: string): string;
+  next(prefix: string): string;
 }
 
-/** The transaction id `weft generate` puts on an update, built the same way it builds it. */
-export function updateTxn(id: RowId): TxnId {
-  return txnId(`update-${id}-${crypto.randomUUID()}`);
+export function tempDirectory(): TempDirectory {
+  const path = mkdtempSync(join(tmpdir(), "weftdb-bench-"));
+  let counter = 0;
+  return {
+    path,
+    file: (name) => join(path, name),
+    next: (prefix) => {
+      counter += 1;
+      return join(path, `${prefix}-${counter}.sqlite`);
+    },
+    [Symbol.dispose]: () => rmSync(path, { recursive: true, force: true }),
+  };
 }
 
-export interface BenchRelay {
-  readonly relay: RunningServer;
-  readonly baseUrl: string;
-  readonly socketUrl: string;
-  token(device: number): string;
-  device(index: number): DeviceId;
+export interface BenchClientOptions {
+  readonly file: string;
+  readonly relay: RelayTransport;
+  readonly token?: string;
+  readonly scopeId?: string;
+  readonly sync?: Partial<ClientSyncConfig>;
+  readonly namespace?: string;
+}
+
+export interface BenchClient extends AsyncDisposable {
+  readonly db: BenchDatabase;
+  readonly executor: AsyncSqlExecutor;
   close(): Promise<void>;
 }
 
-/**
- * A relay on the loopback interface with one token per device. Keepalive is off because a ping
- * timer firing inside a timed section would be noise the numbers do not need.
- *
- * It is returned only once `/health` has answered over it. An ephemeral port sometimes lands on
- * one the fetch specification refuses to connect to at all, so waiting for the answer catches a
- * relay that is unreachable rather than merely slow to start. The same wait also leaves the
- * pooled connection open, so no timed section afterwards pays for a TCP handshake, which is what
- * makes the HTTP transport comparable with the socket one, already connected before its first
- * request by construction.
- */
-export async function startBenchRelay(devices: number, databasePath?: string): Promise<BenchRelay> {
-  const tokens = new Map(
-    Array.from(
-      { length: devices },
-      (_unused, index) => [`token-${index}`, authContext(SCOPE, `device-${index}`)] as const,
-    ),
+let namespaceCounter = 0;
+
+export async function openBenchClient(options: BenchClientOptions): Promise<BenchClient> {
+  const raw = openSqliteExecutor(options.file);
+  const executor = asyncSqlExecutor(raw);
+  namespaceCounter += 1;
+  const client = configureClient<BenchSchema>({
+    schema: (scopeId) => buildSchemaDescriptor(schema, { scopeId }),
+    storage: sqlite({
+      executor,
+      definition: schema,
+      relay: options.relay,
+      ...(options.sync === undefined ? {} : { sync: options.sync }),
+    }),
+    namespace: options.namespace ?? `${options.file}#${namespaceCounter}`,
+  });
+  const token = options.token ?? null;
+  const db = await client.open(options.scopeId ?? SCOPE, { credential: () => token });
+  await db.start();
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await db.stop();
+    await db.close();
+    await drain(executor);
+    raw.close();
+  };
+  return { db, executor, close, [Symbol.asyncDispose]: close };
+}
+
+async function drain(executor: AsyncSqlExecutor): Promise<void> {
+  for (let pass = 0; pass < 3; pass += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await executor.all({ sql: "SELECT 1", parameters: [], decode: () => 0 }).catch(() => undefined);
+  }
+}
+
+export async function readyClient(options: BenchClientOptions): Promise<BenchClient> {
+  const client = await openBenchClient(options);
+  await waitForSession(client.db);
+  return client;
+}
+
+export async function offlineDevice(
+  namespace: string,
+  file = ":memory:",
+  relay: InProcessRelay = startInProcessRelay(1),
+): Promise<BenchClient> {
+  const client = await readyClient({
+    file,
+    namespace,
+    relay: relay.transport(benchToken(0)),
+    token: benchToken(0),
+  });
+  await client.db.setOnline(false);
+  return client;
+}
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+
+export async function waitUntil(
+  check: () => boolean | Promise<boolean>,
+  message: string | (() => string),
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await check()) return;
+    if (Date.now() > deadline) throw new Error(typeof message === "string" ? message : message());
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+export function waitForSession(db: BenchDatabase, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<void> {
+  return waitUntil(
+    () => {
+      const status = db.status();
+      return (
+        status.sessionEstablished &&
+        status.epoch !== null &&
+        status.schemaGeneration !== null &&
+        !status.resyncRequired &&
+        status.outstandingPhases.length === 0
+      );
+    },
+    "a bench device never established a session",
+    timeoutMs,
   );
+}
+
+export function waitForSettled(db: BenchDatabase, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<void> {
+  return waitUntil(
+    () => {
+      const status = db.status();
+      return (
+        status.pendingIntentCount === 0 && status.awaitingVisibilityCount === 0 && status.outstandingPhases.length === 0
+      );
+    },
+    () => `a bench device never settled its pending intent: ${JSON.stringify(db.status())}`,
+    timeoutMs,
+  );
+}
+
+export function liveRows(db: BenchDatabase): number {
+  let count = 0;
+  for (const row of db.query.rows.values()) {
+    if (String(row.tableName) === TODOS && row.liveness === "live") count += 1;
+  }
+  return count;
+}
+
+export function fieldOf(db: BenchDatabase, rowUid: string, field: string): unknown {
+  return db.query.rows.get(`${TODOS}\0${rowUid}`)?.fields.get(field as FieldName) ?? null;
+}
+
+export function fingerprint(db: BenchDatabase): string {
+  const lines: string[] = [];
+  for (const row of db.query.rows.values()) {
+    if (String(row.tableName) !== TODOS || row.liveness !== "live") continue;
+    const fields = [...row.fields.entries()]
+      .map(([field, value]) => `${String(field)}=${JSON.stringify(value)}`)
+      .sort()
+      .join(",");
+    lines.push(`${String(row.rowUid)}|${fields}`);
+  }
+  return lines.sort().join("\n");
+}
+
+export function awaitVisible(db: BenchDatabase, uids: readonly RowUid[]): Promise<void> {
+  return waitUntil(
+    () => uids.every((uid) => db.query.rows.has(`${TODOS}\0${String(uid)}`)),
+    "the row cache never caught up with the seeded rows",
+  );
+}
+
+export async function seedRows(db: BenchDatabase, count: number, from = 0): Promise<readonly RowUid[]> {
+  const created: RowUid[] = [];
+  for (let index = from; index < from + count; index += 1) {
+    const commit = await db.create(TODOS, todoFields(index));
+    if (commit.rowUid === null) throw new Error(`a seeded create allocated no row uid`);
+    created.push(commit.rowUid);
+  }
+  await awaitVisible(db, created);
+  return created;
+}
+
+export async function seedInOneTransaction(db: BenchDatabase, count: number, from = 0): Promise<readonly RowUid[]> {
+  const created: RowUid[] = [];
+  const result = await db.transact(async (tx) => {
+    for (let index = from; index < from + count; index += 1) {
+      created.push(await tx.create(TODOS, todoFields(index)));
+    }
+  });
+  if (result.kind !== "authored" && result.kind !== "held") {
+    throw new Error(`a seeding transaction produced ${result.kind}`);
+  }
+  await awaitVisible(db, created);
+  return created;
+}
+
+const SILENT_LOGGER = {
+  error: () => undefined,
+  warn: () => undefined,
+  info: () => undefined,
+  debug: () => undefined,
+};
+
+export function benchToken(device: number): string {
+  return `bench-token-${device}`;
+}
+
+function benchTokens(devices: number): ReadonlyMap<string, AuthContext> {
+  return new Map(
+    Array.from({ length: devices }, (_unused, index) => [benchToken(index), authContext(`device-${index}`, [SCOPE])]),
+  );
+}
+
+export interface BenchRelay extends AsyncDisposable {
+  readonly url: string;
+  readonly socketUrl: string;
+  close(): Promise<void>;
+}
+
+const PORT_ATTEMPTS = 8;
+
+export async function startBenchRelay(devices: number, store?: LinearizableStore): Promise<BenchRelay> {
+  const authenticator = staticTokenAuthenticator(benchTokens(devices));
   for (let attempt = 0; attempt < PORT_ATTEMPTS; attempt += 1) {
     const relay = await startRelay({
       host: "127.0.0.1",
       port: 0,
-      tokens,
+      authenticator,
       keepaliveMs: 0,
-      ...(databasePath === undefined ? {} : { databasePath }),
+      gcIntervalMs: 0,
+      logger: SILENT_LOGGER,
+      ...(store === undefined ? {} : { store }),
     });
     if (await reachable(relay.url)) {
+      const close = (): Promise<void> => relay.close();
       return {
-        relay,
-        baseUrl: relay.url,
-        socketUrl: `${relay.url.replace(/^http/u, "ws")}/sync`,
-        token: (device) => `token-${device}`,
-        device: (index) => deviceId(`device-${index}`),
-        close: () => relay.close(),
+        url: relay.url,
+        socketUrl: relay.url.replace(/^http/u, "ws"),
+        close,
+        [Symbol.asyncDispose]: close,
       };
     }
     await relay.close();
   }
   throw new Error(`no usable loopback port after ${PORT_ATTEMPTS} attempts`);
 }
-
-const PORT_ATTEMPTS = 8;
 
 async function reachable(url: string): Promise<boolean> {
   try {
@@ -151,26 +368,242 @@ async function reachable(url: string): Promise<boolean> {
   }
 }
 
-export async function waitForSocket(socket: SocketTransport): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    if (socket.connected) return;
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
-  throw new Error("the bench socket never connected");
+export interface DurableRelayStore extends Disposable {
+  readonly store: LinearizableStore;
 }
 
-export interface TempDirectory extends Disposable {
-  readonly path: string;
-  file(name: string): string;
-}
-
-/** Somewhere under the OS temp directory for the SQLite cases, removed when the group ends. */
-export function tempDirectory(): TempDirectory {
-  const path = mkdtempSync(join(tmpdir(), "weftdb-bench-"));
+export function durableRelayStore(path: string): DurableRelayStore {
+  const executor = openSqliteExecutor(path);
+  installRelaySchema(executor);
   return {
-    path,
-    file: (name) => join(path, name),
-    [Symbol.dispose]: () => rmSync(path, { recursive: true, force: true }),
+    store: new SqliteRelayStore(executor),
+    [Symbol.dispose]: () => executor.close(),
+  };
+}
+
+export interface InProcessRelay {
+  readonly runtime: RelayRuntime<string>;
+  readonly store: InMemoryLinearizableStore;
+  transport(token: string): RelayTransport;
+}
+
+interface InProcessConnection {
+  readonly clientId: ClientId;
+  deliver(envelope: RelayEnvelope): void;
+}
+
+export function startInProcessRelay(devices: number): InProcessRelay {
+  const store = new InMemoryLinearizableStore(emptyRelayState());
+  const connections = new Set<InProcessConnection>();
+  const runtime = new RelayRuntime<string>({
+    core: createRelayProtocol({
+      limits: DEFAULT_RELAY_LIMITS,
+      digest: digestCanonicalBytes,
+      parseRowUid,
+      mintEpoch: () => `epoch:${randomUUID()}` as Epoch,
+    }),
+    store,
+    authenticator: staticTokenAuthenticator(benchTokens(devices)),
+    sessions: { mint: () => randomUUID() as SessionId },
+    nowMs: Date.now,
+    onAdvance: (scopeId, mover) => {
+      for (const connection of connections) {
+        if (connection.clientId === mover) continue;
+        connection.deliver({ kind: "advance_envelope", scopeId });
+      }
+    },
+  });
+  return {
+    runtime,
+    store,
+    transport: (token) => () => inProcessMessageTransport(runtime, token, connections),
+  };
+}
+
+function inProcessMessageTransport(
+  runtime: RelayRuntime<string>,
+  token: string,
+  connections: Set<InProcessConnection>,
+): MessageTransport {
+  const clientId = randomUUID() as ClientId;
+  const listeners = new Set<(envelope: RelayEnvelope) => void>();
+  const deliver = (envelope: RelayEnvelope): void => {
+    for (const listener of listeners) listener(envelope);
+  };
+  connections.add({ clientId, deliver });
+  const sink: RelayResponseSink = {
+    send: async (id, envelope) => {
+      if (id === clientId) deliver(envelope);
+    },
+  };
+  return {
+    async send(envelope) {
+      const inbound: AuthenticatedInboundEnvelope<string> = { clientId, credential: token, envelope };
+      queueMicrotask(() => {
+        void runtime.handle(inbound, sink);
+      });
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+export interface BenchDb {
+  readonly todos: {
+    readonly _weft_row_uid: string;
+    readonly _weft_liveness_state: string;
+    readonly title: string;
+    readonly notes: string;
+    readonly done: number;
+    readonly rank: string;
+    readonly due_at: number | null;
+    readonly auto_delete_days: number | null;
+  };
+}
+
+export function todosQuery(): ReactiveSqlQuery {
+  return reactiveSqlQuery({
+    tableName: TODOS as TableName,
+    query: compileOnlyKysely<BenchDb>().selectFrom("todos").select("_weft_row_uid").orderBy("rank"),
+  });
+}
+
+export type EnvelopeExchange = (envelope: ClientEnvelope) => Promise<RelayEnvelope>;
+
+export function httpExchange(url: string, token: string): EnvelopeExchange {
+  const transport = new HttpTransport({ url, token });
+  return (envelope) => transport.request(envelope);
+}
+
+export interface SocketExchange {
+  readonly exchange: EnvelopeExchange;
+  close(): void;
+}
+
+export async function socketExchange(url: string, token: string): Promise<SocketExchange> {
+  let raw: WebSocketLike | undefined;
+  const socket = new SocketTransport({
+    url,
+    token,
+    WebSocket: (target, protocols) => {
+      raw = new WebSocket(target, [...protocols]);
+      return raw;
+    },
+  });
+  const pending = new Map<string, (envelope: RelayEnvelope) => void>();
+  socket.subscribe((envelope) => {
+    if (envelope.kind === "advance_envelope") return;
+    const settle = pending.get(String(envelope.requestId));
+    if (settle === undefined) return;
+    pending.delete(String(envelope.requestId));
+    settle(envelope);
+  });
+  await socket.connect();
+  return {
+    exchange: async (envelope) => {
+      const answered = new Promise<RelayEnvelope>((resolve) => {
+        pending.set(String(envelope.requestId), resolve);
+      });
+      await socket.send(envelope);
+      return answered;
+    },
+    close: () => raw?.close(),
+  };
+}
+
+export function inProcessExchange(runtime: RelayRuntime<string>, token: string): EnvelopeExchange {
+  return async (envelope) => {
+    const clientId = randomUUID() as ClientId;
+    const received: RelayEnvelope[] = [];
+    const sink: RelayResponseSink = {
+      send: async (id, sent) => {
+        if (id === clientId) received.push(sent);
+      },
+    };
+    await runtime.handle({ clientId, credential: token, envelope }, sink);
+    const reply = received[0];
+    if (reply === undefined) throw new Error("the in-process relay answered nothing");
+    return reply;
+  };
+}
+
+export function handshakeEnvelope(scopeId: string = SCOPE): ClientEnvelope {
+  return {
+    kind: "handshake_envelope",
+    requestId: randomUUID() as RequestId,
+    body: {
+      kind: "handshake",
+      scopeId: scopeId as ScopeId,
+      installationId: randomUUID() as InstallationId,
+      schemaVersion: DESCRIPTOR.schemaVersion,
+      schemaHash: DESCRIPTOR.schemaHash,
+      cursorEpoch: null,
+      lastRelaySeq: null,
+      acquireWriterFence: false,
+      writer: null,
+      retiredWriter: null,
+    },
+  };
+}
+
+export async function handshake(exchange: EnvelopeExchange, scopeId: string = SCOPE): Promise<HandshakeResponse> {
+  const reply = await exchange(handshakeEnvelope(scopeId));
+  if (reply.kind !== "handshake_envelope") throw new Error("the relay answered a handshake with something else");
+  return reply.body;
+}
+
+type SessionBody = Extract<ClientEnvelope, { readonly kind: "session_envelope" }>["body"];
+
+export interface RawSession {
+  readonly epoch: Epoch;
+  readonly schemaGeneration: SchemaGeneration;
+  readonly relaySeq: RelaySeq;
+  pull(fromSeq: number): Promise<PullResponse>;
+  snapshot(): Promise<SnapshotResponse>;
+}
+
+export async function openRawSession(exchange: EnvelopeExchange, scopeId: string = SCOPE): Promise<RawSession> {
+  const response = await handshake(exchange, scopeId);
+  if (response.disposition !== "normal") {
+    throw new Error(`the relay refused a raw handshake: ${response.disposition}`);
+  }
+  const ask = (body: SessionBody): Promise<RelayEnvelope> =>
+    exchange({
+      kind: "session_envelope",
+      scopeId: scopeId as ScopeId,
+      sessionId: response.sessionId,
+      requestId: randomUUID() as RequestId,
+      body,
+    });
+  return {
+    epoch: response.epoch,
+    schemaGeneration: response.schemaGeneration,
+    relaySeq: response.relaySeq,
+    pull: async (fromSeq) => {
+      const reply = await ask({
+        kind: "pull",
+        epoch: response.epoch,
+        schemaGeneration: response.schemaGeneration,
+        fromSeq: fromSeq as RelaySeq,
+      });
+      if (reply.kind !== "session_envelope" || reply.body.kind !== "pull") {
+        throw new Error("the relay answered a pull with something else");
+      }
+      if (reply.body.refusal !== null) throw new Error(`the relay refused a pull: ${reply.body.refusal}`);
+      return reply.body;
+    },
+    snapshot: async () => {
+      const reply = await ask({
+        kind: "snapshot",
+        epoch: response.epoch,
+        schemaGeneration: response.schemaGeneration,
+      });
+      if (reply.kind !== "session_envelope" || reply.body.kind !== "snapshot") {
+        throw new Error("the relay answered a snapshot with something else");
+      }
+      return reply.body;
+    },
   };
 }

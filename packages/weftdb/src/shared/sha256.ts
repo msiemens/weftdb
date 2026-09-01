@@ -1,9 +1,6 @@
 /**
- * SHA-256, computed synchronously.
- *
- * `stableHash` runs inside the relay's `validateTxn`, which is synchronous, and the snapshot digest
- * inside `contentAddressSnapshot`, which is too. The Web Crypto API answers a digest with a promise
- * and has no synchronous form, so it cannot be called from either.
+ * Synchronous SHA-256 for authoring paths that cannot await `crypto.subtle.digest`
+ * (`digest`/`attemptHash` and schema-hash computation).
  */
 
 const K = new Uint32Array([
@@ -18,12 +15,16 @@ const K = new Uint32Array([
 ]);
 
 export function sha256Hex(input: string): string {
-  const blocks = paddedBlocks(new TextEncoder().encode(input));
+  return sha256HexBytes(new TextEncoder().encode(input));
+}
+
+/**
+ * SHA-256 of raw bytes, as hex. Hashes `CanonicalBytes` directly (§4.8 exact-base
+ * / `attemptHash`) so the digest does not round-trip through a string.
+ */
+export function sha256HexBytes(input: Uint8Array): string {
+  const blocks = paddedBlocks(input);
   const schedule = new Uint32Array(64);
-  // The eight words of state are locals rather than array elements, because reading state out
-  // of an array costs more per block than the compression does, and destructuring it would cost
-  // more still by building an iterator. This loop runs once per 64 bytes of everything the
-  // protocol hashes.
   let hash0 = 0x6a09e667;
   let hash1 = 0xbb67ae85;
   let hash2 = 0x3c6ef372;
@@ -59,8 +60,6 @@ export function sha256Hex(input: string): string {
     let g = hash6;
     let h = hash7;
     for (let index = 0; index < 64; index += 1) {
-      // Rotations are written out rather than called, because the compression function is the
-      // whole cost of a hash, and each round has six of them.
       const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       const choice = (e & f) ^ (~e & g);
       const temp1 = (h + s1 + choice + (K[index] ?? 0) + (schedule[index] ?? 0)) >>> 0;
@@ -90,11 +89,12 @@ export function sha256Hex(input: string): string {
   return word(hash0) + word(hash1) + word(hash2) + word(hash3) + word(hash4) + word(hash5) + word(hash6) + word(hash7);
 }
 
+/** 32-bit integer as 8-character zero-padded hex. */
 function word(value: number): string {
   return value.toString(16).padStart(8, "0");
 }
 
-/** The message, a 1 bit, zeroes, and the bit length as a big-endian 64-bit integer. */
+/** SHA-256 padding: a `1` bit, zero bits, then the 64-bit message length. */
 function paddedBlocks(message: Uint8Array): Uint8Array {
   const length = message.length;
   const padded = new Uint8Array((Math.floor((length + 8) / 64) + 1) * 64);

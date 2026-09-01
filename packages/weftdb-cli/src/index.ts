@@ -1,327 +1,202 @@
 #!/usr/bin/env node
+/**
+ * `weft` CLI: generate artifacts, lint additive evolution, and convert snapshots.
+ *
+ * `weft.lock.json` records the schema last generated so `doctor` can lint
+ * against it and `generate` can refuse a non-additive change before writing.
+ * §7.5 makes a released `(version, hash)` pair protocol history once artifacts
+ * ship. There is no `set-schema-hash`: a selection is established by handshake
+ * (§3.6), and writing one without registering the pair would reopen §7.5.
+ */
+import { realpathSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { generateArtifacts, generateServerDdl } from "weftdb/codegen";
-import { MERGE_STRATEGIES, type MergeStrategy } from "weftdb/core";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { generateClientDdl, lintAdditiveEvolution, type SchemaEvolutionIssue } from "weftdb/codegen";
+import { generate } from "weftdb/codegen/generate";
+import { schemaHash, type SchemaDefinition } from "weftdb/codegen/dsl";
+import { generateRelayDdl } from "weftdb/relay/persistence/ddl";
+
+const LOCK_FILE = "weft.lock.json";
+const MERGE_MODES = ["lww", "diff3", "immutable"] as const;
+const FIELD_TYPES = ["string", "number", "boolean", "json", "date", "enum"] as const;
+
+const USAGE = `usage: weft <command> [options]
+
+  generate   --schema <file> [--out <dir>]      write client artifacts, refresh ${LOCK_FILE}
+  doctor     [--schema <file>] [--out <dir>]    validate, and check evolution against ${LOCK_FILE}
+  hash       --schema <file> [--out <file>]     print the schema hash
+  client-ddl --schema <file> [--out <file>]     print the client DDL
+  server-ddl [--out <file>]                     print the relay DDL
+  serve      [...]                              run the relay
+  export     --db <file> --scope <id> [--out <file>]   scope state -> snapshot NDJSON
+  rehydrate  --snapshot <file> [--out <file>]   snapshot NDJSON -> INSERTs (reporting database)
+`;
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const [command, ...args] = argv;
-  if (command === "server-ddl") {
-    process.stdout.write(generateServerDdl());
-    return;
-  }
-  if (command === "hash") {
-    const loaded = await loadSchema(requiredArg(args, "--schema"));
-    if (!loaded.ok) return fail(command, loaded.errors);
-    const outPath = args.includes("--out") ? requiredArg(args, "--out") : undefined;
-    const artifacts = generateArtifacts(loaded.schema);
-    if (outPath) await writeOutput(outPath, `${artifacts.schemaHash}\n`);
-    else process.stdout.write(`${artifacts.schemaHash}\n`);
-    return;
-  }
-  if (command === "generate") {
-    const schemaPath = requiredArg(args, "--schema");
-    const outDir = args.includes("--out") ? requiredArg(args, "--out") : "weft-generated";
-    const loaded = await loadSchema(schemaPath);
-    if (!loaded.ok) return fail(command, loaded.errors);
-    for (const [name, contents] of artifactFiles(loaded.schema)) {
-      await writeOutput(resolve(outDir, name), contents);
-      process.stdout.write(`weft generate: ${resolve(outDir, name)}\n`);
-    }
-    return;
-  }
-  if (command === "serve") {
-    // Imported lazily, for the same reason the SQLite executor is, because `weft generate` runs
-    // in build steps that will never listen on a port and should not pay for the server's socket
-    // stack and SQLite binding to find that out.
-    const { main: serve } = await import("weftdb/server/serve");
-    await serve(process.env, args);
-    return;
-  }
-  if (command === "doctor") {
-    const result = await doctorUserProject(args);
-    for (const line of result.messages) process.stdout.write(`${line}\n`);
-    process.exitCode = result.ok ? 0 : 1;
-    return;
-  }
-  if (command === "rehydrate") {
-    const snapshotPath = requiredArg(args, "--snapshot");
-    const outPath = args.includes("--out") ? requiredArg(args, "--out") : undefined;
-    const sql = rehydrateSnapshotNdjson(await readFile(snapshotPath, "utf8"));
-    if (outPath) await writeOutput(outPath, sql);
-    else process.stdout.write(sql);
-    return;
-  }
-  if (command === "set-schema-hash") {
-    const sql = setSchemaHashSql({
-      scopeId: requiredArg(args, "--scope"),
-      schemaHash: requiredArg(args, "--hash"),
-      schemaVersion: Number(requiredArg(args, "--version")),
-    });
-    const outPath = args.includes("--out") ? requiredArg(args, "--out") : undefined;
-    if (outPath) await writeOutput(outPath, sql);
-    else process.stdout.write(sql);
-    return;
-  }
-  process.stderr.write(
-    "usage: weft <serve|hash|generate|server-ddl|doctor|rehydrate|set-schema-hash> [--schema schema.ts] [--out path]\n",
-  );
-  process.exitCode = 1;
-}
-
-function fail(command: string, errors: readonly string[]): void {
-  for (const error of errors) process.stderr.write(`weft ${command}: ${error}\n`);
-  process.exitCode = 1;
-}
-
-/** The generated artifact set, as the files `weft generate` writes for it. */
-export function artifactFiles(schema: import("weftdb/schema").SchemaDefinition): ReadonlyMap<string, string> {
-  const artifacts = generateArtifacts(schema);
-  const banner = `-- weft schema ${schema.schemaVersion} ${artifacts.schemaHash}\n`;
-  return new Map([
-    ["client.sql", `${banner}${artifacts.clientDdl}`],
-    ["server.sql", `${banner}${generateServerDdl()}`],
-    ["database.d.ts", artifacts.databaseDts],
-    ["mutators.ts", artifacts.mutatorsTs],
-    ["bindings.ts", artifacts.bindingsTs],
-    ["relationships.ts", artifacts.relationshipsTs],
-    ["nested-mappers.ts", artifacts.nestedMappersTs],
-    ["schema-hash.txt", `${artifacts.schemaHash}\n`],
-  ]);
-}
-
-export type LoadedSchema =
-  | { readonly ok: true; readonly schema: import("weftdb/schema").SchemaDefinition }
-  | { readonly ok: false; readonly errors: readonly string[] };
-
-/**
- * The schema DSL is TypeScript, so a `.ts`/`.js` schema is imported and its exported
- * `SchemaDefinition` taken directly from the module. A `.json` file is still accepted for
- * pipelines that would rather not execute project code.
- */
-export async function loadSchema(path: string): Promise<LoadedSchema> {
-  const resolved = resolve(path);
-  if (!(await exists(resolved))) return { ok: false, errors: [`schema file not found: ${path}`] };
   try {
-    const value = resolved.endsWith(".json")
-      ? (JSON.parse(await readFile(resolved, "utf8")) as unknown)
-      : await importSchemaModule(resolved);
-    return validateSchemaJson(value);
-  } catch (error) {
-    return { ok: false, errors: [`could not load ${path}: ${error instanceof Error ? error.message : String(error)}`] };
-  }
-}
-
-async function importSchemaModule(resolved: string): Promise<unknown> {
-  const module = (await import(pathToFileURL(resolved).href)) as Readonly<Record<string, unknown>>;
-  const named = module["schema"] ?? module["default"];
-  return named ?? Object.values(module).find(isSchemaLike);
-}
-
-function isSchemaLike(value: unknown): boolean {
-  return isRecord(value) && isRecord(value["collections"]) && typeof value["schemaVersion"] === "number";
-}
-
-export interface DoctorResult {
-  readonly ok: boolean;
-  readonly messages: readonly string[];
-}
-
-export interface SetSchemaHashInput {
-  readonly scopeId: string;
-  readonly schemaHash: string;
-  readonly schemaVersion: number;
-}
-
-export function setSchemaHashSql(input: SetSchemaHashInput): string {
-  if (!Number.isInteger(input.schemaVersion) || input.schemaVersion < 1)
-    throw new Error("schema version must be a positive integer");
-  return `INSERT INTO scope_state (scope_id, server_seq, tombstone_floor_seq, schema_hash, schema_version)
-VALUES (${sqlLiteral(input.scopeId)}, 0, 0, ${sqlLiteral(input.schemaHash)}, ${input.schemaVersion})
-ON CONFLICT(scope_id) DO UPDATE SET
-  schema_hash = excluded.schema_hash,
-  schema_version = excluded.schema_version;
-`;
-}
-
-export function rehydrateSnapshotNdjson(input: string): string {
-  const rows = new Map<string, Map<string, unknown>>();
-  // A snapshot holds every field of every row it names, tombstoned ones included, because a delete
-  // leaves the values in place for a restore (§5.9). Liveness is the row record's register and
-  // nothing in a field record carries it, so a rehydrate that read only the field stream would
-  // insert the retained fields of every deleted row as live data.
-  const tombstoned = new Set<string>();
-  for (const line of input.split("\n")) {
-    if (line.trim().length === 0) continue;
-    const parsed = JSON.parse(line) as unknown;
-    if (!isRecord(parsed) || !isRecord(parsed["record"])) continue;
-    const record = parsed["record"];
-    if (parsed["type"] === "row") {
-      if (record["deletedHlc"] != null)
-        tombstoned.add(`${requiredRecordString(record, "tableName")}\0${requiredRecordString(record, "rowId")}`);
-      continue;
+    switch (command) {
+      case "server-ddl":
+        return await emit(args, generateRelayDdl());
+      case "serve": {
+        // Lazy: pulls the server and its SQLite binding.
+        const { main: serve } = await import("weftdb/relay/http/serve");
+        return await serve(process.env, args);
+      }
+      case "hash":
+        return await emit(args, `${String(schemaHash(await mustLoadSchema(args)))}\n`);
+      case "client-ddl":
+        return await emit(args, generateClientDdl(await mustLoadSchema(args)));
+      case "generate":
+        return await runGenerate(args);
+      case "doctor":
+        return await runDoctor(args);
+      case "export":
+        return await emit(args, await exportSnapshotNdjson(requiredArg(args, "--db"), requiredArg(args, "--scope")));
+      case "rehydrate":
+        return await emit(args, rehydrateSnapshotNdjson(await readFile(requiredArg(args, "--snapshot"), "utf8")));
+      default:
+        process.stderr.write(USAGE);
+        process.exitCode = 1;
+        return;
     }
-    if (parsed["type"] !== "field") continue;
-    const tableName = requiredRecordString(record, "tableName");
-    const rowId = requiredRecordString(record, "rowId");
-    const field = requiredRecordString(record, "field");
-    const key = `${tableName}\0${rowId}`;
-    const row = rows.get(key) ?? new Map<string, unknown>();
-    row.set("id", rowId);
-    row.set(field, record["value"] ?? null);
-    rows.set(key, row);
+  } catch (error) {
+    process.stderr.write(`weft ${command ?? ""}: ${message(error)}\n`);
+    process.exitCode = 1;
   }
+}
 
-  const statements: string[] = ["-- rehydrated from weft snapshot"];
-  const live = [...rows.entries()].filter(([key]) => !tombstoned.has(key));
-  const rowsByTable = Map.groupBy(live, ([key]) => key.split("\0")[0] ?? "");
-  for (const [tableName, entries] of rowsByTable) {
-    if (tableName.length === 0) continue;
-    for (const [, row] of entries) {
-      const columns = [...row.keys()].sort();
-      statements.push(
-        `INSERT INTO ${quoteIdent(tableName)} (${columns.map(quoteIdent).join(", ")}) VALUES (${columns.map((column) => sqlLiteral(row.get(column))).join(", ")});`,
+// ===========================================================================
+// generate
+// ===========================================================================
+
+async function runGenerate(args: readonly string[]): Promise<void> {
+  const schemaPath = requiredArg(args, "--schema");
+  const outDir = optionalArg(args, "--out") ?? "weft-generated";
+  const schema = await mustLoadSchema(args);
+
+  // Refuse before writing: §7.5 makes a released artifact shape protocol history.
+  const previous = await readLock(outDir);
+  if (previous !== null) {
+    const issues = lintAdditiveEvolution(previous, schema);
+    if (issues.length > 0) {
+      throw new Error(
+        `schema evolution is not additive; nothing written\n${formatIssues(issues)}\n` +
+          `  (${LOCK_FILE} records the schema these artifacts were last generated from)`,
       );
     }
   }
-  return `${statements.join("\n")}\n`;
+
+  const files = generate(schema, {
+    clientModule: "weftdb/client",
+    queryModule: "weftdb/client/query",
+    runtimeModule: "weftdb/schema",
+    // Import path is relative to the output directory, where the binding lives.
+    schemaModule: optionalArg(args, "--schema-module") ?? relativeSchemaModule(outDir, schemaPath),
+  });
+  for (const [name, contents] of Object.entries(files)) {
+    await write(resolve(outDir, name), contents);
+  }
+  await write(
+    resolve(outDir, "client.sql"),
+    `-- weft schema ${String(schema.schemaVersion)} ${String(schemaHash(schema))}\n${generateClientDdl(schema)}`,
+  );
+  await write(resolve(outDir, LOCK_FILE), `${JSON.stringify(schema, null, 2)}\n`);
 }
 
-export async function doctorUserProject(args: readonly string[]): Promise<DoctorResult> {
-  const schemaPath = args.includes("--schema") ? requiredArg([...args], "--schema") : await findDefaultSchema();
-  const messages: string[] = [];
-  if (schemaPath === undefined) {
-    return {
-      ok: false,
-      messages: ["weft doctor: no schema file found", "weft doctor: pass --schema schema.ts or create weft.schema.ts"],
-    };
-  }
-
-  const loaded = await loadSchema(schemaPath);
-  if (!loaded.ok) {
-    return { ok: false, messages: loaded.errors.map((error) => `weft doctor: ${error}`) };
-  }
-  const validation = loaded;
-
-  const artifacts = generateArtifacts(validation.schema);
-  messages.push(`weft doctor: schema ${schemaPath}`);
-  messages.push(`weft doctor: schema version ${validation.schema.schemaVersion}`);
-  messages.push(`weft doctor: schema hash ${artifacts.schemaHash}`);
-  messages.push(`weft doctor: collections ${Object.keys(validation.schema.collections).length}`);
-  messages.push(`weft doctor: client DDL ${artifacts.clientDdl.length} bytes`);
-  messages.push(`weft doctor: server DDL ${generateServerDdl().length} bytes`);
-  for (const warning of validateRelationshipReferences(validation.schema)) {
-    messages.push(`weft doctor: warning: ${warning}`);
-  }
-  messages.push("weft doctor: ok");
-  return { ok: true, messages };
+async function write(path: string, contents: string): Promise<void> {
+  await writeOutput(path, contents);
+  process.stdout.write(`weft generate: ${path}\n`);
 }
 
-type SchemaJsonValidation =
-  | { readonly ok: true; readonly schema: import("weftdb/schema").SchemaDefinition }
-  | { readonly ok: false; readonly errors: readonly string[] };
-
-function validateSchemaJson(value: unknown): SchemaJsonValidation {
-  const errors: string[] = [];
-  if (!isRecord(value)) return { ok: false, errors: ["schema must be an object"] };
-  const schemaVersion = value["schemaVersion"];
-  const collections = value["collections"];
-  if (!Number.isInteger(schemaVersion) || Number(schemaVersion) < 1)
-    errors.push("schemaVersion must be a positive integer");
-  if (!isRecord(collections)) errors.push("collections must be an object");
-  if (errors.length > 0 || !isRecord(collections) || !Number.isInteger(schemaVersion)) return { ok: false, errors };
-
-  for (const [collectionName, collection] of Object.entries(collections)) {
-    if (!isRecord(collection)) {
-      errors.push(`${collectionName} must be a collection object`);
-      continue;
-    }
-    if (collection["kind"] !== "collection" && collection["kind"] !== "eventLog") {
-      errors.push(`${collectionName}.kind must be collection or eventLog`);
-    }
-    const fields = collection["fields"];
-    if (!isRecord(fields)) {
-      errors.push(`${collectionName}.fields must be an object`);
-      continue;
-    }
-    for (const [fieldName, field] of Object.entries(fields)) {
-      if (fieldName.startsWith("_weft_")) errors.push(`${collectionName}.${fieldName} uses reserved _weft_ prefix`);
-      if (!isRecord(field)) {
-        errors.push(`${collectionName}.${fieldName} must be a field object`);
-        continue;
-      }
-      if (!["string", "number", "boolean", "json", "date", "enum"].includes(String(field["type"]))) {
-        errors.push(`${collectionName}.${fieldName}.type is invalid`);
-      }
-      if (!MERGE_STRATEGIES.includes(String(field["merge"]) as MergeStrategy)) {
-        errors.push(`${collectionName}.${fieldName}.merge is invalid`);
-      }
-      if (typeof field["nullable"] !== "boolean")
-        errors.push(`${collectionName}.${fieldName}.nullable must be boolean`);
-      // An enum is worth exactly its values, because they decide the row type, the mutator's
-      // argument type, and the column's `CHECK`. A field declared `enum` without them is a
-      // `string` the generator would go on to describe as a union of nothing.
-      if (field["type"] === "enum") {
-        const values = field["values"];
-        if (!Array.isArray(values) || values.length === 0 || values.some((value) => typeof value !== "string")) {
-          errors.push(`${collectionName}.${fieldName}.values must be a non-empty array of strings`);
-        } else if (new Set(values as readonly string[]).size !== values.length) {
-          errors.push(`${collectionName}.${fieldName}.values repeat`);
-        }
-      } else if (field["values"] !== undefined) {
-        errors.push(`${collectionName}.${fieldName}.values is only valid on an enum field`);
-      }
-      // A declared TypeScript type matters only where the generator would otherwise write
-      // `unknown`, and because it is written verbatim into an import and a type position, a
-      // shape the schema DSL would have refused has to be refused here too.
-      const jsonType = field["jsonType"];
-      if (jsonType !== undefined) {
-        if (field["type"] !== "json") {
-          errors.push(`${collectionName}.${fieldName}.jsonType is only valid on a json field`);
-        } else if (!isRecord(jsonType) || typeof jsonType["as"] !== "string" || jsonType["as"].trim().length === 0) {
-          errors.push(`${collectionName}.${fieldName}.jsonType.as must be a non-empty string`);
-        } else if (jsonType["from"] !== undefined && typeof jsonType["from"] !== "string") {
-          errors.push(`${collectionName}.${fieldName}.jsonType.from must be a string`);
-        }
-      }
-    }
-    // The framework owns `id`, `scope_id`, and `created`, because the server refuses a write to
-    // any of them, the client fills them in, and the generated table keys on `(scope_id, id)`. A
-    // JSON schema that leaves them out describes a table the rest of the system does not
-    // implement, and generation would go on to emit a primary key over columns that are not
-    // there.
-    for (const base of ["id", "scope_id", "created"]) {
-      if (!(base in fields))
-        errors.push(`${collectionName}.${base} is missing; every collection carries id, scope_id and created`);
-    }
+async function readLock(outDir: string): Promise<SchemaDefinition | null> {
+  const path = resolve(outDir, LOCK_FILE);
+  if (!(await exists(path))) return null;
+  const validated = validateSchema(JSON.parse(await readFile(path, "utf8")) as unknown);
+  if (!validated.ok) {
+    throw new Error(`${LOCK_FILE} is not a valid schema:\n  ${validated.errors.join("\n  ")}`);
   }
-
-  return errors.length === 0
-    ? { ok: true, schema: value as unknown as import("weftdb/schema").SchemaDefinition }
-    : { ok: false, errors };
+  return validated.schema;
 }
 
 /**
- * `defineSchema` throws on all three of these before a schema can be built, but `loadSchema` also
- * accepts a `.json` file for pipelines that would rather not execute project code, and that value
- * never passes through the DSL. It is cast to a `SchemaDefinition` after `validateSchemaJson`, so
- * this function is the only thing standing between such a schema and a generated join that
- * matches no row. For a `.ts` schema it repeats a check the DSL has already made; for a `.json`
- * one it is the whole check, field names included.
+ * Schema import path relative to the generated output directory.
+ *
+ * The extension is kept, because NodeNext resolution requires one and a
+ * bundler accepts it either way.
  */
-function validateRelationshipReferences(schema: import("weftdb/schema").SchemaDefinition): readonly string[] {
+function relativeSchemaModule(outDir: string, schemaPath: string): string {
+  const from = resolve(outDir)
+    .split("/")
+    .filter((part) => part.length > 0);
+  const to = resolve(schemaPath)
+    .split("/")
+    .filter((part) => part.length > 0);
+  let shared = 0;
+  while (shared < from.length && shared < to.length && from[shared] === to[shared]) shared += 1;
+  const up = Array.from({ length: from.length - shared }, () => "..");
+  const joined = [...up, ...to.slice(shared)].join("/");
+  return joined.startsWith(".") ? joined : `./${joined}`;
+}
+
+// ===========================================================================
+// doctor
+// ===========================================================================
+
+async function runDoctor(args: readonly string[]): Promise<void> {
+  const schemaPath = optionalArg(args, "--schema") ?? (await findDefaultSchema());
+  if (schemaPath === undefined) {
+    process.stderr.write("weft doctor: no schema found; pass --schema or create weft.schema.ts\n");
+    process.exitCode = 1;
+    return;
+  }
+  const schema = await loadSchemaOrThrow(schemaPath);
+  const say = (line: string): void => void process.stdout.write(`weft doctor: ${line}\n`);
+
+  say(`schema ${schemaPath}`);
+  say(`version ${String(schema.schemaVersion)}`);
+  say(`hash ${String(schemaHash(schema))}`);
+  say(`collections ${String(Object.keys(schema.collections).length)}`);
+
+  // A non-nullable field added now is §2.10-absent on existing rows; without a
+  // read default the generated decoder throws at render time, not at generate.
+  const outDir = optionalArg(args, "--out") ?? "weft-generated";
+  const previous = await readLock(outDir);
+  if (previous === null) {
+    say(`no ${LOCK_FILE} in ${outDir}; evolution not checked (run generate first)`);
+  } else {
+    const issues = lintAdditiveEvolution(previous, schema);
+    if (issues.length > 0) {
+      process.stderr.write(`weft doctor: schema evolution is not additive\n${formatIssues(issues)}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    say(`evolution from ${LOCK_FILE} is additive`);
+  }
+
+  for (const warning of relationshipWarnings(schema)) say(`warning: ${warning}`);
+  say("ok");
+}
+
+function formatIssues(issues: readonly SchemaEvolutionIssue[]): string {
+  return issues.map((issue) => `  ${issue.path}: ${issue.message} [${issue.code}]`).join("\n");
+}
+
+/** Structural relationship checks for `.json` schemas that bypass the DSL types. */
+function relationshipWarnings(schema: SchemaDefinition): readonly string[] {
   const warnings: string[] = [];
-  for (const [collectionName, collection] of Object.entries(schema.collections)) {
+  for (const [name, collection] of Object.entries(schema.collections)) {
     for (const [relationshipName, relationship] of Object.entries(collection.relationships ?? {})) {
-      const path = `${collectionName}.${relationshipName}`;
+      const path = `${name}.${relationshipName}`;
       const target = schema.collections[relationship.table];
       if (target === undefined) {
         warnings.push(`${path} references missing table ${relationship.table}`);
         continue;
       }
       if (!Object.hasOwn(collection.fields, relationship.localField)) {
-        warnings.push(`${path} references missing field ${collectionName}.${relationship.localField}`);
+        warnings.push(`${path} references missing field ${name}.${relationship.localField}`);
       }
       if (!Object.hasOwn(target.fields, relationship.foreignField)) {
         warnings.push(`${path} references missing field ${relationship.table}.${relationship.foreignField}`);
@@ -331,8 +206,219 @@ function validateRelationshipReferences(schema: import("weftdb/schema").SchemaDe
   return warnings;
 }
 
+// ===========================================================================
+// Loading and validating a schema
+// ===========================================================================
+
+export type LoadedSchema =
+  { readonly ok: true; readonly schema: SchemaDefinition } | { readonly ok: false; readonly errors: readonly string[] };
+
+export async function loadSchema(path: string): Promise<LoadedSchema> {
+  const resolved = resolve(path);
+  if (!(await exists(resolved))) return { ok: false, errors: [`schema file not found: ${path}`] };
+  try {
+    const value = resolved.endsWith(".json")
+      ? (JSON.parse(await readFile(resolved, "utf8")) as unknown)
+      : await importSchemaModule(resolved);
+    return validateSchema(value);
+  } catch (error) {
+    return { ok: false, errors: [`could not load ${path}: ${message(error)}`] };
+  }
+}
+
+async function importSchemaModule(resolved: string): Promise<unknown> {
+  const module = (await import(pathToFileURL(resolved).href)) as Readonly<Record<string, unknown>>;
+  return module["schema"] ?? module["default"] ?? Object.values(module).find(isSchemaLike);
+}
+
+function isSchemaLike(value: unknown): boolean {
+  return isRecord(value) && isRecord(value["collections"]) && typeof value["schemaVersion"] === "number";
+}
+
+/**
+ * Structural checks a `.json` schema never got from the DSL: field types,
+ * merge modes, enum values, `jsonType`, and the reserved `_weft_` prefix.
+ * No base fields are required; a collection may declare only what it uses.
+ */
+export function validateSchema(value: unknown): LoadedSchema {
+  const errors: string[] = [];
+  if (!isRecord(value)) return { ok: false, errors: ["schema must be an object"] };
+  if (!Number.isInteger(value["schemaVersion"]) || Number(value["schemaVersion"]) < 1) {
+    errors.push("schemaVersion must be a positive integer");
+  }
+  const collections = value["collections"];
+  if (!isRecord(collections)) return { ok: false, errors: [...errors, "collections must be an object"] };
+
+  for (const [name, collection] of Object.entries(collections)) {
+    if (!isRecord(collection)) {
+      errors.push(`${name} must be a collection object`);
+      continue;
+    }
+    const fields = collection["fields"];
+    if (!isRecord(fields)) {
+      errors.push(`${name}.fields must be an object`);
+      continue;
+    }
+    if (Object.keys(fields).length === 0) errors.push(`${name} declares no fields`);
+    for (const [fieldName, field] of Object.entries(fields)) {
+      errors.push(...fieldErrors(`${name}.${fieldName}`, fieldName, field));
+    }
+  }
+  return errors.length === 0 ? { ok: true, schema: value as unknown as SchemaDefinition } : { ok: false, errors };
+}
+
+function fieldErrors(path: string, fieldName: string, field: unknown): readonly string[] {
+  const errors: string[] = [];
+  if (fieldName.startsWith("_weft_")) errors.push(`${path} uses the reserved _weft_ prefix`);
+  if (!isRecord(field)) return [...errors, `${path} must be a field object`];
+
+  const type = String(field["type"]);
+  if (!FIELD_TYPES.includes(type as (typeof FIELD_TYPES)[number])) {
+    errors.push(`${path}.type must be one of ${FIELD_TYPES.join(", ")}`);
+  }
+  const merge = field["merge"];
+  if (merge !== undefined && !MERGE_MODES.includes(merge as (typeof MERGE_MODES)[number])) {
+    errors.push(`${path}.merge must be one of ${MERGE_MODES.join(", ")}`);
+  }
+  if (field["nullable"] !== undefined && typeof field["nullable"] !== "boolean") {
+    errors.push(`${path}.nullable must be a boolean`);
+  }
+
+  const values = field["values"];
+  if (values !== undefined) {
+    if (!Array.isArray(values) || values.length === 0 || values.some((v) => typeof v !== "string")) {
+      errors.push(`${path}.values must be a non-empty array of strings`);
+    } else if (new Set(values as readonly string[]).size !== values.length) {
+      errors.push(`${path}.values contains duplicates`);
+    }
+  }
+
+  const jsonType = field["jsonType"];
+  if (jsonType !== undefined) {
+    if (type !== "json") errors.push(`${path}.jsonType is only valid on a json field`);
+    else if (!isRecord(jsonType) || typeof jsonType["as"] !== "string" || jsonType["as"].trim().length === 0) {
+      errors.push(`${path}.jsonType.as must be a non-empty string`);
+    }
+  }
+  return errors;
+}
+
+async function mustLoadSchema(args: readonly string[]): Promise<SchemaDefinition> {
+  return loadSchemaOrThrow(requiredArg(args, "--schema"));
+}
+
+async function loadSchemaOrThrow(path: string): Promise<SchemaDefinition> {
+  const loaded = await loadSchema(path);
+  if (!loaded.ok) throw new Error(loaded.errors.join("\n  "));
+  return loaded.schema;
+}
+
+// ===========================================================================
+// export
+// ===========================================================================
+
+/**
+ * A scope's authoritative state as snapshot NDJSON for `rehydrate`.
+ * Uses `relaySnapshot` so the export matches what §5.13 would serve a client.
+ */
+export async function exportSnapshotNdjson(databasePath: string, scopeId: string): Promise<string> {
+  const [{ openSqliteExecutor }, { loadRelayState }, { relaySnapshot }] = await Promise.all([
+    import("weftdb/relay/storage/node-sqlite"),
+    import("weftdb/relay/persistence/sqlite"),
+    import("weftdb/core/relay/core"),
+  ]);
+  const raw = openSqliteExecutor(databasePath);
+  try {
+    const state = loadRelayState(raw);
+    const scope = Object.values(state.scopes).find((s) => String(s.scopeId) === scopeId);
+    if (scope === undefined) throw new Error(`scope ${scopeId} is not in ${databasePath}`);
+    const snapshot = relaySnapshot(state, scope);
+    const lines = [
+      ...snapshot.rows.map((record) => JSON.stringify({ type: "row", record })),
+      ...snapshot.fields.map((record) => JSON.stringify({ type: "field", record })),
+    ];
+    return `${lines.join("\n")}\n`;
+  } finally {
+    raw.close();
+  }
+}
+
+// ===========================================================================
+// rehydrate
+// ===========================================================================
+
+/**
+ * Snapshot NDJSON to INSERTs for a reporting database. Loading this into
+ * the relay or a client would invent rows the protocol does not consider
+ * to exist, because §7.1 keeps the relay schema-blind and a client row is
+ * keyed on `_weft_row_uid` (§2.6) with `_weft_*` shadow columns.
+ * `_weft_row_uid` and visible liveness are emitted so the projection is
+ * addressable; it cannot reconstruct a protocol database.
+ */
+export function rehydrateSnapshotNdjson(input: string): string {
+  /** Nested so no key separator can collide. */
+  const byTable = new Map<string, Map<string, Map<string, unknown>>>();
+  const deleted = new Map<string, Set<string>>();
+  const rowsOf = (table: string): Map<string, Map<string, unknown>> => {
+    const existing = byTable.get(table);
+    if (existing !== undefined) return existing;
+    const created = new Map<string, Map<string, unknown>>();
+    byTable.set(table, created);
+    return created;
+  };
+
+  for (const line of input.split("\n")) {
+    if (line.trim().length === 0) continue;
+    const parsed = JSON.parse(line) as unknown;
+    if (!isRecord(parsed) || !isRecord(parsed["record"])) continue;
+    const record = parsed["record"];
+    const table = requiredString(record, "tableName");
+    const rowUid = requiredString(record, "rowId");
+
+    if (parsed["type"] === "row") {
+      if (record["deletedHlc"] != null) {
+        const set = deleted.get(table) ?? new Set<string>();
+        set.add(rowUid);
+        deleted.set(table, set);
+      }
+      continue;
+    }
+    if (parsed["type"] !== "field") continue;
+    const rows = rowsOf(table);
+    const row = rows.get(rowUid) ?? new Map<string, unknown>([["_weft_row_uid", rowUid]]);
+    row.set(requiredString(record, "field"), record["value"] ?? null);
+    rows.set(rowUid, row);
+  }
+
+  const statements = ["-- rehydrated from a weft snapshot; see cli.ts for what this is and is not"];
+  for (const [table, rows] of byTable) {
+    if (table.length === 0) continue;
+    const tombstoned = deleted.get(table) ?? new Set<string>();
+    for (const [rowUid, row] of rows) {
+      // Emit tombstones with their liveness: §2.10 makes "deleted" a readable state.
+      row.set("_weft_liveness_state", tombstoned.has(rowUid) ? "deleted" : "live");
+      const columns = [...row.keys()].sort();
+      statements.push(
+        `INSERT INTO ${quoteIdent(table)} (${columns.map(quoteIdent).join(", ")}) ` +
+          `VALUES (${columns.map((column) => sqlLiteral(row.get(column))).join(", ")});`,
+      );
+    }
+  }
+  return `${statements.join("\n")}\n`;
+}
+
+// ===========================================================================
+// Small helpers
+// ===========================================================================
+
+async function emit(args: readonly string[], output: string): Promise<void> {
+  const out = optionalArg(args, "--out");
+  if (out === undefined) process.stdout.write(output);
+  else await writeOutput(resolve(out), output);
+}
+
 async function writeOutput(path: string, output: string): Promise<void> {
-  await mkdir(dirname(resolve(path)), { recursive: true });
+  await mkdir(dirname(path), { recursive: true });
   await writeFile(path, output);
 }
 
@@ -341,6 +427,23 @@ async function findDefaultSchema(): Promise<string | undefined> {
     if (await exists(candidate)) return candidate;
   }
   return undefined;
+}
+
+function requiredArg(args: readonly string[], name: string): string {
+  const index = args.indexOf(name);
+  const value = index === -1 ? undefined : args[index + 1];
+  if (value === undefined || value.startsWith("--")) throw new Error(`missing ${name}`);
+  return value;
+}
+
+function optionalArg(args: readonly string[], name: string): string | undefined {
+  return args.includes(name) ? requiredArg(args, name) : undefined;
+}
+
+function requiredString(record: Readonly<Record<string, unknown>>, key: string): string {
+  const value = record[key];
+  if (typeof value !== "string") throw new Error(`snapshot record ${key} must be a string`);
+  return value;
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -356,26 +459,14 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-function requiredArg(args: string[], name: string): string {
-  const index = args.indexOf(name);
-  const value = args[index + 1];
-  if (index === -1 || value === undefined) throw new Error(`missing ${name}`);
-  return value;
-}
-
-function requiredRecordString(record: Readonly<Record<string, unknown>>, key: string): string {
-  const value = record[key];
-  if (typeof value !== "string") throw new Error(`${key} must be a string`);
-  return value;
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function sqlLiteral(value: unknown): string {
   if (value === null || value === undefined) return "NULL";
   if (typeof value === "number") return Number.isFinite(value) ? String(value) : "NULL";
   if (typeof value === "boolean") return value ? "1" : "0";
-  // A snapshot's values are whatever JSON carried, so a collection or an array reaches here too.
-  // `String(...)` would write '[object Object]' into the rehydrated database, so a non-string
-  // value is serialized back into the JSON form it was stored in.
   const text = typeof value === "string" ? value : JSON.stringify(value);
   return `'${text.replaceAll("'", "''")}'`;
 }
@@ -384,9 +475,16 @@ function quoteIdent(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
-// `file://${path}` is not a URL on Windows (`file://D:\weft\cli.ts`) and is wrong anywhere the
-// path needs escaping, so the entry check goes through the proper conversion. Skipping it lets
-// the CLI be imported, run nothing, and exit 0 as if it had worked.
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isEntryPoint(entry: string | undefined, moduleUrl: string): boolean {
+  if (entry === undefined) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
+// Direct invocation only, so the exports stay importable from tests.
+if (isEntryPoint(process.argv[1], import.meta.url)) {
   await main();
 }

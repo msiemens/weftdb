@@ -1,176 +1,141 @@
 ---
 title: Running the relay
-description: Starting a relay from source or as a container, its configuration, persistence, and what it does with each request.
+description: Starting the process, keeping its state in a SQLite file, running it in a container, and what each surface answers.
 sidebar:
   order: 7
 ---
 
-A relay reaches the same code by two paths: the `weft serve` command used in the
-[Quick start](/quick-start/), and the bundled file a container runs. Both call `main` from
-`weftdb/server/serve`, so a flag on the command line and its equivalent environment variable
-configure either path identically.
+The relay is a Node process serving one HTTP endpoint and one WebSocket upgrade. `weft serve`
+starts it from the command line, reading the process environment and its own arguments. A flag wins
+over the environment variable of the same name.
 
 ## Starting a relay
 
-`weft serve` passes `main` the process environment together with its own arguments. Running the
-bundled file reaches the same `main` without the CLI in between.
-
-`pnpm build:server` bundles the relay and the workspace packages it imports into `dist/server.mjs`,
-one ECMAScript module with only Node's own builtins left external. The SQLite executor stays a
-separate chunk in the same output, loaded only when `--db` names a file, so a deployment that runs
-in memory never loads it. This is why the runtime image carries no package manager, no
-`node_modules`, and no source tree: `dist` holds only what a relay needs to run.
-
 ```sh
-pnpm build:server
+$ weft serve --tokens laptop-token:user-1:user-1
+
+weft relay: listening on http://127.0.0.1:8787, storage in-memory (nothing is persisted)
 ```
 
-Running the bundle directly takes the same settings as environment variables, plus one flag of its
-own: `node:sqlite` sits behind an experimental flag on Node 22.
+`weft serve --help` prints the flags and stops. A relay with no way to authenticate a request
+refuses to start rather than coming up and rejecting every one, so either a token list or the JWT
+settings are required. [Authenticating devices](/guides/authentication/) covers both.
+
+The startup line names where the relay keeps its state. The command above passes no `--db`, so this
+one holds its state in memory. Nothing survives a restart, and a device whose cursor points into a
+scope the relay has forgotten is told to take a snapshot.
+
+## Persisting relay state
+
+`--db` names the SQLite file the relay keeps its state in, and `WEFT_DB` names the same file:
 
 ```sh
-$ WEFT_TOKENS=laptop-token:user-1:laptop WEFT_DB=weft.sqlite \
-    node --experimental-sqlite dist/server.mjs
+$ weft serve --db ./relay.sqlite --tokens laptop-token:user-1:user-1
 
-weft relay: listening on http://127.0.0.1:8787, storage weft.sqlite
+weft relay: listening on http://127.0.0.1:8787, storage ./relay.sqlite
 ```
 
-## Building the container image
+The relay creates the file where it does not exist, and installs its own tables on every start. The
+tables are the same whatever schema the application declares, and `weft server-ddl` prints them.
+The relay stores field values as opaque bytes and never learns a collection's shape, which is why
+adding a field is a change deployed to devices alone; [Architecture](/concepts/architecture/)
+covers the arrangement.
 
-The image builds in two stages, both defined in the repository's `Dockerfile`. The first, on
-`node:22-bookworm-slim`, installs the workspace with
-`pnpm install --frozen-lockfile --ignore-scripts` and runs `pnpm build:server`. The second copies
-only `dist` onto
-`gcr.io/distroless/nodejs22-debian12:nonroot`, a base with no shell, and runs as the `nonroot`
-user rather than root. Its default command is `node --experimental-sqlite /app/server.mjs`.
+A relay composed in a process of your own takes the file as `databasePath`:
 
-| Setting      | Value               |
-| ------------ | ------------------- |
-| `WEFT_HOST`  | `0.0.0.0`           |
-| `WEFT_PORT`  | `8787`              |
-| `WEFT_DB`    | `/data/weft.sqlite` |
-| Volume       | `/data`             |
-| Exposed port | `8787`              |
+```ts title="src/relay.ts"
+import { authContext, staticTokenAuthenticator } from "weftdb/relay/http/handler";
+import { startRelay } from "weftdb/relay/http/serve";
 
-```sh
-docker build -t weftdb-relay .
+const relay = await startRelay({
+  host: "0.0.0.0",
+  port: 8787,
+  databasePath: "./relay.sqlite",
+  authenticator: staticTokenAuthenticator(new Map([["laptop-token", authContext("user-1", ["user-1"])]])),
+});
+
+process.on("SIGTERM", () => {
+  void relay.close();
+});
 ```
 
-## Persisting data
+`startRelay` resolves to a `RunningRelay`. It holds the bound URL, the storage the startup line
+reports, the runtime, the socket hub, and `close`. A `store` passed beside these options is a
+`LinearizableStore` the caller implements, and it wins over `databasePath`. That is how a
+deployment supplies storage the command line cannot name.
+[Configuration](/reference/configuration/) lists every field `startRelay` reads, and the logger it
+takes is never handed a token, a credential, or a field value.
 
-Outside a container, `--db` (or `WEFT_DB`) is optional and unset by default: a relay holds
-everything in memory and forgets it when the process exits. The image sets
-`WEFT_DB=/data/weft.sqlite` so it persists by default instead, which is why a deployment mounts a
-volume at `/data`. Losing that state on restart costs more than the data: a relay with nothing to
-compare against sends every device a full copy of its data instead of catching it up
-incrementally, and any change a device made but had not yet pushed is gone.
+## Configuring the process
 
-Setting `WEFT_DB` to an empty string overrides the image's default and runs entirely in memory:
+Each flag sets the environment variable of the same name, so a container image fixes its command
+and takes its configuration from the environment. [CLI reference](/reference/cli/) lists every flag
+with its default.
 
-```sh
-$ docker run -p 8787:8787 -e WEFT_DB= \
-    -e WEFT_TOKENS=laptop-token:user-1:laptop,phone-token:user-1:phone \
-    ghcr.io/msiemens/weftdb-relay:latest
-
-weft relay: listening on http://127.0.0.1:8787, storage memory (nothing is persisted)
-```
-
-## Configuring flags and environment
-
-Every flag `weft serve --help` lists has an environment variable of the same name, and when both
-are set the flag wins. This is how the container image is configured: its command line is fixed
-by the `Dockerfile`'s `CMD`, so environment variables are the only setting it can receive.
-
-| Flag                    | Environment variable       |
-| ----------------------- | -------------------------- |
-| `--host`                | `WEFT_HOST`                |
-| `--port`                | `WEFT_PORT`                |
-| `--db`                  | `WEFT_DB`                  |
-| `--tokens`              | `WEFT_TOKENS`              |
-| `--tokens-file`         | `WEFT_TOKENS_FILE`         |
-| `--jwt-algorithms`      | `WEFT_JWT_ALGORITHMS`      |
-| `--jwt-secret`          | `WEFT_JWT_SECRET`          |
-| `--jwt-secret-file`     | `WEFT_JWT_SECRET_FILE`     |
-| `--jwt-public-key`      | `WEFT_JWT_PUBLIC_KEY`      |
-| `--jwt-public-key-file` | `WEFT_JWT_PUBLIC_KEY_FILE` |
-| `--jwt-issuer`          | `WEFT_JWT_ISSUER`          |
-| `--jwt-audience`        | `WEFT_JWT_AUDIENCE`        |
-
-`--host` defaults to `0.0.0.0` and `--port` to `8787`. `--tokens` (or `--tokens-file`, read from a
-mounted path) lists bearer tokens directly; the `--jwt-*` flags verify signed tokens instead, and
-`--jwt-secret-file` and `--jwt-public-key-file` read those from a mounted path too, the way Docker
-and Kubernetes secrets arrive. Setting both a token list and any `--jwt-*` flag is refused, and
-setting neither is refused: a relay with no way to authenticate a request refuses to start rather
-than come up and reject every one.
+`--tokens-file`, `--jwt-secret-file`, and `--jwt-public-key-file` read their value from a mounted
+path, the way a Docker or Kubernetes secret arrives, and override the environment variable they
+correspond to.
 
 ## Answering health checks
 
-`GET /health` answers before authentication runs, returning `{"ok": true}` with a 200 status, so a
-probe needs no token. This is the endpoint the
-image's `HEALTHCHECK` instruction polls every 30 seconds, with a 3-second timeout, a 2-second
-start period, and 3 retries before Docker marks the container unhealthy.
+`GET /health` answers `{"ok": true}` with a 200 status before authentication runs, so a probe needs
+no token. Every other request must be a POST carrying `Authorization: Bearer <token>`; anything
+else answers 405.
 
-## Capping the request body
+One POST carries one protocol envelope and the response body carries the answer to it. The relay
+answers 400 for a body that is not JSON or not an envelope, and 401 for a missing or rejected
+token. It answers 500 for a handler failure, and 502 where the request produced no response.
 
-A push is JSON, decoded into memory, so an unbounded body is an unbounded allocation. The relay
-checks the `content-length` header first and refuses anything already declared over 8 MiB; for a
-request with no declared length, it counts bytes as they arrive and refuses once the running total
-passes the same limit, before the body is ever fully buffered. Either way the response is 413,
-with a JSON body naming `payload_too_large`.
+## Limiting the request body
 
-## Handling requests
+A request body is decoded into memory, so the relay caps it at 8 MiB. It refuses a request whose
+`content-length` already declares more, and counts bytes as they arrive for one that declares no
+length, refusing before the body is fully buffered. Either way the response is 413 with a JSON body
+naming `payload_too_large`.
 
-Over HTTP, four routes carry the whole protocol: `POST /handshake`, `POST /push`, `GET /pull`, and
-`GET /snapshot`. A WebSocket upgrade at `/sync` carries the same four operations for a device that
-stays connected, which [syncing over a WebSocket](/guides/sync-over-websocket/) covers in full.
-Every request but `/health` reduces to the same work, regardless of which surface it arrived on:
+## Sweeping tombstones
 
-- Authenticates the caller, against a token list or a verified JWT
-  ([Authentication](/guides/authentication/)).
-- Checks that the request's `scope_id` matches the authenticated caller's own
-  ([Scopes](/concepts/scopes/)).
-- Checks each write's clock reading for skew ([Clocks](/concepts/clocks/)).
-- Applies the merge that decides which of two conflicting writes wins
-  ([Merge model](/concepts/merge-model/)).
-- Serves the field ranges a handshake, pull, or snapshot asks for
-  ([The sync protocol](/concepts/sync-protocol/)).
+A timer offers every scope the store knows about a tombstone sweep, every `--gc-interval-ms` and by
+default once a day. Setting the interval to `0` turns the timer off.
+[Deleting rows and pruning tombstones](/guides/retention-and-deletion/) covers what a sweep removes
+and what it means for a device that was away.
 
-None of this requires knowing an application's tables: values are opaque to the relay, which is
-also why adding a field never needs a server migration. [Architecture](/concepts/architecture/)
-covers why the relay holds one generic table rather than a copy of an application's schema.
+## Running in a container
 
-## Importing subpath exports
+The `Dockerfile` in the repository builds the relay into one bundled file on a distroless base. It
+sets `WEFT_DB=/data/weft.sqlite` and declares `VOLUME ["/data"]`, so an image built from it keeps
+its state in a SQLite file under `/data`. Mount a volume there for the file to outlive the
+container. Setting `WEFT_DB` to an empty value holds state in memory instead.
 
-A deployment that only runs the relay needs a fraction of the package. `weftdb`'s `package.json`
-declares each part of the server as its own subpath, so a build imports only what it executes:
+`WEFT_TOKENS` has no default and the image sets none, so a container is given its token list or its
+JWT settings when it is run.
 
-| Subpath                     | Provides                                                                                        |
-| --------------------------- | ----------------------------------------------------------------------------------------------- |
-| `weftdb/server`             | The in-memory `WeftServer`, used when no `--db` is set                                          |
-| `weftdb/server/sqlite`      | `SqliteWeftServer`, the same server backed by a SQL executor                                    |
-| `weftdb/server/node-sqlite` | `openSqliteExecutor`, the executor built on Node's `node:sqlite`                                |
-| `weftdb/server/relay`       | `createRelayHandler` and the token verifiers it takes                                           |
-| `weftdb/server/serve`       | `main`, `startRelay`, and `serveOptionsFromEnv`, called by `weft serve` and the container alike |
-| `weftdb/server/websocket`   | `SyncSocketHub`, the `/sync` connection registry                                                |
-| `weftdb/server/jwt`         | `jwtVerifier`, for the `--jwt-*` flags                                                          |
-| `weftdb/server/snapshot`    | `contentAddressSnapshot`, the newline-delimited JSON format `GET /snapshot` returns             |
+## Running behind a proxy
 
-## Running as one process
+The relay listens over plain HTTP and applies no rate limiting to any request, authenticated or
+not. Nothing limits how often a token can be tried or how many connections one caller can open.
+Terminate TLS and add rate limiting in a proxy in front of the relay for any deployment reachable
+from outside a trusted network.
 
-A device that opens the `/sync` socket is pinned to the process holding that connection: only the
-process that accepted it can push the scope's advances down it, so wake-ups for that device stop
-if the connection moves. Running several relay processes against shared storage would need a way
-for an advance seen by one process to reach a device connected to another, which does not exist.
-HTTP has no such constraint: a request to `/handshake`, `/push`, `/pull`, or `/snapshot` is
-complete in itself and can land on any process with access to the same storage.
+## Running more than one process
 
-## Backing up and inspecting data
+Run one. Two relay processes must not share a database file, over either transport.
 
-Backing up a relay that persists is copying one file, whatever `--db` or `WEFT_DB` names: the
-relay's whole state lives in one generic table, the same one for every application.
+A relay holds its scope state in the process and reads the file once at startup, so two processes
+each serialise writes against their own copy. Both allocate the same sequence numbers, both grant
+writer authority from the same value, and each one's writes overwrite the other's. Devices then
+disagree about what the scope holds, and nothing detects it.
 
-That table is not meant to be read directly. `weft rehydrate` turns an exported snapshot back into
-relational SQL a person can read: `GET /snapshot` returns one as newline-delimited JSON, and
-`weft rehydrate --snapshot <path> --out <path>` writes an `INSERT` statement per row, with its
-columns in alphabetical order. It reads only the field values a snapshot carries, not deletion or
-liveness state, so the result is a readable copy, not a working replacement for the database.
+A device that opens the WebSocket is pinned to the process holding that connection as well. Only
+that process can write the scope's advance notices down it, so a second process moving the same
+scope notifies nobody attached to the first.
+
+## Exporting a scope
+
+`weft export --db relay.sqlite --scope user-1` reads a scope out of the file `--db` names and
+writes it as newline-delimited JSON, the same records a snapshot would serve a device.
+
+`weft rehydrate --snapshot <path>` turns that file into one `INSERT` per row, with its columns in
+alphabetical order. The result is a readable projection for a reporting database. It carries field
+values and visible liveness alone, so it is not a database either a relay or a device can be
+started from.

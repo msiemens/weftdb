@@ -1,16 +1,19 @@
-// A field reconciles through the prose merge that runs on the client when the server refuses a
-// stale ancestor, or through the last-writer-wins comparison every other field write goes
-// through on the server.
-import { HlcClock, diff3, txnId, type SetOp, type WeftOp } from "weftdb/core";
-import { WeftServer, fieldKey } from "weftdb/server";
-import { HASH, SCOPE, TITLE, TODOS, benchClient, seedRows, todoId } from "../fixtures.ts";
-import { consume, repeat, throughput, type BenchConfig, type BenchGroup, type CaseResult } from "../harness.ts";
-import { inProcessTransport } from "weftdb/client";
+import { diff3 } from "../../packages/weftdb/src/client/diff3.ts";
+import { TODOS, benchToken, seedRows, startInProcessRelay, waitForSettled, readyClient } from "../fixtures.ts";
+import {
+  consume,
+  repeat,
+  repeatAsync,
+  throughput,
+  type BenchConfig,
+  type BenchGroup,
+  type CaseResult,
+} from "../harness.ts";
 
 const GROUP = "Merge";
 
 const MERGES_PER_SAMPLE = 2_000;
-const WRITES_PER_SAMPLE = 2_000;
+const WRITES_PER_SAMPLE = 500;
 const DOCUMENT_LINES = 20;
 
 export const merge: BenchGroup = {
@@ -45,54 +48,42 @@ function diff3Case(config: BenchConfig, kind: "disjoint" | "conflicting"): CaseR
   );
 }
 
-/**
- * One field write as the server sees it: validated, compared against the stamp already stored,
- * applied, and given a sequence. In process, so nothing here is network or disk.
- */
 async function lwwFieldWrite(config: BenchConfig): Promise<CaseResult> {
-  const server = new WeftServer();
-  const client = benchClient("device-0");
-  await seedRows(client, 1);
-  await client.syncWith(inProcessTransport(server), HASH);
-  const row = todoId(0);
-  const key = fieldKey({ scopeId: SCOPE, tableName: TODOS, rowId: row, field: TITLE });
-  const clock = new HlcClock(client.deviceId);
-  const stored = server.fields.get(key);
-  if (stored === undefined) throw new Error("the seeded field never reached the server");
-  // Every measured write has to win its comparison, or half the samples would be timing the
-  // branch that discards the op instead of the one that stores it.
-  clock.observe(stored.hlc);
-
-  let counter = 0;
-  const samples = repeat(() => {
-    counter += 1;
-    const batches: WeftOp[][] = Array.from({ length: WRITES_PER_SAMPLE }, (_unused, index) => [
-      {
-        scopeId: SCOPE,
-        tableName: TODOS,
-        rowId: row,
-        kind: "set",
-        field: TITLE,
-        value: `title ${counter}-${index}`,
-        hlc: clock.next(),
-        txnId: txnId(`bench-${counter}-${index}`),
-      } satisfies SetOp,
-    ]);
+  let sample = 0;
+  const samples = await repeatAsync(async () => {
+    sample += 1;
+    const relay = startInProcessRelay(1);
+    await using client = await readyClient({
+      file: ":memory:",
+      namespace: `merge-lww-${sample}`,
+      relay: relay.transport(benchToken(0)),
+      token: benchToken(0),
+    });
+    const rows = await seedRows(client.db, 1);
+    const rowUid = rows[0];
+    if (rowUid === undefined) throw new Error("the merge device created no row");
+    await waitForSettled(client.db);
+    await client.db.setOnline(false);
+    await client.db.transact(async (tx) => {
+      for (let index = 0; index < WRITES_PER_SAMPLE; index += 1) {
+        await tx.set(TODOS, rowUid, "title", `title ${sample}-${index}`);
+      }
+    });
     const start = performance.now();
-    for (const batch of batches) server.push(SCOPE, batch);
+    await client.db.setOnline(true);
+    await waitForSettled(client.db);
     const elapsed = performance.now() - start;
-    if (server.fields.get(key)?.value !== `title ${counter}-${WRITES_PER_SAMPLE - 1}`) {
-      throw new Error("the last measured write did not win its comparison");
-    }
+    const relayFields = await relay.store.readSnapshot((state) => Object.keys(state.fields).length);
+    if (relayFields === 0) throw new Error("no field reached the relay");
     return elapsed;
-  }, config.budget);
+  }, config.relayBudget);
 
   return throughput(
     {
-      id: "merge.lww.serverField",
+      id: "merge.lww.relayField",
       group: GROUP,
-      label: "Last-writer-wins field write through the server",
-      note: `${WRITES_PER_SAMPLE} single-op pushes per sample against an in-process server, no network`,
+      label: "Last-writer-wins field write through the relay",
+      note: `${WRITES_PER_SAMPLE} ordered writes to one register in one attempt, pushed to an in-process relay and timed until the client has settled the receipt; no serialization and no socket`,
     },
     WRITES_PER_SAMPLE,
     samples,

@@ -1,0 +1,555 @@
+/**
+ * `SqliteClientStore` and materialization writes against `node:sqlite` via
+ * `asyncSqlExecutor`: the port this store is built on, so no WASM.
+ */
+
+import { describe, expect, it } from "vitest";
+
+import { asyncSqlExecutor } from "../../shared/sql/executor.ts";
+import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
+import { defineSchema, S } from "../../codegen/dsl.ts";
+import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
+import { isRevisionConflict, RevisionConflictError } from "./index.ts";
+import { applyMaterializationBatch, buildMaterializationBatch, createMaterializationHook } from "./materialize.ts";
+import { installClientSchema, SqliteClientStore } from "./sqlite.ts";
+import { fieldKeyOf, rowKeyOf } from "../../core/client/index.ts";
+import type { ClientDurableState, PendingTransaction } from "../../core/client/index.ts";
+import {
+  ALL_FIELDS,
+  CLIENT_IDS,
+  SCOPE_ID,
+  TABLE,
+  canonical,
+  initialDurableState,
+  makeRowUid,
+} from "../../tests/world.fixtures.ts";
+import type {
+  CanonicalBytes,
+  CreatorRowSeq,
+  DeviceTxnSeq,
+  Epoch,
+  SchemaGeneration,
+  Hlc,
+  RelaySeq,
+  Revision,
+  RowUid,
+  TxnId,
+  WriterId,
+} from "../../core/protocol/index.ts";
+import { WEFT_PROTOCOL_VERSION } from "../../core/protocol/index.ts";
+
+const schema = defineSchema({
+  [TABLE]: S.collection({
+    // `id` is an ordinary LWW domain field. Protocol identity is `_weft_row_uid`.
+    id: S.string(),
+    title: S.string(),
+    tag: S.string({ nullable: true }),
+    body: S.string({ merge: "diff3" }),
+  }),
+});
+
+const generated = buildSchemaDescriptor(schema, { scopeId: SCOPE_ID });
+
+/**
+ * LWW fields (`title`/`id`) encode as `stableStringify`'d JSON via
+ * `jsonFieldCodec`. `world.fixtures.ts`'s `canonical()` is raw UTF-8,
+ * correct only for `diff3` (`body`). Using it for an LWW field makes
+ * `jsonFieldCodec.decode` throw on invalid JSON.
+ */
+function jsonCanonical(value: string): CanonicalBytes {
+  return new TextEncoder().encode(JSON.stringify(value));
+}
+
+function freshStore() {
+  const executor = asyncSqlExecutor(openSqliteExecutor(":memory:"));
+  return { executor };
+}
+
+async function setUp() {
+  const { executor } = freshStore();
+  await installClientSchema(executor, schema);
+  const store = new SqliteClientStore(executor);
+  return { executor, store };
+}
+
+function hlc(wallMs: number, writerId: WriterId): Hlc {
+  return { wallMs, logicalCounter: 0, writerId };
+}
+
+describe("SqliteClientStore", () => {
+  it("load() before bootstrap fails rather than inventing a state", async () => {
+    const { store } = await setUp();
+    await expect(store.load()).rejects.toThrow(/bootstrap/);
+  });
+
+  it("bootstrap then load round-trips durable state, including nested bytes", async () => {
+    const { store } = await setUp();
+    const writerId = "w-1" as WriterId;
+    const rowUid = makeRowUid(writerId, 1 as CreatorRowSeq);
+    const initial: ClientDurableState = {
+      ...initialDurableState(CLIENT_IDS[0]),
+      overlay: {
+        fields: {
+          [fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] })]: {
+            table: TABLE,
+            rowUid,
+            field: ALL_FIELDS[0],
+            value: canonical("hello world"),
+          },
+        },
+        rows: {
+          [rowKeyOf({ table: TABLE, rowUid })]: { table: TABLE, rowUid, liveness: "live" },
+        },
+      },
+    };
+
+    await store.bootstrap(initial);
+    const loaded = await store.load();
+    expect(loaded).toEqual(initial);
+    // Round-trip must be a Uint8Array. JSON would decode as an
+    // array-of-numbers.
+    const loadedValue = loaded.overlay.fields[fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] })]?.value;
+    expect(loadedValue).toBeInstanceOf(Uint8Array);
+  });
+
+  it("round-trips §3.11's per-writer acknowledgement map, retired entries included", async () => {
+    const { store } = await setUp();
+    const current = "w-next" as WriterId;
+    const retired = "w-old" as WriterId;
+    const initial: ClientDurableState = {
+      ...initialDurableState(CLIENT_IDS[0]),
+      writerId: current,
+      receiptAckSeqs: {
+        [String(current)]: 3 as DeviceTxnSeq,
+        [String(retired)]: 7 as DeviceTxnSeq,
+      },
+    };
+
+    await store.bootstrap(initial);
+    const loaded = await store.load();
+
+    // §3.11's map lives in the JSON document, so a shape change needs no
+    // storage change. Asserted rather than assumed: the codec's `$bin` walk
+    // rewrites objects, and a keyed map is the shape it rewrites.
+    expect(loaded.receiptAckSeqs).toEqual(initial.receiptAckSeqs);
+    expect(Number(loaded.receiptAckSeqs[String(retired)])).toBe(7);
+  });
+
+  it("commit() advances the stored revision and is visible to the next load()", async () => {
+    const { store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const next: ClientDurableState = { ...initial, revision: 1 as Revision, resyncRequired: true };
+    await store.commit(initial.revision, next);
+
+    const loaded = await store.load();
+    expect(loaded.revision).toBe(1);
+    expect(loaded.resyncRequired).toBe(true);
+  });
+
+  it("commit() throws a revision conflict when the stored revision has moved on", async () => {
+    const { store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const first: ClientDurableState = { ...initial, revision: 1 as Revision };
+    await store.commit(initial.revision, first);
+
+    const second: ClientDurableState = { ...initial, revision: 2 as Revision };
+    const attempt = store.commit(initial.revision, second);
+    await expect(attempt).rejects.toBeInstanceOf(RevisionConflictError);
+    await expect(attempt.catch((error: unknown) => error)).resolves.toSatisfy((error: unknown) =>
+      isRevisionConflict(error),
+    );
+
+    // Rejected commit must not have touched stored state.
+    expect((await store.load()).revision).toBe(1);
+  });
+
+  it("domainTransaction().run() calling store.commit() inside it does not deadlock", async () => {
+    const { store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const next: ClientDurableState = { ...initial, revision: 1 as Revision };
+    const result = await store.domainTransaction().run(async () => {
+      await store.commit(initial.revision, next);
+      return "done";
+    });
+
+    expect(result).toBe("done");
+    expect((await store.load()).revision).toBe(1);
+  }, 5_000);
+
+  it("a failed commit inside domainTransaction().run() rolls back and leaves the store untouched", async () => {
+    const { store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const stale: ClientDurableState = { ...initial, revision: 99 as Revision };
+    await expect(
+      store.domainTransaction().run(async () => {
+        await store.commit(1 as Revision /* wrong expected revision */, stale);
+      }),
+    ).rejects.toBeInstanceOf(RevisionConflictError);
+
+    expect((await store.load()).revision).toBe(initial.revision);
+  }, 5_000);
+
+  it("a rolled-back domainTransaction().run() puts the diff base back", async () => {
+    const { store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const writerId = "w-2" as WriterId;
+    const rowUid = makeRowUid(writerId, 1 as CreatorRowSeq);
+    const withOverlay: ClientDurableState = {
+      ...initial,
+      revision: 1 as Revision,
+      overlay: {
+        fields: {
+          [fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] })]: {
+            table: TABLE,
+            rowUid,
+            field: ALL_FIELDS[0],
+            value: canonical("rolled back"),
+          },
+        },
+        rows: { [rowKeyOf({ table: TABLE, rowUid })]: { table: TABLE, rowUid, liveness: "live" } },
+      },
+    };
+
+    await expect(
+      store.domainTransaction().run(async () => {
+        await store.commit(initial.revision, withOverlay);
+        throw new Error("the domain write failed");
+      }),
+    ).rejects.toThrow("the domain write failed");
+
+    // The rollback took those overlay rows with it. Committing the same
+    // entries again must write them, not skip them as already stored.
+    await store.commit(initial.revision, withOverlay);
+    expect(await store.load()).toEqual(withOverlay);
+  }, 5_000);
+});
+
+// ---------------------------------------------------------------------------
+// Materialization
+// ---------------------------------------------------------------------------
+
+const WRITER = "w-mat" as WriterId;
+const ROW_UID: RowUid = makeRowUid(WRITER, 1 as CreatorRowSeq);
+const TITLE_FIELD = ALL_FIELDS[0]; // "title"
+const BODY_FIELD = ALL_FIELDS[2]; // "body", declared diff3
+const ID_FIELD = "id" as (typeof ALL_FIELDS)[number];
+
+/** Field bytes in each field's declared merge encoding. */
+function fieldValue(field: (typeof ALL_FIELDS)[number], value: string): CanonicalBytes {
+  return field === BODY_FIELD ? canonical(value) : jsonCanonical(value);
+}
+
+function overlayField(field: (typeof ALL_FIELDS)[number], value: string) {
+  return { table: TABLE, rowUid: ROW_UID, field, value: fieldValue(field, value) };
+}
+
+const overlayRowLive = { table: TABLE, rowUid: ROW_UID, liveness: "live" as const };
+
+/** Pending txn whose current attempt creates the row and sets id/title/body. */
+function pendingCreate(nowMs: number, values: { readonly title: string; readonly body: string }): PendingTransaction {
+  const stamp = hlc(nowMs, WRITER);
+  // Diff consults only kind/address/hlc (`ownedDeleteHlc`/`openLocalKeys`),
+  // so every `set` is a plain `lww` op regardless of declared merge mode.
+  const set = (field: (typeof ALL_FIELDS)[number], value: string) => ({
+    kind: "set" as const,
+    table: TABLE,
+    rowUid: ROW_UID,
+    field,
+    value: fieldValue(field, value),
+    hlc: stamp,
+    mode: "lww" as const,
+  });
+  const ops = [
+    { kind: "create" as const, table: TABLE, rowUid: ROW_UID, creatorRowSeq: 1 as CreatorRowSeq, hlc: stamp },
+    set(ID_FIELD, String(ROW_UID)),
+    set(TITLE_FIELD, values.title),
+    set(BODY_FIELD, values.body),
+  ];
+  return {
+    localTxnRecordId: "ltr:1" as PendingTransaction["localTxnRecordId"],
+    logicalIntentId: "intent:1" as PendingTransaction["logicalIntentId"],
+    writerId: WRITER,
+    deviceTxnSeq: 1 as DeviceTxnSeq,
+    txnId: "txn:1" as TxnId,
+    attempts: [
+      {
+        attemptNo: 0 as PendingTransaction["attempts"][number]["attemptNo"],
+        semanticBody: {
+          protocolVersion: WEFT_PROTOCOL_VERSION,
+          writerId: WRITER,
+          deviceTxnSeq: 1 as DeviceTxnSeq,
+          txnId: "txn:1" as TxnId,
+          attemptNo: 0 as PendingTransaction["attempts"][number]["attemptNo"],
+          authoredEpoch: "E1" as Epoch,
+          authoredSchemaGeneration: 1 as SchemaGeneration,
+          kind: "mutation",
+          ops,
+        },
+        attemptHash: "h:1" as PendingTransaction["attempts"][number]["attemptHash"],
+      },
+    ],
+    slotState: {
+      kind: "unprocessed",
+      currentAttemptNo: 0 as PendingTransaction["attempts"][number]["attemptNo"],
+      latestEvaluatedAttemptNo: null,
+    },
+    opMetadata: [],
+    rebaseAttempts: 0,
+    skewAttempts: 0,
+    recoveryClassification: null,
+    explicitlyRecovered: false,
+    withdrawnTo: null,
+  };
+}
+
+async function domainRow(executor: ReturnType<typeof asyncSqlExecutor>, rowUid: string) {
+  return executor.get({
+    sql: `SELECT * FROM ${TABLE} WHERE _weft_row_uid = ?`,
+    parameters: [rowUid],
+    decode: (row) => row,
+  });
+}
+
+describe("materialization diff", () => {
+  it("an unsettled local create+set is visible optimistically in the domain columns", async () => {
+    const { executor, store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const txn = pendingCreate(1_000, { title: "Local Title", body: "Local Body" });
+    const next: ClientDurableState = {
+      ...initial,
+      revision: 1 as Revision,
+      pendingTransactions: { [txn.localTxnRecordId]: txn },
+      overlay: {
+        fields: {
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: ID_FIELD })]: overlayField(ID_FIELD, String(ROW_UID)),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: TITLE_FIELD })]: overlayField(TITLE_FIELD, "Local Title"),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: BODY_FIELD })]: overlayField(BODY_FIELD, "Local Body"),
+        },
+        rows: { [rowKeyOf({ table: TABLE, rowUid: ROW_UID })]: overlayRowLive },
+      },
+    };
+
+    await store.domainTransaction().run(async (tx) => {
+      await store.commit(initial.revision, next);
+      const batch = buildMaterializationBatch(generated, initial, next);
+      await applyMaterializationBatch(tx, generated, batch);
+    });
+
+    const row = await domainRow(executor, String(ROW_UID));
+    expect(row).toBeDefined();
+    expect(row?.["title"]).toBe("Local Title");
+    expect(row?.["body"]).toBe("Local Body");
+    expect(row?.["_weft_liveness_state"]).toBe("live");
+    expect(row?.["_weft_dirty"]).toBe(1);
+    // Never admitted: shadow columns stay untouched.
+    expect(row?.["_weft_relay_title"]).toBeNull();
+  });
+
+  it("finalization switches the domain column to the shadow value and clears dirty", async () => {
+    const { executor, store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const txn = pendingCreate(1_000, { title: "Local Title", body: "Local Body" });
+    const stamp = hlc(1_000, WRITER);
+    const overlayFields = {
+      [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: ID_FIELD })]: overlayField(ID_FIELD, String(ROW_UID)),
+      [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: TITLE_FIELD })]: overlayField(TITLE_FIELD, "Local Title"),
+      [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: BODY_FIELD })]: overlayField(BODY_FIELD, "Local Body"),
+    };
+    const overlayRows = { [rowKeyOf({ table: TABLE, rowUid: ROW_UID })]: overlayRowLive };
+    const step1: ClientDurableState = {
+      ...initial,
+      revision: 1 as Revision,
+      pendingTransactions: { [txn.localTxnRecordId]: txn },
+      overlay: { fields: overlayFields, rows: overlayRows },
+    };
+    await store.domainTransaction().run(async (tx) => {
+      await store.commit(initial.revision, step1);
+      await applyMaterializationBatch(tx, generated, buildMaterializationBatch(generated, initial, step1));
+    });
+
+    // Transaction settled: shadow holds admitted records; overlay matches
+    // shadow (`reconcileOverlay`) because nothing local owns these keys.
+    const finalizedTxn: PendingTransaction = {
+      ...txn,
+      slotState: {
+        kind: "terminal_finalized",
+        terminalAttemptNo: 0 as PendingTransaction["attempts"][number]["attemptNo"],
+        receipt: {
+          scopeId: SCOPE_ID,
+          writerId: WRITER,
+          deviceTxnSeq: 1 as DeviceTxnSeq,
+          txnId: "txn:1" as TxnId,
+          attemptNo: 0 as PendingTransaction["attempts"][number]["attemptNo"],
+          attemptHash: "h:1" as PendingTransaction["attempts"][number]["attemptHash"],
+          outcomeEpoch: "E1" as Epoch,
+          terminal: true,
+          outcome: { kind: "committed", changedCurrentState: true, opDispositions: [] },
+          outcomeRelaySeq: 1 as RelaySeq,
+        },
+      },
+    };
+    const shadowFieldRecord = (field: (typeof ALL_FIELDS)[number], value: string) => ({
+      table: TABLE,
+      rowUid: ROW_UID,
+      field,
+      scopeId: SCOPE_ID,
+      value: fieldValue(field, value),
+      hlc: stamp,
+      relaySeq: 1 as RelaySeq,
+    });
+    const shadowFields = {
+      [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: ID_FIELD })]: shadowFieldRecord(ID_FIELD, String(ROW_UID)),
+      [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: TITLE_FIELD })]: shadowFieldRecord(
+        TITLE_FIELD,
+        "Local Title",
+      ),
+      [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: BODY_FIELD })]: shadowFieldRecord(BODY_FIELD, "Local Body"),
+    };
+    const shadowRows = {
+      [rowKeyOf({ table: TABLE, rowUid: ROW_UID })]: {
+        table: TABLE,
+        rowUid: ROW_UID,
+        scopeId: SCOPE_ID,
+        liveness: { state: "live" as const, hlc: stamp },
+        relaySeq: 1 as RelaySeq,
+      },
+    };
+    const step2: ClientDurableState = {
+      ...step1,
+      revision: 2 as Revision,
+      pendingTransactions: { [finalizedTxn.localTxnRecordId]: finalizedTxn },
+      shadow: { epoch: step1.shadow.epoch, fields: shadowFields, rows: shadowRows },
+      overlay: { fields: overlayFields, rows: overlayRows },
+    };
+
+    await store.domainTransaction().run(async (tx) => {
+      await store.commit(step1.revision, step2);
+      await applyMaterializationBatch(tx, generated, buildMaterializationBatch(generated, step1, step2));
+    });
+
+    const row = await domainRow(executor, String(ROW_UID));
+    expect(row?.["title"]).toBe("Local Title");
+    expect(row?.["_weft_dirty"]).toBe(0);
+    expect(row?.["_weft_relay_title"]).toBeInstanceOf(Uint8Array);
+    expect(row?.["_weft_row_server_seq"]).toBe(1);
+  });
+
+  it("a row purged from the shadow with no local owner is deleted from the domain table", async () => {
+    const { executor, store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const stamp = hlc(1_000, WRITER);
+    const shadowFieldRecord = (field: (typeof ALL_FIELDS)[number], value: string) => ({
+      table: TABLE,
+      rowUid: ROW_UID,
+      field,
+      scopeId: SCOPE_ID,
+      value: fieldValue(field, value),
+      hlc: stamp,
+      relaySeq: 1 as RelaySeq,
+    });
+    const present: ClientDurableState = {
+      ...initial,
+      revision: 1 as Revision,
+      shadow: {
+        epoch: initial.shadow.epoch,
+        fields: {
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: ID_FIELD })]: shadowFieldRecord(
+            ID_FIELD,
+            String(ROW_UID),
+          ),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: TITLE_FIELD })]: shadowFieldRecord(
+            TITLE_FIELD,
+            "Gone Soon",
+          ),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: BODY_FIELD })]: shadowFieldRecord(
+            BODY_FIELD,
+            "Gone Soon",
+          ),
+        },
+        rows: {
+          [rowKeyOf({ table: TABLE, rowUid: ROW_UID })]: {
+            table: TABLE,
+            rowUid: ROW_UID,
+            scopeId: SCOPE_ID,
+            liveness: { state: "live" as const, hlc: stamp },
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+      },
+      overlay: {
+        fields: {
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: ID_FIELD })]: overlayField(ID_FIELD, String(ROW_UID)),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: TITLE_FIELD })]: overlayField(TITLE_FIELD, "Gone Soon"),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: BODY_FIELD })]: overlayField(BODY_FIELD, "Gone Soon"),
+        },
+        rows: { [rowKeyOf({ table: TABLE, rowUid: ROW_UID })]: overlayRowLive },
+      },
+    };
+
+    await store.domainTransaction().run(async (tx) => {
+      await store.commit(initial.revision, present);
+      await applyMaterializationBatch(tx, generated, buildMaterializationBatch(generated, initial, present));
+    });
+    expect(await domainRow(executor, String(ROW_UID))).toBeDefined();
+
+    // Snapshot / tombstone-floor purge: gone from shadow, nothing local owns it.
+    const gone: ClientDurableState = {
+      ...present,
+      revision: 2 as Revision,
+      shadow: { epoch: present.shadow.epoch, fields: {}, rows: {} },
+      overlay: { fields: {}, rows: {} },
+    };
+    await store.domainTransaction().run(async (tx) => {
+      await store.commit(present.revision, gone);
+      await applyMaterializationBatch(tx, generated, buildMaterializationBatch(generated, present, gone));
+    });
+
+    expect(await domainRow(executor, String(ROW_UID))).toBeUndefined();
+  });
+
+  it("createMaterializationHook diffs then applies", async () => {
+    const { executor, store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+    const hook = createMaterializationHook(generated);
+
+    const txn = pendingCreate(2_000, { title: "Via Hook", body: "Via Hook" });
+    const next: ClientDurableState = {
+      ...initial,
+      revision: 1 as Revision,
+      pendingTransactions: { [txn.localTxnRecordId]: txn },
+      overlay: {
+        fields: {
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: ID_FIELD })]: overlayField(ID_FIELD, String(ROW_UID)),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: TITLE_FIELD })]: overlayField(TITLE_FIELD, "Via Hook"),
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: BODY_FIELD })]: overlayField(BODY_FIELD, "Via Hook"),
+        },
+        rows: { [rowKeyOf({ table: TABLE, rowUid: ROW_UID })]: overlayRowLive },
+      },
+    };
+
+    await store.domainTransaction().run(async (tx) => {
+      await store.commit(initial.revision, next);
+      await hook(tx, initial, next);
+    });
+
+    const row = await domainRow(executor, String(ROW_UID));
+    expect(row?.["title"]).toBe("Via Hook");
+  });
+});

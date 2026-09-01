@@ -1,22 +1,37 @@
-// The asynchronous SQL port tests what "one transaction at a time" has to mean once a body can
-// `await`.
-//
-// One connection serves every tab of an origin, so a mutation in one tab and a sync applying a
-// batch for another overlap in ordinary use. SQLite answers a second `BEGIN` on an open connection
-// with an error, and a write that landed inside somebody else's transaction would roll back after
-// already telling its caller it had committed, breaking the guarantee an awaited mutator promises.
+/**
+ * The async SQL port over one connection. These cover the order queued
+ * statements reach it in, what a transaction excludes while it is open, and
+ * what an error leaves behind.
+ */
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { asyncSqlExecutor, type AsyncSqlExecutor } from "weftdb/shared";
-import { openSqliteExecutor } from "weftdb/server/node-sqlite";
+import {
+  asyncSqlExecutor,
+  serializeAsyncSql,
+  type AsyncSqlExecutor,
+  type AsyncSqlStatements,
+} from "weftdb/shared/sql/executor";
+import { openSqliteExecutor } from "weftdb/relay/storage/node-sqlite";
 
-test("a statement from outside waits for the transaction in flight and survives it rolling back", async () => {
-  using file = openSqliteExecutor(":memory:");
-  const executor = asyncSqlExecutor(file);
+test("queued statements reach the connection in call order when it answers out of order", async () => {
+  const backend = outOfOrderBackend();
+  const executor = serializeAsyncSql(backend.statements, () => undefined);
+
+  await Promise.all([
+    executor.run({ sql: "first", parameters: [] }),
+    executor.all({ sql: "second", parameters: [], decode: () => null }),
+    executor.run({ sql: "third", parameters: [] }),
+  ]);
+
+  assert.deepEqual(backend.log, ["first", "second", "third"], "the connection saw its own timings, not the queue");
+});
+
+test("a write from outside is not swept into a transaction that rolls back", async () => {
+  using database = openSqliteExecutor(":memory:");
+  const executor = asyncSqlExecutor(database);
   await executor.run({ sql: "CREATE TABLE probe (value TEXT)", parameters: [] });
 
-  // Held open across a turn of the loop, which is what an awaited write does between two of its
-  // statements.
+  // Held across a macrotask so the write from outside is issued while BEGIN is open.
   const inside = signal();
   const held = signal();
   const rolling = executor
@@ -31,8 +46,6 @@ test("a statement from outside waits for the transaction in flight and survives 
       () => "rolled back",
     );
 
-  // Issued with the transaction open and a statement of its own already in it, which is the only
-  // arrangement in which the two can collide.
   await inside.reached;
   const outside = executor.run({ sql: "INSERT INTO probe (value) VALUES (?)", parameters: ["outside"] });
   held.fire();
@@ -43,11 +56,8 @@ test("a statement from outside waits for the transaction in flight and survives 
 });
 
 test("a read from outside answers only once the transaction in flight has settled", async () => {
-  // One connection shows a statement its own open transaction has written, so a read that ran
-  // alongside would answer with rows that are not committed and may never be. A watched statement
-  // answering from those pushes ids for a row the file does not hold.
-  using file = openSqliteExecutor(":memory:");
-  const executor = asyncSqlExecutor(file);
+  using database = openSqliteExecutor(":memory:");
+  const executor = asyncSqlExecutor(database);
   await executor.run({ sql: "CREATE TABLE probe (value TEXT)", parameters: [] });
 
   const inside = signal();
@@ -75,12 +85,8 @@ test("a read from outside answers only once the transaction in flight has settle
 });
 
 test("a nested transaction runs inside the one that holds it", async () => {
-  // `SqliteClientStore` wraps its writes in a transaction while a caller may already hold an outer
-  // one (§5.2). A nested call that took its place in the queue would wait for the transaction its
-  // own caller is holding, which is a body that never returns and a connection nothing can reach
-  // again.
-  using file = openSqliteExecutor(":memory:");
-  const executor = asyncSqlExecutor(file);
+  using database = openSqliteExecutor(":memory:");
+  const executor = asyncSqlExecutor(database);
   await executor.run({ sql: "CREATE TABLE probe (value TEXT)", parameters: [] });
 
   await assert.rejects(() =>
@@ -92,16 +98,66 @@ test("a nested transaction runs inside the one that holds it", async () => {
       throw new Error("refused");
     }),
   );
-  // Both writes are gone, so the inner one was part of the outer transaction and went back with it.
-  assert.deepEqual(await values(executor), []);
 
-  // The connection is still usable, because a rollback that left a transaction open would fail the
-  // next write instead of this one.
+  assert.deepEqual(await values(executor), [], "the inner write committed on its own");
+
   await executor.run({ sql: "INSERT INTO probe (value) VALUES (?)", parameters: ["after"] });
   assert.deepEqual(await values(executor), ["after"]);
 });
 
-/** A point one half of a test waits for and the other half reaches. */
+test("an error reaches the caller unchanged and the connection keeps taking statements", async () => {
+  using database = openSqliteExecutor(":memory:");
+  const executor = asyncSqlExecutor(database);
+  await executor.run({ sql: "CREATE TABLE probe (value TEXT)", parameters: [] });
+
+  // Compared by identity, because a rethrown copy would lose what the caller threw.
+  const refused = new Error("refused");
+  await assert.rejects(
+    executor.transaction(() => {
+      throw refused;
+    }),
+    (error: unknown) => error === refused,
+  );
+
+  await assert.rejects(
+    executor.run({ sql: "INSERT INTO absent (value) VALUES (?)", parameters: ["x"] }),
+    /absent/u,
+    "a statement the connection refused resolved anyway",
+  );
+
+  await executor.run({ sql: "INSERT INTO probe (value) VALUES (?)", parameters: ["after"] });
+  assert.deepEqual(await values(executor), ["after"], "the queue stalled behind a rejection");
+});
+
+/**
+ * A connection whose later calls answer sooner than its earlier ones. Anything
+ * this records in call order was ordered by the queue and not by the timings.
+ */
+function outOfOrderBackend(): { readonly statements: AsyncSqlStatements; readonly log: readonly string[] } {
+  const log: string[] = [];
+  let pending = 3;
+  const finish = async (sql: string): Promise<void> => {
+    pending -= 1;
+    await new Promise((resolve) => setTimeout(resolve, pending * 25));
+    log.push(sql);
+  };
+  return {
+    log,
+    statements: {
+      all: async (statement) => {
+        await finish(statement.sql);
+        return [];
+      },
+      get: async (statement) => {
+        await finish(statement.sql);
+        return undefined;
+      },
+      run: async (statement) => finish(statement.sql),
+    },
+  };
+}
+
+/** Small barrier used to order concurrent executor calls deterministically. */
 function signal(): { readonly reached: Promise<void>; fire: () => void } {
   let fire = (): void => undefined;
   const reached = new Promise<void>((resolve) => {
@@ -112,7 +168,7 @@ function signal(): { readonly reached: Promise<void>; fire: () => void } {
 
 async function values(executor: AsyncSqlExecutor): Promise<readonly string[]> {
   return executor.all<string>({
-    sql: "SELECT value FROM probe ORDER BY value",
+    sql: "SELECT value FROM probe ORDER BY rowid",
     parameters: [],
     decode: (row) => String(row["value"]),
   });

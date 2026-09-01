@@ -1,269 +1,145 @@
 ---
 title: Reading data
-description: Query builders, query keys, generated decoders, the Database interface, relations, and nested records.
+description: Generated watch stores, narrowing a statement with Kysely, protocol columns, relationship joins, and hand-written statements.
 sidebar:
   order: 3
 ---
 
-Application code reads through the functions `weft generate` writes for each collection. A
-component reads a whole collection with `use<Collection>`, or part of one with
-`use<Collection>Query`, which takes a query builder and does the filtering, ordering, and paging
-in the database. Both take a `WeftSource` as their first argument. Against the client directly,
-reading means `WeftClient.getRow` and `WeftClient.listRows`.
+Application code reads through the `watch<Collection>` functions `weft generate` writes, one per
+collection. Each takes `db.query` and returns an `ExternalStore`: a pair of `subscribe` and
+`getSnapshot` holding decoded rows of that collection. [Using React](/guides/react/) covers binding
+a store to a component; everything below is the store itself.
 
-## The source a hook reads through
+## Reading a collection
 
-`WeftSource` is what every generated hook subscribes to. The generated bindings re-export it, so an
-application imports it from the same file as its row types:
+`watchTodos(db.query)` is every live row of `todos`. Passing a second argument narrows it, and the
+statement runs where the database is rather than over rows already on the page:
 
-```ts
-import type { LocalRow, ReactiveSqlQuery, RowSelect, SubscriptionEngine } from "weftdb/client";
+```ts title="src/store.ts"
+import type { WeftDatabase } from "weftdb/client";
+import type { ExternalStore } from "weftdb/client/query";
+import type { AppSchema } from "./generated/client.ts";
+import { watchTodos, type TodosRow } from "./generated/hooks.ts";
 
-export interface WeftSource {
-  readonly engine: SubscriptionEngine;
-  readonly rows: ReadonlyMap<string, LocalRow>;
-  readonly select: RowSelect;
-  readonly scopeId: string;
-  watch(query: ReactiveSqlQuery): Promise<void>;
-  unwatch(query: ReactiveSqlQuery): void;
+export type TodoDatabase = WeftDatabase<AppSchema>;
+
+export function todosStore(db: TodoDatabase): ExternalStore<readonly TodosRow[]> {
+  return watchTodos(db.query, (statement) => statement.orderBy("rank"));
 }
 ```
 
-`engine` is the subscription engine a component re-renders from, `rows` is the client's live row
-map, `scopeId` is the scope the device was hydrated for, and `select` answers which rows a
-statement matched, in order.
+Subscribing is what registers the statement. `getSnapshot()` answers `[]` until the first result
+arrives, and the listener runs when it does:
 
-`select` is a function rather than a database because the database is not on the thread that
-renders. It lives in a `SharedWorker`, and a compiled statement runs there. A `WeftClientMirror` is
-a `WeftSource` already: `select` reads the ids the worker last pushed, so it answers synchronously,
-which is what a snapshot read during render requires.
+```ts
+const store = todosStore(db);
+const unsubscribe = store.subscribe(() => {
+  render(store.getSnapshot());
+});
+```
 
-`select` returns `undefined` for a statement the source has no answer for, which covers a statement
-nobody registered and a statement whose first answer has yet to arrive. A statement that ran and
-matched nothing returns an empty array. Both render as an empty list, and the returned value is
-what tells a caller which of the two it is holding.
+Unsubscribing releases the registration. Registrations are counted by the statement's compiled SQL
+and parameters, so two callers reading one list are one statement and one result.
 
-`watch` and `unwatch` tell the worker that a statement is being read, so it re-runs that statement
-after every mutation. A mirror answers `select` out of what the worker last pushed, so a statement
-nobody registered has no answer for as long as the page is open. `use<Collection>Query` registers
-in an effect and hands the registration back on unmount, and registrations are counted, so two
-components reading one list are one statement in the worker.
+## Narrowing a statement
 
-:::note
-One `SharedWorker` per origin holds every database that origin has open, and every tab reads it
-over a port of its own. [Storage on the device](/guides/device-storage/) covers the worker and the
-mirror that carries its rows to the page.
-:::
+The callback receives a Kysely builder typed against the generated `Database`, so a predicate
+naming a field the schema does not declare, or comparing one against the wrong type, does not
+compile. Chain `where`, `orderBy`, `limit`, `offset`, and joins onto it:
 
-## Filtering, ordering, and paging
+```ts title="src/store.ts"
+import { watchTodoEvents, type TodoEventsRow } from "./generated/hooks.ts";
 
-`use<Collection>Query` takes a callback and hands it a statement over that collection. Chain
-`where`, `orderBy`, `limit`, and `offset` onto it:
-
-```tsx
-import { useTodosQuery } from "./generated/bindings.ts";
-import type { WeftSource } from "./generated/bindings.ts";
-
-export function OpenTodos({ source }: { source: WeftSource }) {
-  const todos = useTodosQuery(source, (todos) => todos.where("done", "=", false).orderBy("rank").limit(20));
-  return (
-    <ul>
-      {todos.map((todo) => (
-        <li key={todo.id}>{todo.title}</li>
-      ))}
-    </ul>
+export function activityStore(db: TodoDatabase): ExternalStore<readonly TodoEventsRow[]> {
+  return watchTodoEvents(db.query, (statement) =>
+    statement.where("kind", "in", ["added", "completed"]).orderBy("created", "desc").limit(8),
   );
 }
 ```
 
-The statement is typed against the generated `Database`, so a predicate naming a field the schema
-does not declare, or comparing one against the wrong type, does not compile.
+The callback must hand back a builder that still selects `_weft_row_uid`, and its return type says
+so. The row cache is keyed on that column, so a statement without it has nothing to key the rows
+it matched by.
 
-The statement arrives already selecting `id` and already constraining `scope_id`, and a callback
-can only add to it. Scoping is not the caller's to remember: one database file holds every scope a
-person is signed into, and a row id is unique only within its collection, so an unscoped statement
-can match another scope's row and hand it back under this scope's id.
+The compiler appends `<table>._weft_liveness_state = 'live'` to every table the statement reads
+from or joins to. A deleted row therefore leaves a result without the statement mentioning
+deletion, and [Row lifecycle](/concepts/row-lifecycle/) covers what sets that column.
 
-`use<Collection>Query` re-renders when the rows it selected change, on the same terms as every
-other generated hook. The statement decides which rows and in what order; the rows themselves come
-from the client's in-memory map, so a row that did not change is the same object it was and
-`React.memo` still skips it. The statement runs once per change rather than once per render.
+## Reading protocol columns
 
-## Reading a whole collection
+`Database` carries the `_weft_` columns the sync engine maintains beside the declared ones, so a
+statement may filter and order on them. [Protocol columns](/reference/protocol-columns/) lists what
+each one holds. A decoded row carries declared fields alone, so reading one of these columns means
+narrowing on it, or selecting it in a statement of your own.
 
-`use<Collection>` returns every row of a collection, ordered by one field:
+A list that marks unsent work narrows on `_weft_dirty` as a statement of its own:
 
-```tsx
-const todos = useTodos(source, "rank");
-```
-
-What it asks for is a `QueryKey`: one collection, the fields a row must carry, and at most one
-field to order by.
-
-```ts
-import type { FieldName, TableName } from "weftdb/core";
-
-export interface QueryKey {
-  readonly tableName: TableName;
-  readonly fields: readonly FieldName[];
-  readonly orderBy?: FieldName;
+```ts title="src/store.ts"
+export function unsentTodosStore(db: TodoDatabase): ExternalStore<readonly TodosRow[]> {
+  return watchTodos(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
 }
 ```
 
-A query key has no other members. There is no `where`, no `limit`, and no `offset`, and `orderBy`
-names one field rather than a list. The engine scans the client's row map, keeps the rows of the
-named collection that carry every listed field, and sorts them by `orderBy` ascending with `id` as
-the tiebreak. Values are compared as text, so a number field orders lexicographically.
+## Reading across a relationship
 
-Use `use<Collection>` for a collection a device holds all of, and `use<Collection>Query` when the
-answer is a part of one, is ordered by more than one field, or is a page. The query key path reads
-the row map alone and never touches `select`, so its cost grows with the rows the device holds.
+For each relationship the schema declares, `weft generate` writes a joined store named
+`watch<Collection>With<Relationship>`. It reads both collections and indexes the target rows once,
+then attaches each source row's match under the relationship's name.
 
-The generated helper `todosQuery(orderBy)` builds the key, and `queryKey(schema, table, options)`
-builds one for a query an application assembles itself. Both validate names against the schema and
-throw on a collection or field it does not declare.
+```ts title="src/store.ts"
+import { watchTodosWithEvents } from "./generated/hooks.ts";
 
-## Reading a row
-
-`getRow` returns one row or `undefined`, and `listRows` returns every row in a table:
-
-```ts
-import { rowId, tableName } from "weftdb/core";
-
-const task = client.getRow(tableName("tasks"), rowId("task-1"));
-const tasks = client.listRows(tableName("tasks"));
-```
-
-Both return a `MaterializedRow`: a frozen object with `id`, `scope_id`, `created`, and a `fields`
-map keyed by `FieldName`. That shape is the same for every collection, so a decoder is what turns
-it into the row type a collection actually promises. `weft generate` writes one decoder per
-collection:
-
-```ts title="src/generated/bindings.ts"
-export function decodeTodos(row: MaterializedRow): TodosRow {
-  return {
-    id: typeof row.fields.get(fieldName("id")) === "string" ? (row.fields.get(fieldName("id")) as string) : "",
-    scope_id:
-      typeof row.fields.get(fieldName("scope_id")) === "string"
-        ? (row.fields.get(fieldName("scope_id")) as string)
-        : "",
-    created:
-      typeof row.fields.get(fieldName("created")) === "string" ? (row.fields.get(fieldName("created")) as string) : "",
-    title: typeof row.fields.get(fieldName("title")) === "string" ? (row.fields.get(fieldName("title")) as string) : "",
-    notes: typeof row.fields.get(fieldName("notes")) === "string" ? (row.fields.get(fieldName("notes")) as string) : "",
-    done: row.fields.get(fieldName("done")) === true,
-    rank: typeof row.fields.get(fieldName("rank")) === "string" ? (row.fields.get(fieldName("rank")) as string) : "",
-    due_at:
-      typeof row.fields.get(fieldName("due_at")) === "number" ? (row.fields.get(fieldName("due_at")) as number) : null,
-    auto_delete_days:
-      typeof row.fields.get(fieldName("auto_delete_days")) === "number"
-        ? (row.fields.get(fieldName("auto_delete_days")) as number)
-        : null,
-  };
+export function todosWithEventsStore(db: TodoDatabase) {
+  return watchTodosWithEvents(db.query);
 }
 ```
 
-A query key and its decoder are paired by a `TypedQueryKey<Row>`, so passing the query key for one
-collection to the decoder for another is a compile error rather than a row that reads back wrong.
-[React](/guides/react/) covers how a component subscribes and re-renders when a result changes.
+A `hasMany` attaches an array, and every source row with no match gets the same empty array, so an
+unchanged row keeps its identity across reads. A `hasOne` attaches the target row or `undefined`,
+which is what a row pointing at a row this device has not pulled yet reads as.
 
-## The generated interface
+`relationships.ts` holds the lookup function each joined store is built from, named
+`<collection>_<relationship>Relation`. It takes the target rows, indexes them, and returns a
+function answering one source row, for a view that already holds both lists and wants to join them
+itself.
 
-Alongside the decoders, `weft generate` writes `Database` from the schema. It lists only the fields
-a collection declares. It is the interface a decoded row satisfies, and the one a query builder's
-statement is typed against:
+## Compiling a statement by hand
 
-```ts title="src/generated/database.d.ts"
-export interface Database {
-  todos: {
-    id: string;
-    scope_id: string;
-    created: string;
-    title: string;
-    notes: string;
-    done: boolean;
-    rank: string;
-    due_at: number | null;
-    auto_delete_days: number | null;
-  };
-  // todo_events follows the same pattern
-}
-```
-
-A declared field is stored in a column of its own, as the type it declares: a number as a number, a
-boolean as 1 or 0, a string, date, or enum as itself. That is what lets a statement compiled
-against `Database` match the rows the store wrote.
-
-The device's table carries further columns the sync engine reads and writes, listed in
-[Architecture](/concepts/architecture/). A decoded row is typed against `Database` alone, so none of
-them can appear in an editor's autocomplete for it.
-
-## Relations
-
-A collection's schema can declare a relationship with `S.hasMany` or `S.hasOne`, naming the
-related table and the two fields that join to it:
-
-```ts title="src/schema.ts"
-import { defineSchema, S } from "weftdb/schema";
-
-export const schema = defineSchema({
-  todos: S.collection({ title: S.string() }, { events: S.hasMany("todo_events", "id", "todo_id") }),
-  todo_events: S.eventLog({
-    todo_id: S.string(),
-  }),
-});
-```
-
-`weft generate` writes one accessor per declared relationship, named
-`<collection>_<relationship>Relation`. It takes the target rows and indexes them on the joining
-field, then returns a function that answers one source row from that index:
+Some statements the generated stores do not cover, such as an aggregate or a join across three
+collections. Compile one with `compileOnlyKysely` and wrap it with `reactiveSqlQuery`.
 
 ```ts title="src/reports.ts"
-import type { Database } from "./generated/database.d.ts";
-import { todos_eventsRelation } from "./generated/relationships.ts";
+import { compileOnlyKysely, reactiveSqlQuery, useWeftQuerySnapshot } from "weftdb/client/query";
+import type { ExternalStore, MaterializedRow, QueryContext, TableName } from "weftdb/client/query";
+import type { Database } from "./generated/database.ts";
 
-export function eventCounts(
-  todos: readonly Database["todos"][],
-  events: readonly Database["todo_events"][],
-): readonly number[] {
-  const eventsOfTodo = todos_eventsRelation(events);
-  return todos.map((todo) => eventsOfTodo(todo).length);
+// Built once: the statement takes no parameters, so every reader shares it.
+const openTodos = reactiveSqlQuery({
+  tableName: "todos" as TableName,
+  query: compileOnlyKysely<Database>()
+    .selectFrom("todos")
+    .select("_weft_row_uid")
+    .where("done", "=", false)
+    .orderBy("rank")
+    .compile(),
+});
+
+export function openTodosStore(context: QueryContext): ExternalStore<readonly MaterializedRow[]> {
+  return useWeftQuerySnapshot(context, openTodos);
 }
 ```
 
-The accessor performs no read. Its rows are the caller's, which for a rendered list means the rows
-a hook or a query has already returned. Building it once and calling it per row keeps a list at one
-pass over the targets; filtering the targets inside the loop instead costs a pass per row.
+`useWeftQuerySnapshot` is a plain function despite the name; it returns a store and calls no React
+hook. `reactiveSqlQuery` throws where the compiled SQL does not constrain `_weft_liveness_state`,
+which `compileOnlyKysely` is what supplies.
 
-A `hasMany` yields the matching target rows in the order they were given, and the same empty list
-every time nothing matches. A `hasOne` yields the target row, or `undefined` when this device does
-not hold it, which happens whenever a row points at a row that has yet to sync. Both keep the row
-type they were given, so target rows an application has added its own fields to come back with
-those fields intact.
+## Decoding a row
 
-## Nested records
+A store built by hand yields `MaterializedRow`: a `rowUid` and a map of field values, the same
+shape for every collection. The generated stores pair that with a decoder through
+`mapExternalStore`, which is what turns it into the collection's row type.
 
-A field name that contains a double underscore is a path into a nested object rather than a flat
-value. A field declared as `view_settings__sort_order` is stored as one column, and a decoded row
-exposes it as `view_settings.sort_order`:
-
-```ts title="src/schema.ts"
-import { defineSchema, S } from "weftdb/schema";
-
-export const schema = defineSchema({
-  custom_views: S.collection({
-    view_settings__sort_order: S.number(),
-    view_settings__column_width: S.number(),
-  }),
-});
-```
-
-`weft generate` writes one mapper per collection that needs it, named `map<Collection>Row`, which
-reassembles the paths before a decoder reads the result. Merge state stays attached to the flat
-column underneath, under the same [merge model](/concepts/merge-model/) that governs every other
-field, so two devices changing `sort_order` and `column_width` in the same record do not conflict
-with each other. A statement names the flat column, because that is the column the table has. Only
-what a read returns is nested.
-
-[Writing data](/guides/writing-data/) covers the other half of a generated collection: the
-mutators that write the rows a query reads back.
+A decoder throws a `TypeError` naming the collection, the field, the declared type, and the stored
+value when a value cannot be decoded. SQLite has no boolean and no object, so a `boolean` field is
+read back from `0` or `1` and a `json` field is parsed from text. Casting the column instead would
+hand back a number and a string.

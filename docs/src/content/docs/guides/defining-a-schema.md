@@ -1,154 +1,158 @@
 ---
 title: Defining a schema
-description: Collections, event logs, field types, merge annotations, relationships, and retention anchors.
+description: Collections, event logs, field types, merge annotations, relationships, and naming rules.
 sidebar:
   order: 1
 ---
 
-A schema is one TypeScript object, built with `defineSchema` and the `S` field builders. It is
-the source that generates the local SQLite tables, the row types, the typed write helpers, and
-the hash two devices compare to confirm they agree on the shape of the data. `defineSchema`
-takes a record of collections, checks every collection and field name in it, and returns the
-schema; `S` supplies the builders for fields, collections, and relationships.
-
-This schema extends the one [Quick start](/quick-start/) defines:
+A schema is one TypeScript module exporting a `SchemaDefinition`, built with `defineSchema` and the
+`S` field builders from `weftdb/schema`. `weft generate` reads that module and writes the local
+SQLite tables, the row types, the typed mutators, and the read hooks from it. The same module fixes
+the schema hash, the value a device and the relay compare to confirm they were built from one
+shape of the data.
 
 ```ts title="src/schema.ts"
-import { defineSchema, S, type DatabaseOf } from "weftdb/schema";
+import { defineSchema, S } from "weftdb/schema";
 
 export const schema = defineSchema({
-  tasks: S.collection(
+  todos: S.collection(
     {
+      id: S.string({ merge: "immutable" }),
       title: S.string(),
-      notes: S.string({ merge: "diff3" }),
-      rank: S.string({ merge: "fracIndex" }),
-      priority: S.number({ nullable: true }),
+      notes: S.string({ merge: "diff3", default: "" }),
       done: S.boolean(),
-      due_at: S.date({ nullable: true, retentionAnchor: true }),
-      status: S.enum(["open", "done"]),
-      metadata: S.json({ nullable: true }),
+      rank: S.string({ index: true }),
+      status: S.enum(["open", "blocked", "done"], { index: true }),
+      due_at: S.number({ nullable: true }),
+      labels: S.json({ as: "readonly string[]", default: [] }),
     },
-    { events: S.hasMany("task_events", "id", "task_id") },
+    { events: S.hasMany("todo_events", "id", "todo_id") },
   ),
-  task_events: S.eventLog({
-    task_id: S.string(),
+  todo_events: S.eventLog({
+    todo_id: S.string({ index: true }),
     kind: S.string(),
-    minutes: S.number(),
+    actor: S.string(),
+    created: S.number({ index: true }),
   }),
 });
-
-export type Database = DatabaseOf<typeof schema>;
 ```
 
 ## Choosing a collection or an event log
 
-`S.collection()` and `S.eventLog()` both take a record of field definitions and an optional
-relationships object. The difference is in the mutators `weft generate` writes for the result. A
-collection gets `create`, `update`, and `delete`; an event log gets `create` alone, so nothing in
-the generated interface lets an application revise or remove a row after writing it. An event log
-is a distinct kind rather than a collection an application merely refrains from updating, because
-the relay enforces the same insert-only rule independently of the mutators, which is what lets
-two devices append to the same history at once and converge without merging anything.
+`S.collection()` and `S.eventLog()` both take a record of field definitions and an optional record
+of relationships. They differ in what `weft generate` writes for the result. A collection gets
+`create`, `set`, `update`, `delete`, and `restore`; an event log gets `create` alone, so nothing in
+the generated interface revises or removes a row after it is written.
 
-## Choosing field types
+The kind stops at the device. The relay stores no record of which collection is an event log, so it
+applies whatever operation reaches it, and a device built against a different schema is not refused.
+Two devices appending to one history add two rows and have nothing to merge.
 
-`S` offers six field types: `string`, `number`, `boolean`, `json`, `date`, and `enum`. `number`
-and `boolean` store as an `INTEGER` column; the rest store as `TEXT`. `date` stores as an
-ISO-8601 string, so `due_at` above is exactly what a device writes and what the column holds.
-`json` stores its value as `TEXT` and carries the same scalar-or-array-or-object type sync itself
-moves. `enum` takes a non-empty list of string values, generates a column with a `CHECK`
-constraint, and narrows the row type to that union instead of the general `string`; `status`
-above accepts only `"open"` or `"done"`. Every builder also accepts `nullable`, which adds `null`
-to both the row type and the column; `priority`, `due_at`, and `metadata` above are nullable.
+## Choosing a field type
+
+Every builder returns a field definition carrying a type, a merge annotation, and a nullable flag.
+The type decides the TypeScript type of the decoded value and the SQLite column the value is stored
+in:
+
+| Builder       | TypeScript type                  | SQLite column         |
+| ------------- | -------------------------------- | --------------------- |
+| `S.string()`  | `string`                         | `TEXT`                |
+| `S.number()`  | `number`                         | `INTEGER`             |
+| `S.boolean()` | `boolean`                        | `INTEGER`, 0 or 1     |
+| `S.date()`    | `string`                         | `TEXT`                |
+| `S.enum()`    | the union of the declared values | `TEXT` with a `CHECK` |
+| `S.json()`    | the declared type, or `unknown`  | `TEXT`                |
+
+`S.enum()` takes a non-empty array of strings as its first argument and refuses a repeated value.
+`S.date()` holds whatever string the application writes; the library imposes no format on it.
+Passing `{ nullable: true }` to any builder adds `| null` to the decoded type.
+
+Every domain column is declared without `NOT NULL`, whatever the field's `nullable` flag says. A
+field left out of a `create` is absent rather than null, and [Row
+lifecycle](/concepts/row-lifecycle/) covers what a device reads for it.
 
 ### Typing a json field
 
-A `json` field with nothing more said about it reads as `unknown`, because the schema does not fix
-its shape. Where an application does have a type for it, `as` names that type and `from` says where
-to import it:
+A `json` field reads as `unknown` until the schema says otherwise. `as` names the TypeScript type
+to emit instead, and `from` names the module to import it from:
 
 ```ts
-metadata: S.json({ as: "TaskMetadata", from: "../metadata.ts", nullable: true }),
+labels: S.json({ as: "readonly string[]", default: [] }),
+metadata: S.json({ as: "TodoMetadata", from: "../metadata.ts", nullable: true }),
 ```
 
-The generated row type, mutation type, Kysely column, and decoder all say `TaskMetadata` where they
-would otherwise say `unknown`, so neither reading the field nor writing a typed value to it costs a
-cast. `from` is written the way the generated files import it, relative to the `--out` directory
-and next to `bindings.ts`. Leave it off for a type expression that needs no import, such as
-`S.json({ as: "readonly string[]" })`. Keeping the declared type JSON-serialisable is the author's
-job: a value is stored the way sync moves it, and the generated bindings refuse a declared type
-that reduces to methods, as `Date` and `Map` do. The type name is a local concern of the generated
-code and does not enter the schema hash, so declaring one on a field that already exists is not a
-change other devices have to agree to.
+`from` is resolved relative to the `--out` directory, because the generated files are what import
+it. Leave `from` off for a type expression that needs no import. A name given with `from` must be a
+single identifier, and `defineSchema` throws on anything else.
 
-## Annotating fields
+The generated `database.ts` carries a compile-time check that each declared type holds only values
+JSON can represent, so declaring `Date` or `Map` fails to compile rather than failing at encode
+time. A `json` value is encoded through a stable stringify, so two devices writing the same object
+produce the same bytes whatever order they built its keys in.
 
-### Merge strategy
+## Annotating a field
 
-Every field carries a `merge` option, defaulting to `lww`. [Merge model](/concepts/merge-model/)
-covers the mechanics in full; the values are:
+### Choosing a merge annotation
 
-| Value       | What it does                                                                                         |
-| ----------- | ---------------------------------------------------------------------------------------------------- |
-| `lww`       | Keeps whichever edit has the later clock reading, compared the same way on every device              |
-| `diff3`     | Merges edits to different lines of text, with marker syntax where two devices changed the same lines |
-| `fracIndex` | Lets any device reorder rows by writing one rank, without renumbering the rows around it             |
-| `immutable` | Accepts the first write and rejects every later one                                                  |
+Every field carries a `merge` option. [Merge model](/concepts/merge-model/) covers the mechanics:
 
-`title` above keeps the default. `notes` uses `diff3` because two devices editing the same
-paragraph under `lww` would discard one edit entirely. `rank` uses `fracIndex` because reordering
-a list under `lww` would otherwise mean rewriting every row between the old position and the new
-one. Reach for `immutable` on a value nothing should revise after creation, which is how the base
-fields below are declared.
+| Value       | What it does                                                                                 |
+| ----------- | -------------------------------------------------------------------------------------------- |
+| `lww`       | Keeps whichever edit carries the later clock reading, compared the same way on every device  |
+| `diff3`     | Merges edits to different lines of one text field, where neither side changed the line count |
+| `immutable` | Refuses every write after the transaction that created the row                               |
 
-### Retention anchors
+`lww` is the default. A `diff3` field whose two versions have unequal line counts, which is what
+inserting or deleting a line produces, conflicts as a whole rather than line by line. `diff3` is
+accepted only on `S.string()`, and any other builder throws as soon as the field is declared.
+`immutable` is refused locally: `set` and `update` throw a `MutationError` carrying
+`schema_violation` rather than reaching the relay.
 
-`retentionAnchor` marks the field a retention policy measures a row's age from, as on `due_at`
-above. [Retention and deletion](/guides/retention-and-deletion/) covers how a device computes an
-expiry date from it and pushes the resulting deletes.
+### Indexing a field
 
-### Relationships
+`index: true` adds `CREATE INDEX <collection>_<field>` to the client DDL. Index it where a
+statement narrows or orders on the field, such as `rank` and `status` above. SQLite keeps indexes
+and tables in one namespace, so an index name that collides with a collection name throws.
+
+### Defaulting an absent field
+
+`default` is a read-time value for a field a row does not carry. Nothing writes it, nothing sends
+it, and it is excluded from the schema hash. It covers rows created before the field existed:
+`notes` above reads as `""` on a row written by an earlier build. `weft doctor` requires either a
+default or `nullable: true` on a field added to an existing collection.
+
+## Declaring a relationship
 
 A collection's second argument declares its relationships, built with
 `S.hasMany(table, localField, foreignField)` and `S.hasOne(table, localField, foreignField)`.
-Above, `tasks` declares `events` as `S.hasMany("task_events", "id", "task_id")`, naming the
-related table and the field on each side that joins them. `weft generate` turns that declaration
-into a `tasks_eventsRelation()` accessor, which indexes the `task_events` rows an application
-already holds and answers one task's events from that index; see
-[Reading data](/guides/reading-data/) for how a view calls it. Declare a relationship wherever a
-view renders rows of one collection against rows of another, so that the join fields are written
-down once, in the schema, rather than at each place that resolves them.
+`defineSchema` resolves each one against the schema and throws when the table or either field is
+not declared. `weft generate` turns each declaration into a lookup function and a joined read hook,
+which [Reading data](/guides/reading-data/) covers.
 
-## Base fields and reserved names
+A join reads declared fields. The row uid the protocol allocates is not one of them, so a
+collection on either side of a join declares an `id` field of its own, as `todos` does above.
+Marking it `merge: "immutable"` is what stops a foreign key from being pointed somewhere else after
+the row exists.
 
-Every collection and event log carries three fields the framework adds automatically: `id` and
-`scope_id`, both `string` and `immutable`, and `created`, a `date` and `immutable`. They are not
-written into the fields object passed to `S.collection` or `S.eventLog`; each builder adds them to
-the definition it returns, and the relay rejects any attempt to modify them, using the
-`base_field_violation` reason.
+## Naming collections and fields
 
-A field name beginning with `_weft_` is refused by `defineSchema`, because that prefix is reserved
-for the columns codegen adds itself, such as `_weft_rev` and `_weft_dirty`. Naming a field
-`_weft_anything` throws before the schema reaches `weft generate`.
+`defineSchema` checks every collection and field name before returning the schema, and throws on
+the first name it refuses:
 
-## Naming rules
+- An empty name.
+- A name holding a control character, which cannot survive as a column name.
+- A name beginning with `_weft_`, the prefix reserved for the columns codegen adds.
+- Two collections, or two fields of one collection, that differ only in the case of an ASCII
+  letter, because SQLite reads them as one identifier.
 
-`defineSchema` checks every collection and field name before returning the schema. A name must be
-at least one character long and must not contain a control character. A control character does
-not survive being written down: SQLite stops reading an identifier at the first NUL byte it
-contains, so two different names could end up as the same shortened column. Both checks apply
-identically to collection names and to field names.
+`weft generate` adds one more check. It capitalises each collection name into a TypeScript
+identifier, so `todo_events` and `todoEvents` produce the same one, and the command refuses to run
+rather than let one collection's hooks and mutators overwrite the other's. Renaming one of the two
+is the only fix.
 
-`weft generate` adds a further check once it capitalises each collection name into a TypeScript
-identifier: `todo_events` and `todoEvents` produce the same identifier, and the command refuses to
-run rather than let one collection's query, decoder, hook, and mutators overwrite the other's.
-Renaming one of the colliding collections is the only fix, which is worth knowing before that
-error is the first time it comes up.
+## Setting the schema version
 
-## Typing the database with `DatabaseOf`
-
-`DatabaseOf<typeof schema>` maps a schema to a record with one property per collection, each
-holding the entity type `S.collection` or `S.eventLog` produced for it: `nullable` fields carry
-`| null`, and an `enum` field is narrowed to its literal values rather than the general `string`.
-The schema above exports this as `Database`, and a project uses that type wherever it needs the
-shape of a row, such as a function that accepts one.
+`defineSchema` takes the schema version as its second argument, defaulting to `1`. The relay binds
+a version to the hash it first saw for it and refuses any later handshake presenting that version
+with a different hash. [Changing the schema](/guides/schema-changes/) covers when to raise it and
+what the relay does with each outcome.

@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+
+    // The packages publish `.ts` through their `exports` maps with no build
+    // step, so Node resolves the source directly. NodeNext requires an
+    // explicit extension, and a bundler accepts one, which lets one
+    // convention serve `node weft …`, Vite, and vitest alike. Emitting from
+    // these specifiers later needs `rewriteRelativeImportExtensions`.
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+
+    "strict": true,
+    "noUnusedLocals": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "skipLibCheck": true,
+
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "ESNext.Disposable", "DOM", "DOM.Iterable"]
+  }
+}

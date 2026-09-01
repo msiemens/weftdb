@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Weft minimal browser example</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0 auto;
+        padding: 2rem;
+        max-width: 42rem;
+        font:
+          15px/1.55 ui-sans-serif,
+          system-ui,
+          sans-serif;
+      }
+      h1 {
+        font-size: 1.1rem;
+        margin: 0 0 1.5rem;
+      }
+      #status {
+        padding: 0.5rem 0.75rem;
+        border-radius: 6px;
+        background: color-mix(in srgb, currentColor 8%, transparent);
+        font-variant-numeric: tabular-nums;
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+      }
+      li {
+        display: flex;
+        gap: 0.5rem;
+        align-items: baseline;
+        padding: 0.35rem 0;
+      }
+      li.dirty::after {
+        content: "unsent";
+        opacity: 0.6;
+        font-size: 0.8em;
+      }
+      button {
+        font: inherit;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Weft minimal browser example</h1>
+    <p id="status" data-testid="status">starting…</p>
+    <p>pending: <span id="pending" data-testid="pending">0</span></p>
+    <p>
+      <button id="add" data-testid="add">Add note</button>
+    </p>
+    <ul id="notes" data-testid="notes"></ul>
+    <h2>Quarantine (<span id="quarantine-count" data-testid="quarantine-count">0</span>)</h2>
+    <ul id="quarantine" data-testid="quarantine"></ul>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

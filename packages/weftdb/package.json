@@ -3,28 +3,46 @@
   "version": "0.0.0",
   "license": "MPL-2.0",
   "type": "module",
+  "scripts": {
+    "test": "vitest run --root src",
+    "typecheck": "tsc --noEmit -p src/tsconfig.json",
+    "fuzz": "tsx src/tests/world.fuzz.ts",
+    "search": "tsx src/tests/world.search.ts",
+    "example:generate": "tsx src/examples/browser/generate.ts",
+    "example": "pnpm example:generate && vite --config src/examples/browser/vite.config.ts",
+    "example:relay": "WEFT_TOKENS=dev-token:dev-user:example-scope tsx src/relay/main.ts",
+    "test:e2e": "vitest run --config src/e2e/vitest.config.ts",
+    "test:e2e:browser": "playwright test --config src/e2e/playwright/playwright.config.ts"
+  },
   "exports": {
-    ".": "./src/index.ts",
-    "./core": "./src/core.ts",
-    "./shared": "./src/shared/index.ts",
-    "./schema": "./src/schema.ts",
     "./client": "./src/client/index.ts",
-    "./client/sqlite": "./src/client/sqlite.ts",
-    "./client/wasm-sqlite": "./src/client/wasm-sqlite.ts",
-    "./client/worker-entry": "./src/client/worker-entry.ts",
-    "./client/worker-host": "./src/client/worker-host.ts",
-    "./server": "./src/server/index.ts",
-    "./server/sqlite": "./src/server/sqlite.ts",
-    "./server/node-sqlite": "./src/server/node-sqlite.ts",
-    "./server/snapshot": "./src/server/snapshot.ts",
-    "./server/relay": "./src/server/relay.ts",
-    "./server/serve": "./src/server/serve.ts",
-    "./server/websocket": "./src/server/websocket.ts",
-    "./server/websocket-frames": "./src/server/websocket-frames.ts",
-    "./server/jwt": "./src/server/jwt.ts",
-    "./codegen": "./src/codegen/index.ts"
+    "./client/query": "./src/client/query/index.ts",
+    "./client/storage/node": "./src/client/storage/node.ts",
+    "./codegen": "./src/codegen/index.ts",
+    "./codegen/dsl": "./src/codegen/dsl.ts",
+    "./codegen/generate": "./src/codegen/generate.ts",
+    "./core/protocol": "./src/core/protocol/index.ts",
+    "./core/relay/core": "./src/core/relay/core.ts",
+    "./relay": "./src/relay/index.ts",
+    "./relay/http/handler": "./src/relay/http/handler.ts",
+    "./relay/http/serve": "./src/relay/http/serve.ts",
+    "./relay/persistence/ddl": "./src/relay/persistence/ddl.ts",
+    "./relay/persistence/sqlite": "./src/relay/persistence/sqlite.ts",
+    "./relay/storage/node-sqlite": "./src/relay/storage/node-sqlite.ts",
+    "./schema": "./src/schema.ts",
+    "./shared/sql/executor": "./src/shared/sql/executor.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.62.1",
+    "@types/node": "^26.4.0",
+    "fast-check": "^4.9.0",
+    "tsx": "^4.23.13",
+    "typescript": "^7.0.2",
+    "vite": "^8.2.2",
+    "vitest": "^4.1.11"
   },
   "dependencies": {
-    "kysely": "^0.29.5"
+    "kysely": "^0.29.5",
+    "wa-sqlite": "github:rhashimoto/wa-sqlite#2bf1c59d89eb6497535a4217bc62fec68a0bb994"
   }
 }

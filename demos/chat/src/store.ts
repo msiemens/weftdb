@@ -1,48 +1,38 @@
-// What remains here, once the library and codegen have taken their share, is which scope this
-// visitor is on, the heartbeat that keeps this tab's device record current, and what a row looks
-// like once the client's own knowledge is added to it. Row types, decoding, queries, mutators and
-// hooks come from `src/generated`, which `weft generate` writes from the schema; the database,
-// the worker that holds it and the sync session all come from `openWeftDatabase`.
-import { deviceId as toDeviceId, rowId, type DeviceId, type RowId } from "weftdb/core";
-import type { SessionStatus, StorageLike, WeftClientMirror } from "weftdb/client";
-import {
-  dropIfRowIsGone,
-  openDemoDatabase,
-  DemoSync,
-  type DemoDatabase,
-  type DemoOpenOverrides,
-} from "weftdb-demo-shared/open";
-import { tabIdentity, type TabIdentity } from "weftdb-demo-shared/identity";
-import { schema } from "./schema.ts";
+/**
+ * What remains once the library and codegen have taken their parts: the
+ * statements the page reads, the writes it makes, and the presence rule.
+ *
+ * Row types, decoders, watches and mutators come from `src/generated`, which
+ * `weft generate` writes from the schema. The database, the worker holding it
+ * and the sync session come from `openDemoDatabase`.
+ *
+ * Nothing here holds the database. A component reads it from `WeftProvider`
+ * and passes it in, so no value in this module can be read before something
+ * has subscribed to it.
+ */
+
+import { openDemoDatabase, type DemoDatabase, type DemoOpenOverrides } from "weftdb-demo-shared/open";
+import { tabIdentity, type KeyValueStorage, type TabIdentity } from "weftdb-demo-shared/identity";
+import type { RowUid, WeftDatabase } from "weftdb/client";
+import type { ExternalStore } from "weftdb/client/query";
 import { DEMO } from "./scope.ts";
 import relayWorkerUrl from "./relay-worker.ts?sharedworker&url";
 import storageWorkerUrl from "./storage-worker.ts?sharedworker&url";
-import {
-  decodeDevices,
-  decodeMessages,
-  devicesMutators,
-  devicesQuery,
-  devicesTable,
-  messagesMutators,
-  messagesQuery,
-  messagesTable,
-  type DevicesMutators,
-  type DevicesRow,
-  type MessagesMutators,
-  type MessagesRow,
-} from "./generated/bindings.ts";
+import { configureClient, type AppSchema } from "./generated/client.ts";
+import { watchDevices, watchMessages, type DevicesRow, type MessagesRow } from "./generated/hooks.ts";
+import { createDevices, createMessages, updateDevices } from "./generated/mutators.ts";
 
-export { devicesQuery, messagesQuery, useDevicesQuery, useMessages } from "./generated/bindings.ts";
-export type { DevicesRow, MessagesRow } from "./generated/bindings.ts";
+export type { DevicesRow, MessagesRow };
+export type ChatDatabase = WeftDatabase<AppSchema>;
 
 /** How often a tab rewrites its own device record. */
 export const HEARTBEAT_MS = 5_000;
 /** How long after its last heartbeat a device still counts as connected. */
 export const PRESENT_MS = 15_000;
 
-/** A message as the log needs it, the generated row type extended with what only the client knows. */
+/** A message as the log needs it, the generated row type plus what only the client knows. */
 export interface MessageView extends MessagesRow {
-  /** Local work the server has not acknowledged. */
+  /** Local work no relay has acknowledged, read off `_weft_dirty` (§2.12). */
   readonly dirty: boolean;
   /** Written by this tab. */
   readonly mine: boolean;
@@ -54,178 +44,142 @@ export interface DeviceView extends DevicesRow {
   readonly self: boolean;
 }
 
-export type StoreStatus = SessionStatus;
+// ===========================================================================
+// Opening
+// ===========================================================================
 
-export interface ChatStoreOptions {
+export interface WindowStorages {
+  readonly sessionStorage: KeyValueStorage;
+  readonly localStorage: KeyValueStorage;
+}
+
+export interface ChatApp {
   readonly identity: TabIdentity;
-  readonly database: DemoDatabase;
-  readonly now?: (() => number) | undefined;
+  readonly database: DemoDatabase<AppSchema>;
+  readonly db: ChatDatabase;
 }
 
-export interface WindowLike {
-  readonly sessionStorage: StorageLike;
-  readonly localStorage: StorageLike;
+/**
+ * Opens this tab's database.
+ *
+ * The scope comes from local storage, so every tab of this browser joins the
+ * same room while another visitor gets their own. The namespace comes from
+ * session storage, so each tab is a database of its own, which is what puts a
+ * second chip on the device strip when a second tab opens.
+ */
+export async function openChatApp(window: WindowStorages, overrides?: DemoOpenOverrides): Promise<ChatApp> {
+  const identity = await tabIdentity(window.sessionStorage, window.localStorage, { demo: DEMO });
+  const database = await openDemoDatabase<AppSchema>({
+    configure: configureClient,
+    identity,
+    storageWorker: storageWorkerUrl,
+    relayWorker: relayWorkerUrl,
+    ...(overrides === undefined ? {} : { overrides }),
+  });
+  return { identity, database, db: database.db };
 }
 
-export class ChatStore {
-  readonly identity: TabIdentity;
-  readonly database: DemoDatabase;
-  /**
-   * The mirror of the client the storage worker holds. React hooks read from it and mutators
-   * write through it. It is a `WeftSource`, so both `use<Collection>` and `use<Collection>Query`
-   * work over it, the second because there is a real SQLite on the other side of the port for a
-   * compiled statement to run against.
-   */
-  readonly source: WeftClientMirror;
-  /** This tab as the relay knows it, minted by `openWeftDatabase` under this tab's namespace. */
-  readonly deviceId: DeviceId;
-  readonly messages: MessagesMutators;
-  readonly devices: DevicesMutators;
-  /** The status pills, the online toggle, and the verbs the header's buttons call. */
-  readonly connection: DemoSync;
-  readonly now: () => number;
+// ===========================================================================
+// Statements
+// ===========================================================================
 
-  constructor(options: ChatStoreOptions) {
-    this.identity = options.identity;
-    this.database = options.database;
-    this.source = options.database.weft.source;
-    this.deviceId = toDeviceId(this.source.deviceId);
-    this.connection = new DemoSync(options.database);
-    this.now = options.now ?? (() => Date.now());
-    // A `notify` callback is not used, because the worker's echo wakes the subscriptions when the
-    // change arrives, and a callback fired when the mutator returns would wake them before there
-    // was anything new.
-    this.messages = messagesMutators(this.source);
-    this.devices = devicesMutators(this.source);
-  }
-
-  /**
-   * Opens this tab's database.
-   *
-   * The scope comes from local storage, so every tab of this browser joins the same room while
-   * another visitor gets their own. The namespace comes from session storage, so **each tab is a
-   * database of its own**, with its own client in the storage worker, its own file and its own
-   * device id, which is what puts a second chip on the device strip when you open a second tab.
-   */
-  static async open(window: WindowLike, overrides?: DemoOpenOverrides): Promise<ChatStore> {
-    const identity = await tabIdentity(window.sessionStorage, window.localStorage, { demo: DEMO });
-    const database = await openDemoDatabase({
-      schema,
-      scopeId: identity.scopeId,
-      namespace: `weftdb-demo/${DEMO}/${identity.deviceId}`,
-      worker: storageWorkerUrl,
-      relayWorker: relayWorkerUrl,
-      ...(overrides === undefined ? {} : { overrides }),
-    });
-    return new ChatStore({ identity, database });
-  }
-
-  /** Starts the heartbeat that puts this tab on the device strip. */
-  start(): () => void {
-    // The heartbeat rewrites a row it read a moment earlier, and a pull landing in between takes
-    // that row away, so every five seconds for as long as the tab is open there is a write that can
-    // find nothing to write to.
-    dropIfRowIsGone(this.touch());
-    const timer = setInterval(() => dropIfRowIsGone(this.touch()), HEARTBEAT_MS);
-    return () => clearInterval(timer);
-  }
-
-  /**
-   * Rewrites this tab's device record. The first one creates the row and every one after it is
-   * an update. A device record is a current value; a message is a fact that already happened.
-   */
-  async touch(): Promise<void> {
-    const id = String(this.deviceId);
-    const values = { label: this.identity.label, last_seen: this.now() };
-    if (this.source.getRow(devicesTable, rowId(id)) === undefined) {
-      await this.devices.create(id, values);
-      return;
-    }
-    await this.devices.update(id, values);
-  }
-
-  /** Adds what only the client knows to a decoded message. */
-  view(row: MessagesRow): MessageView {
-    return {
-      ...row,
-      dirty: this.source.isRowDirty(messagesTable, rowId(row.id)),
-      mine: row.device === String(this.deviceId),
-    };
-  }
-
-  /**
-   * The device strip. Everything that has ever joined this room, in the order the statement that
-   * selected it put them.
-   *
-   * That order is a total one over a key the row cannot change, since a device id is written when
-   * the row is created and is immutable after it, so the strip holds still while heartbeats land.
-   * `last_seen` is the value every heartbeat rewrites, which makes it the one field a stable order
-   * cannot read. What is added here is what the row itself cannot carry, whether the heartbeat is
-   * recent enough to call the device present and whether it is this tab.
-   */
-  presence(rows: readonly DevicesRow[]): readonly DeviceView[] {
-    const cutoff = this.now() - PRESENT_MS;
-    return rows.map((row) => ({
-      ...row,
-      here: row.last_seen >= cutoff,
-      self: row.id === String(this.deviceId),
-    }));
-  }
-
-  /** The log outside a render, ordered as the page shows it. */
-  rows(): readonly MessageView[] {
-    return this.source.engine
-      .getSnapshot(messagesQuery("created"), this.source.rows.values())
-      .rows.map((row) => this.view(decodeMessages(row)));
-  }
-
-  /** The device records outside a render. */
-  deviceRows(): readonly DevicesRow[] {
-    return this.source.engine
-      .getSnapshot(devicesQuery("id"), this.source.rows.values())
-      .rows.map((row) => decodeDevices(row));
-  }
-
-  status(): StoreStatus {
-    return this.connection.status();
-  }
-
-  subscribeStatus(listener: () => void): () => void {
-    return this.connection.subscribe(listener);
-  }
-
-  get online(): boolean {
-    return this.connection.online;
-  }
-
-  setOnline(online: boolean): void {
-    this.connection.setOnline(online);
-  }
-
-  async discardQuarantine(): Promise<void> {
-    await this.connection.discardQuarantine();
-  }
-
-  /** Posts a message. Append-class rows carry no update, so this is the only write there is. */
-  async send(body: string): Promise<void> {
-    const trimmed = body.trim();
-    if (trimmed === "") return;
-    await this.messages.create(newMessageId(), {
-      body: trimmed,
-      device: String(this.deviceId),
-      author: this.identity.label,
-    });
-  }
-
-  async sync(): Promise<void> {
-    await this.connection.sync();
-  }
-
-  async dispose(): Promise<void> {
-    await this.database.dispose();
-  }
+/** The log, oldest first, which is the order the page reads in. */
+export function messagesStore(db: ChatDatabase): ExternalStore<readonly MessagesRow[]> {
+  return watchMessages(db.query, (statement) => statement.orderBy("created"));
 }
 
-export function newMessageId(): RowId {
-  return rowId(`message-${crypto.randomUUID()}`);
+/**
+ * The device strip. The `where` guards against a device row whose label has
+ * not arrived yet, such as a create still crossing or a partial pull, which
+ * would otherwise render as a nameless chip.
+ *
+ * The order is a total one over a key the row cannot change, because
+ * `device_id` is `immutable` (§7.2) and refused after the transaction that
+ * wrote it, so the strip holds still while heartbeats land. `last_seen` is
+ * what every heartbeat rewrites, which makes it the one field a stable order
+ * cannot read.
+ */
+export function devicesStore(db: ChatDatabase): ExternalStore<readonly DevicesRow[]> {
+  return watchDevices(db.query, (statement) => statement.where("label", "!=", "").orderBy("device_id"));
+}
+
+/** Messages this device holds unsettled intent for (§2.12). */
+export function unsentMessagesStore(db: ChatDatabase): ExternalStore<readonly MessagesRow[]> {
+  return watchMessages(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+}
+
+/** Adds what only the client knows to a decoded message. */
+export function messageView(row: MessagesRow, identity: TabIdentity, dirty: ReadonlySet<string>): MessageView {
+  return {
+    ...row,
+    dirty: dirty.has(String(row.rowUid)),
+    mine: row.device === identity.deviceId,
+  };
+}
+
+/**
+ * Who is in the room. A row whose last heartbeat is older than the window
+ * reads as gone, which the row itself cannot say because it holds a time and
+ * not a verdict.
+ */
+export function presence(rows: readonly DevicesRow[], identity: TabIdentity, nowMs: number): readonly DeviceView[] {
+  const cutoff = nowMs - PRESENT_MS;
+  return rows.map((row) => ({
+    ...row,
+    here: row.last_seen >= cutoff,
+    self: row.device_id === identity.deviceId,
+  }));
+}
+
+// ===========================================================================
+// Writes
+// ===========================================================================
+
+/** Posts a message. Append-class rows take no update, so this is the only write there is. */
+export async function sendMessage(db: ChatDatabase, identity: TabIdentity, body: string, nowMs: number): Promise<void> {
+  const trimmed = body.trim();
+  if (trimmed === "") return;
+  await createMessages(db, {
+    body: trimmed,
+    device: identity.deviceId,
+    author: identity.label,
+    created: nowMs,
+  });
+}
+
+/**
+ * Writes this tab's first device record and answers with the row it took.
+ *
+ * Separate from `touchDevice` because creating is the one thing a tab must do
+ * exactly once. The caller holds the answer, and a second call would put a
+ * second row on the strip under one device id.
+ */
+export async function claimDeviceRow(db: ChatDatabase, identity: TabIdentity, nowMs: number): Promise<RowUid> {
+  const created = await createDevices(db, {
+    device_id: identity.deviceId,
+    label: identity.label,
+    last_seen: nowMs,
+  });
+  if (created.rowUid === null) {
+    throw new Error("the device record was accepted without a row uid");
+  }
+  return created.rowUid;
+}
+
+/**
+ * Rewrites this tab's device record. A device record is a current value; a
+ * message is a fact that already happened.
+ */
+export async function touchDevice(
+  db: ChatDatabase,
+  identity: TabIdentity,
+  rowUid: RowUid,
+  nowMs: number,
+): Promise<void> {
+  await updateDevices(db, rowUid, { label: identity.label, last_seen: nowMs });
+}
+
+/** This tab's device row among the ones on screen, by the id it wrote. */
+export function ownDeviceRow(rows: readonly DevicesRow[], identity: TabIdentity): RowUid | null {
+  return rows.find((row) => row.device_id === identity.deviceId)?.rowUid ?? null;
 }

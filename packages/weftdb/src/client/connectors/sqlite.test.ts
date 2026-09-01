@@ -1,0 +1,251 @@
+/**
+ * `RowCache` live-query cache: `rows` and watched `results` must stay in
+ * sync from `ChangeSet`s. A result set frozen at `watch` time would leave
+ * later inserts permanently absent from live queries.
+ *
+ * Joined queries can move when a table other than `query.tableName` changes.
+ * Shadow-only changes must not re-run (§8.21); `resetAll` includes no rows
+ * (§5.14). Watch is ref-counted by `queryCacheKey`.
+ *
+ * Runs against `node:sqlite` through `asyncSqlExecutor`.
+ */
+import { describe, expect, it } from "vitest";
+
+import type { ChangeSet, ChangedRow } from "../api.ts";
+import type { FieldName, Revision, RowUid, ScopeId, TableName } from "../../core/protocol/index.ts";
+import { asyncSqlExecutor, type AsyncSqlExecutor, type SqlStatement } from "../../shared/sql/executor.ts";
+import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
+import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
+import { defineSchema, S } from "../../codegen/dsl.ts";
+import { installClientSchema } from "../persistence/sqlite.ts";
+import { reactiveSqlQuery, type ReactiveSqlQuery } from "../query/index.ts";
+import { LIVENESS_STATE_COLUMN } from "../query/index.ts";
+import { RowCache } from "./sqlite.ts";
+
+const NOTES = "notes" as TableName;
+const TAGS = "tags" as TableName;
+
+const definition = defineSchema({
+  notes: S.collection({ title: S.string(), pinned: S.boolean() }),
+  tags: S.collection({ label: S.string() }),
+});
+
+const schema = buildSchemaDescriptor(definition, { scopeId: "scope-1" as ScopeId });
+
+/** Query emitted by a generated live-notes hook. */
+function liveNotes(): ReactiveSqlQuery {
+  return reactiveSqlQuery({
+    tableName: NOTES,
+    query: {
+      sql: `SELECT _weft_row_uid FROM "notes" WHERE ${LIVENESS_STATE_COLUMN} = 'live' ORDER BY _weft_row_uid`,
+      parameters: [],
+    },
+  });
+}
+
+/**
+ * Joined query: `tableName` is `notes`, but the result also moves when
+ * `tags` changes: `ReactiveSqlQuery.tableName` alone cannot scope that.
+ */
+function taggedNotes(): ReactiveSqlQuery {
+  return reactiveSqlQuery({
+    tableName: NOTES,
+    query: {
+      sql:
+        `SELECT notes._weft_row_uid FROM "notes" JOIN "tags" ON tags.label = notes.title ` +
+        `WHERE notes.${LIVENESS_STATE_COLUMN} = 'live' AND tags.${LIVENESS_STATE_COLUMN} = 'live'`,
+      parameters: [],
+    },
+  });
+}
+
+/** Counts executions by SQL string so re-runs are observable. */
+function countingExecutor(inner: AsyncSqlExecutor): {
+  readonly executor: AsyncSqlExecutor;
+  readonly runs: (sql: string) => number;
+} {
+  const counts = new Map<string, number>();
+  return {
+    executor: {
+      ...inner,
+      all: <Decoded>(statement: SqlStatement<Decoded>) => {
+        counts.set(statement.sql, (counts.get(statement.sql) ?? 0) + 1);
+        return inner.all(statement);
+      },
+    },
+    runs: (sql) => counts.get(sql) ?? 0,
+  };
+}
+
+async function setUp() {
+  const raw = asyncSqlExecutor(openSqliteExecutor(":memory:"));
+  await installClientSchema(raw, definition);
+  const counting = countingExecutor(raw);
+  const cache = new RowCache(counting.executor, schema);
+  await cache.prime();
+  return { executor: raw, cache, context: cache.context(), runs: counting.runs };
+}
+
+async function insertRow(
+  executor: AsyncSqlExecutor,
+  table: TableName,
+  rowUid: string,
+  columns: Readonly<Record<string, string | number>>,
+  options: { readonly rev?: number; readonly liveness?: string } = {},
+): Promise<void> {
+  const names = Object.keys(columns);
+  await executor.run({
+    sql:
+      `INSERT INTO "${String(table)}" (_weft_row_uid, _weft_rev, ${LIVENESS_STATE_COLUMN}` +
+      `${names.map((name) => `, "${name}"`).join("")}) VALUES (?, ?, ?${names.map(() => ", ?").join("")})`,
+    parameters: [rowUid, options.rev ?? 1, options.liveness ?? "live", ...names.map((name) => columns[name] as string)],
+  });
+}
+
+function changedRow(table: TableName, rowUid: string, overrides: Partial<ChangedRow> = {}): ChangedRow {
+  return {
+    address: { table, rowUid: rowUid as RowUid },
+    visibleFields: [],
+    shadowOnlyFields: [],
+    livenessChanged: false,
+    purged: false,
+    ...overrides,
+  };
+}
+
+function changeSet(rows: readonly ChangedRow[], overrides: Partial<ChangeSet> = {}): ChangeSet {
+  return {
+    revision: 1 as Revision,
+    cause: "local_mutation",
+    resetAll: false,
+    rows,
+    tables: [...new Set(rows.map((row) => row.address.table))],
+    ...overrides,
+  };
+}
+
+/** Watched uid list materialized from the row cache. */
+function rendered(context: ReturnType<RowCache["context"]>, query: ReactiveSqlQuery): readonly string[] {
+  return context.engine.getSqlSnapshot(query, context.select, context.rows).rows.map((row) => String(row.rowUid));
+}
+
+describe("RowCache live queries", () => {
+  it("shows a row created after the watch was registered", async () => {
+    const { executor, cache, context } = await setUp();
+    const query = liveNotes();
+    await context.watch(query);
+    expect(rendered(context, query)).toEqual([]);
+
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    await cache.apply(changeSet([changedRow(NOTES, "note-1", { visibleFields: ["title" as FieldName] })]));
+
+    // Refreshing `rows` without the watched uid list would leave this empty.
+    expect(rendered(context, query)).toEqual(["note-1"]);
+  });
+
+  it("drops a row the change archived (§7.11 visible liveness)", async () => {
+    const { executor, cache, context } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    const query = liveNotes();
+    await context.watch(query);
+    expect(rendered(context, query)).toEqual(["note-1"]);
+
+    await executor.run({
+      sql: `UPDATE "notes" SET ${LIVENESS_STATE_COLUMN} = 'deleted', _weft_rev = 2 WHERE _weft_row_uid = ?`,
+      parameters: ["note-1"],
+    });
+    await cache.apply(changeSet([changedRow(NOTES, "note-1", { livenessChanged: true })]));
+
+    expect(context.select(query)).toEqual([]);
+    expect(rendered(context, query)).toEqual([]);
+  });
+
+  it("re-runs every watched statement on §5.14 set replacement", async () => {
+    const { executor, cache, context } = await setUp();
+    const query = liveNotes();
+    await context.watch(query);
+
+    await insertRow(executor, NOTES, "note-1", { title: "pulled", pinned: 0 });
+    // `resetAll` includes no rows: every consumer must re-read from scratch.
+    await cache.apply(changeSet([], { resetAll: true, cause: "pull" }));
+
+    expect(rendered(context, query)).toEqual(["note-1"]);
+  });
+});
+
+describe("RowCache statement invalidation", () => {
+  it("does not re-run a statement for a shadow-only change (§8.21)", async () => {
+    const { executor, cache, context, runs } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    const query = liveNotes();
+    await context.watch(query);
+    const before = runs(query.compiled.sql);
+
+    // Shadow-only: the domain column the statement reads did not change.
+    await cache.apply(changeSet([changedRow(NOTES, "note-1", { shadowOnlyFields: ["title" as FieldName] })]));
+
+    expect(runs(query.compiled.sql)).toBe(before);
+    expect(rendered(context, query)).toEqual(["note-1"]);
+  });
+
+  it("does not re-run a statement for a change to a table it does not read", async () => {
+    const { executor, cache, context, runs } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    const query = liveNotes();
+    await context.watch(query);
+    const before = runs(query.compiled.sql);
+
+    await insertRow(executor, TAGS, "tag-1", { label: "red" });
+    await cache.apply(changeSet([changedRow(TAGS, "tag-1", { visibleFields: ["label" as FieldName] })]));
+
+    expect(runs(query.compiled.sql)).toBe(before);
+  });
+
+  it("re-runs a joined statement when the joined table changes", async () => {
+    const { executor, cache, context } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "red", pinned: 0 });
+    const query = taggedNotes();
+    await context.watch(query);
+    expect(rendered(context, query)).toEqual([]);
+
+    // Invalidating only `query.tableName` would miss this joined `tags` dependency.
+    await insertRow(executor, TAGS, "tag-1", { label: "red" });
+    await cache.apply(changeSet([changedRow(TAGS, "tag-1", { visibleFields: ["label" as FieldName] })]));
+
+    expect(rendered(context, query)).toEqual(["note-1"]);
+  });
+});
+
+describe("RowCache watch registration", () => {
+  it("is ref-counted: one unmount does not drop other subscribers", async () => {
+    const { executor, context } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    // Generated hooks share one `ReactiveSqlQuery`; unwatch is ref-counted.
+    const query = liveNotes();
+    await context.watch(query);
+    await context.watch(query);
+
+    context.unwatch(query);
+    expect(rendered(context, query)).toEqual(["note-1"]);
+
+    context.unwatch(query);
+    expect(context.select(query)).toBeUndefined();
+  });
+
+  it("shares one registration between separately compiled, identical statements", async () => {
+    const { executor, cache, context } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    const mine = liveNotes();
+    const yours = liveNotes();
+    expect(mine).not.toBe(yours);
+
+    await context.watch(mine);
+    await context.watch(yours);
+    context.unwatch(mine);
+
+    await insertRow(executor, NOTES, "note-2", { title: "second", pinned: 0 });
+    await cache.apply(changeSet([changedRow(NOTES, "note-2", { visibleFields: ["title" as FieldName] })]));
+
+    expect(rendered(context, yours)).toEqual(["note-1", "note-2"]);
+  });
+});

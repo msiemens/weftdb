@@ -41,10 +41,10 @@ export interface BenchConfig {
   readonly readSizes: readonly number[];
   readonly snapshotSizes: readonly number[];
   readonly persistenceSizes: readonly number[];
-  /** Outbox sizes, in protocol ops, pushed through the relay in one batch. */
+  /** Attempt sizes, in protocol ops, pushed through the relay as one transaction. */
   readonly relayBatchOps: readonly number[];
-  /** Unsent-op backlogs a local edit is measured against. */
-  readonly backlogOps: readonly number[];
+  /** Unsent-intent backlogs a local edit is measured against. */
+  readonly backlogIntents: readonly number[];
   readonly deviceCounts: readonly number[];
   readonly editsPerDevice: number;
 }

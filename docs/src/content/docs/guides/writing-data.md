@@ -1,126 +1,178 @@
 ---
 title: Writing data
-description: Typed mutators, awaiting a write, the outbox, transactions, why there is no optimistic layer, and collections named at runtime.
+description: Generated mutators, addressing a row, grouping writes into one transaction, and what a durable but unsent write looks like.
 sidebar:
   order: 4
 ---
 
-Application code writes through the mutators `weft generate` writes per collection, alongside the
-query key and decoder [reading data](/guides/reading-data/) covers. Which methods a collection gets
-depends on how it was declared:
+Application code writes through the mutators `weft generate` writes per collection. A collection
+gets `create`, `set`, `update`, `delete`, and `restore`; an event log gets `create` alone. Each
+takes the database as its first argument, so nothing has to be held beyond the database itself.
 
-| Collection kind | Generated methods            | What `create` calls |
-| --------------- | ---------------------------- | ------------------- |
-| `S.collection`  | `create`, `update`, `delete` | `WeftClient.create` |
-| `S.eventLog`    | `create`                     | `WeftClient.append` |
+A write is durable and locally visible when its promise resolves. Nothing waits on the relay, and
+nothing is applied provisionally and undone later.
 
-## Generated mutators
+## Creating a row
 
-A `tasks` collection declared with `S.collection` gets all of them:
+`create<Collection>` takes the opening fields and hands back the row's identity. The generated
+signature requires every field the schema declares as non-nullable with no `default`, and accepts
+the rest.
 
-```ts
-await tasks.create("task-1", { title: "Write the quick start", notes: "", rank: "a0" });
-await tasks.update("task-1", { title: "Write the guide" });
-await tasks.delete("task-1");
+```ts title="src/store.ts"
+import type { RowUid, WeftDatabase } from "weftdb/client";
+import type { AppSchema } from "./generated/client.ts";
+import { createTodos } from "./generated/mutators.ts";
+
+export type TodoDatabase = WeftDatabase<AppSchema>;
+
+export async function addTodo(db: TodoDatabase, title: string, rank: string): Promise<RowUid | null> {
+  const created = await createTodos(db, {
+    id: crypto.randomUUID(),
+    title,
+    done: false,
+    rank,
+    status: "open",
+  });
+  return created.rowUid;
+}
 ```
 
-Each call is typed against the collection's own mutation input, generated from its fields, so a
-field the schema does not declare or one marked `merge: "immutable"` is a compile error rather
-than a write that is silently accepted and then never applied.
+A field left out is absent rather than null, and a device reads the field's `default` for it, or
+`null` where the field is nullable. [Row lifecycle](/concepts/row-lifecycle/) covers the difference.
 
-## What a mutator call does
+`created.rowUid` is the row's protocol identity, allocated from the creating writer's own
+namespace. It is what every later mutator addresses the row by, and it is not a declared field: an
+`id` a join reads is the application's own, declared in the schema. `rowUid` is `null` only for a
+create held while the device is replacing its writer, because the namespace the identity would come
+from does not exist yet. Every other held create is allocated its identity when it is held.
 
-`tasks.update("task-1", { title: "Write the guide" })` returns a promise. `WeftClient.update`
-writes the new value into the row it holds, appends a `set` operation to the outbox, advances the
-row's `_weft_rev` counter, and writes the result through to the device's database. The promise
-resolves once that database write has committed. `create`, `delete`, `restore`, and `append`
-follow the same shape.
+## Changing a row
 
-## Awaiting a write
+`set<Collection>` writes one field, and `update<Collection>` writes several as one unit of work.
 
-A mutation whose promise resolves has been committed to the device's database. A mutation whose
-promise rejects was refused, and the rejection names which refusal it was: an event-log row that
-cannot be edited, a row that does not exist, a value SQLite cannot store. A caller that awaits the
-promise is told which of the two happened.
+```ts title="src/store.ts"
+import { setTodos, updateTodos } from "./generated/mutators.ts";
 
-A caller that does not await accepts a window in which the change is in the worker's memory and
-not yet in the file. Discarding the promise is something the call site has to write down, because
-`@typescript-eslint/no-floating-promises` refuses it otherwise:
+export async function renameTodo(db: TodoDatabase, rowUid: RowUid, title: string): Promise<void> {
+  await setTodos(db, rowUid, "title", title);
+}
 
-```ts
-void tasks.update("task-1", { title: "Write the guide" });
+export async function closeTodo(db: TodoDatabase, rowUid: RowUid): Promise<void> {
+  await updateTodos(db, rowUid, { done: true, status: "done" });
+}
 ```
 
-[React](/guides/react/) covers the same idiom inside an event handler, where there is nowhere to
-put an `await`.
+Both are typed on the collection's row, so a field name the schema does not declare and a value of
+the wrong type are compile errors. A field annotated `merge: "immutable"` is left out of both
+signatures, and calling the untyped surface with one throws a `MutationError` carrying
+`schema_violation`.
 
-There is no method on `WeftClient` that writes to local storage without also queuing an outbox
-entry. `create`, `update`, `delete`, `restore`, and `append` are the only ways to change a row, and
-every one of them pushes an operation onto the outbox as part of the same call. Application code
-never gets a handle to the on-device database that would let it write around this: the generated
-mutators call nothing but these five methods, and there is no method that takes a query instead of
-a table, a row id, and typed values. The outbox is the only path a write can take, which makes it
-a complete record of everything a device has done that the relay has not yet seen.
+`update` is one writer slot, so its fields reach the relay together and are adjudicated together.
+Calling `set` twice instead is two slots. Which merge primitive each field emits follows its
+annotation and is not a parameter; [Merge model](/concepts/merge-model/) covers what each one does.
 
-## Local storage is the source of truth
+## Deleting and restoring a row
 
-A mutator call has nothing to roll back, because there is no server-confirmed copy for a locally
-written row to diverge from. The row `update` writes into is the same row `getRow` and `listRows`
-read back immediately afterwards; nothing else holds a separate, pending version of it. An
-optimistic-update model, the one most readers arrive with, treats a local write as provisional
-until a server confirms it, with a rollback path for when it does not. weftdb has no such layer.
-Local storage is the client's actual state, kept current by each mutator call directly, so a write
-is finished, from the application's perspective, when that call's promise resolves. A later sync
-either leaves the write alone, because it was accepted, or moves it to quarantine, because it was
-rejected. [Handling conflicts](/guides/handling-conflicts/) covers what an application does with a
-rejected write.
+`delete<Collection>` and `restore<Collection>` write the row's liveness register and take no other
+argument. Neither is written for an event log.
+[Deleting rows and pruning tombstones](/guides/retention-and-deletion/) covers what a delete leaves
+behind and what a restore brings back.
 
-## Transactions
+## Grouping writes into one transaction
 
-Every write to `WeftClient` carries a `txnId`. The generated mutators supply one automatically:
-`create` derives it from the row's own id, since a row is created once, while `update` and `delete`
-append a random suffix, since the same row can be written to more than once before a sync. Creating
-a row bundles its opening `create` operation and its initial field values under one `txnId`, so a
-row is never visible on the relay without the fields it was created with. Atomicity is a property
-of the transaction: the relay applies every operation sharing a `txnId` as one unit, and rejects
-the whole transaction if any part of it is rejected. For a `diff3` field, `update` also computes a
-base hash from the value the client last wrote, used to detect that the relay has moved on since.
-[Merge model](/concepts/merge-model/) covers what happens with that hash on both sides.
+`transact` runs several mutators as one SQLite commit, one writer slot, and one chain of attempts
+at the relay. Mutators called with the transaction handle join it, and `create` on that handle
+returns the row uid directly rather than a commit:
 
-## Appending to an event log
+```ts title="src/store.ts"
+import { createTodoEvents, createTodos } from "./generated/mutators.ts";
 
-A collection declared with `S.eventLog` instead of `S.collection` is append-only:
-
-```ts title="src/schema.ts"
-import { defineSchema, S } from "weftdb/schema";
-
-export const schema = defineSchema({
-  todos: S.collection({
-    title: S.string(),
-  }),
-  // Append-only: rows are written once and never edited afterwards.
-  todo_events: S.eventLog({
-    todo_id: S.string(),
-    kind: S.string(),
-    actor: S.string(),
-  }),
-});
+export async function addTodoWithHistory(db: TodoDatabase, title: string, rank: string, actor: string): Promise<void> {
+  await db.transact(async (tx) => {
+    const rowUid = await createTodos(tx, {
+      id: crypto.randomUUID(),
+      title,
+      done: false,
+      rank,
+      status: "open",
+    });
+    await createTodoEvents(tx, { todo_id: String(rowUid), kind: "added", actor, created: Date.now() });
+  });
+}
 ```
 
-`weft generate` gives an event-log collection a `create` method and nothing else, and
-`WeftClient.update`, `delete`, and `restore` all refuse a row that belongs to one. The generated
-`create` does not call `WeftClient.create`: it calls `WeftClient.append`, which starts a row the
-same way `create` does and then reclassifies its opening transaction so the relay treats the row as
-append-only from then on:
+Both rows become durable together or neither does. That is what keeps an event log honest: an entry
+naming a row nobody created would outlive the write it describes.
 
-```ts
-await todoEvents.create(`event-${crypto.randomUUID()}`, {
-  todo_id: "task-1",
-  kind: "completed",
-  actor: "laptop",
-});
+`transact` resolves with a result naming what happened. `authored` and `held` carry the handle, the
+callback's return value, and `createdRowUids` in the order the creates ran. `empty` means the
+callback wrote nothing, and `rolled_back` means it aborted.
+
+A transaction owns the database's write connection while it is open, so other durable writes queue
+behind it rather than being cancelled. `maxDurationMs` bounds how long it may hold that connection
+and defaults to 10 seconds; running past it rolls back and throws `transaction_expired`. Nesting
+one inside another throws `transaction_open`.
+
+## Rolling a transaction back
+
+`tx.get` reads one row on the transaction's own connection, so it sees the writes made earlier in
+the same callback. `tx.rollback()` aborts, and `transact` returns `rolled_back` rather than
+throwing:
+
+```ts title="src/store.ts"
+export async function closeIfOpen(db: TodoDatabase, rowUid: RowUid): Promise<boolean> {
+  const result = await db.transact(async (tx) => {
+    const todo = await tx.get("todos", rowUid);
+    if (todo === null || todo.done) return tx.rollback();
+    await tx.update("todos", rowUid, { done: true, status: "done" });
+    return todo.title;
+  });
+  return result.kind !== "rolled_back";
+}
 ```
 
-Each call writes a new row rather than editing an existing one, so two devices logging an event at
-the same moment produce two rows rather than a write racing another, and there is nothing for
-either device to merge.
+`tx.get` is a one-shot read on the write connection and is not the reactive path. Do not await a
+`db.query` store inside the callback; take what the callback needs as an argument instead.
+
+## Writing while authoring is paused
+
+A write can succeed and still have no protocol attempt behind it. The mutation is durable, the row
+is on screen, and the device has not yet authored anything to send. `statusOf(handle)` reports
+`held` for such a write, and `SyncStatus.pendingIntentCount` counts it alongside authored work.
+
+These authoring pauses are readable off `SyncStatus`:
+
+| Condition                                                    | Reads as                     |
+| ------------------------------------------------------------ | ---------------------------- |
+| The relay has never told this device an epoch                | `epoch` is `null`            |
+| The relay has never accepted this build's schema generation  | `schemaGeneration` is `null` |
+| Every stamp this device would write is one the relay refuses | `blockedClock` is true       |
+
+All three values are durable and survive a restart. Authoring also pauses while the device is
+replacing its writer, which `SyncStatus` does not name.
+[Writers and recovery](/concepts/writers-and-recovery/) covers the whole set, what a held intent is,
+and what resumes it.
+
+`schemaRefusal` is not one of these conditions. A device that already holds a schema generation and
+is then refused keeps authoring, and its work accumulates unsent because a refused device acquires
+no writer fence. A device refused before it was ever told a generation holds its writes under the
+second condition above. [Changing the schema](/guides/schema-changes/) covers the remedy for both.
+
+`writerPaused` is not one of them either. It reports that transmission is paused for a status scan,
+and authoring continues throughout one.
+
+:::caution
+Held work is unsent work. An application that reports "saved" and shows no pending count leaves a
+person with no way to tell an edit that reached other devices from one waiting on a paused writer.
+:::
+
+## Following a write to its outcome
+
+Every mutator returns a handle on its intent, and `transact` returns one for the whole group. Pass
+it to `statusOf` for the current state, or to `observeIntent` for a listener on every transition.
+[Handling conflicts](/guides/handling-conflicts/) covers each state, the refusals a mutator throws,
+and what to offer for work the relay would not take.
+
+`observeChanges(listener)` is the other half: a callback fired after every committed transition,
+naming the rows that moved, the fields on each, and what caused the change. Generated stores are
+built on it, so an application reading through them subscribes to nothing extra.

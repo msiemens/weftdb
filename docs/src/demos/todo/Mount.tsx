@@ -1,46 +1,51 @@
 /*
  * The todo demo, mounted as an Astro island.
  *
- * `demos/todo-list/src/main.tsx` is the standalone version of this file: it finds `#root` and
- * renders the same tree. Here Astro owns the root, so all that is left is opening the store and
- * handing it to `App` — deliberately nothing else, so what a reader sees at `/demos/todo` is the
- * same application `pnpm demo` runs rather than a second copy that can drift.
+ * `demos/todo-list/src/main.tsx` is the standalone version of this file. It finds
+ * `#root` and renders the same tree; here Astro owns the root, so what is left
+ * is opening the database and handing it to `App`. Nothing else, so what a
+ * reader sees at `/demos/todo` is the same application `pnpm demo` runs
+ * instead of a second copy that can drift.
  *
- * `TodoStore.open(window)` elects this tab, starts its storage worker and hydrates the rows out of
- * it, so it can only run in the browser and it does not answer straight away. The route mounts this
- * with `client:only="react"` for the first reason; the second is why the store arrives through an
- * effect rather than out of the render body.
+ * `openTodoApp(window)` starts this tab's storage worker and opens its database,
+ * so it runs only in the browser and does not answer straight away. The route
+ * mounts this with `client:only="react"` for the first reason, and the second
+ * is why the database arrives through an effect instead of out of the render
+ * body.
  *
- * The promise is kept per module rather than per component. Opening twice in one tab would be two
- * calls contending for one Web Lock under one namespace, and the second of them would sit waiting
- * for a port the first is not serving — which is exactly what a `StrictMode` remount would do.
+ * The promise is kept per module instead of per component. Opening twice in
+ * one tab would be two calls contending for one Web Lock under one namespace,
+ * which is what a `StrictMode` remount would do.
  */
 import { StrictMode, useEffect, useState, type ReactNode } from "react";
+import { WeftProvider } from "weftdb-react";
 import { App } from "weftdb-demo-todo/app";
-import { TodoStore } from "weftdb-demo-todo";
+import { openTodoApp, type TodoApp } from "weftdb-demo-todo";
 import "weftdb-demo-todo/style.css";
 
-let opening: Promise<TodoStore> | undefined;
+let opening: Promise<TodoApp> | undefined;
 
 export default function TodoDemo(): ReactNode {
-  const [store, setStore] = useState<TodoStore | undefined>(undefined);
+  const [app, setApp] = useState<TodoApp | undefined>(undefined);
 
   useEffect(() => {
     let live = true;
-    opening ??= TodoStore.open(window);
+    opening ??= openTodoApp(window);
     void opening.then((opened) => {
-      if (live) setStore(opened);
+      if (live) setApp(opened);
     });
     return () => {
       live = false;
     };
   }, []);
 
-  if (store === undefined) return <p className="empty">Opening this device's database…</p>;
+  if (app === undefined) return <p className="empty">Opening this device's database…</p>;
 
   return (
     <StrictMode>
-      <App store={store} />
+      <WeftProvider database={app.db}>
+        <App app={app} />
+      </WeftProvider>
     </StrictMode>
   );
 }

@@ -1,99 +1,99 @@
 ---
 title: Clocks
-description: Hybrid logical clocks, their total ordering, how they advance, and the skew threshold that rejects a write from a device whose clock is wrong.
+description: The hybrid logical clock, its total order, how a device emits and observes readings, the skew allowance, and a blocked clock.
 sidebar:
-  order: 5
+  order: 6
 ---
 
-[Introduction](/introduction/) describes the effect of comparing clock readings without naming
-them: "the later edit wins, and which one is later is decided by a clock reading that every
-device compares the same way." That reading is a hybrid logical clock, HLC for short, and every
-device compares it the same way because it is a plain string ordered by ordinary comparison.
+Which of two writes to one field is later is decided by a clock reading that every device compares
+the same way. That reading is a hybrid logical clock (HLC). A comparison reads only the two values
+it is given, and nothing from the comparing device's own clock.
 
 ## The parts of a reading
 
-An HLC reading is a triple: a wall-clock time in milliseconds, a counter, and the id of the
-device that produced it. `HlcClock`, in `weftdb/core`, holds this triple as its internal state
-and produces a fresh `HlcString` reading on every call to `next()`.
-
-Wall-clock time alone is insufficient: two writes on different devices can share the same
-millisecond, and a system clock reset backward would rank an earlier write above one that
-actually came after it. A counter alone is insufficient: with no tie to real time, two counters
-say nothing about how far a device's clock has drifted, which is what the skew check below
-measures.
-
-## Total ordering
-
-`compareHlc` compares two `HlcString` values, and every device gets the same answer, because the
-comparison reads only the two strings and nothing from the comparing device's own clock. It is a
-total order: a reading compares equal to itself, the comparison is antisymmetric, it is transitive
-across three arbitrary readings, and a reading always compares in the same order as the plain text
-it is written in. This total order is what every `lww` field rests its decision
-on: between two conflicting writes to a field, the one with the higher HLC is kept.
-
-## String form
-
-`encodeHlc` writes the triple down as one `HlcString`: the wall-clock milliseconds in base36,
-zero-padded to 15 digits, a hyphen, the counter in base36, zero-padded to 6 digits, a hyphen, and
-the device id. Fixed-width padding is what makes plain string comparison equivalent to comparing
-the three parts in order: wall-clock time first, the counter next when wall-clock time ties, and
-the device id last when both tie. `HlcString` is a branded string, distinct at the type level
-from a `RowId` or a `TableName` even though all three are plain strings at runtime.
+A reading is a wall-clock time in milliseconds, a logical counter, and the writer that produced it.
+The writer is the device's protocol identity, described in
+[Writers and recovery](/concepts/writers-and-recovery/).
 
 ```ts
-import { compareHlc, deviceId, encodeHlc } from "weftdb/core";
+import { hlcLt, type Hlc, type WriterId } from "weftdb/core/protocol";
 
-const laptop = encodeHlc({ wallMs: Date.now(), counter: 0, deviceId: deviceId("laptop") });
-const phone = encodeHlc({ wallMs: Date.now(), counter: 0, deviceId: deviceId("phone") });
-compareHlc(laptop, phone);
+const laptop = "writer-1" as WriterId;
+const earlier: Hlc = { wallMs: 1_700_000_000_000, logicalCounter: 0, writerId: laptop };
+const later: Hlc = { wallMs: 1_700_000_000_000, logicalCounter: 1, writerId: laptop };
+
+hlcLt(earlier, later);
 ```
 
-`parseHlc` reverses the encoding, splitting on the first two hyphens and treating everything
-after the second as the device id, since a device id may itself contain one. A reading survives
-being parsed and re-encoded, and a string given to the parser either round-trips this way or is
-rejected outright.
+Wall-clock time on its own is insufficient, because two writes on two devices can share a
+millisecond and a clock reset backwards would rank a later write below an earlier one. A counter on
+its own is insufficient, because it says nothing about how far a device's clock has drifted, which
+is what the skew allowance below measures.
 
-## Clock advancement
+## Comparison
 
-A device's `HlcClock` advances on two occasions. On a local write, `next()` takes the higher of
-the wall-clock time the device's own clock reports and the wall-clock time already recorded in
-the clock's state. When the two tie, the counter increments instead of the wall-clock time, which
-is what keeps two writes made in the same millisecond distinct and ordered. A clock's readings
-never repeat or move backward, even when the underlying wall clock jumps by an arbitrary amount.
+`hlcLt`, `hlcGt`, and `hlcEq` compare a reading's parts in order: wall-clock time, then the counter,
+then the writer. The writer is the final tiebreak, so two distinct readings always have a strict
+order and equality always means the same version rather than an unresolved tie.
 
-On receiving a remote reading, `WeftClient` calls `clock.observe()` with the incoming `HlcString`
-before applying the value it is attached to. That happens for a field pulled from the relay, and
-for the reading returned with a `merge_required` rejection, part of the rebase path [the sync
-protocol](/concepts/sync-protocol/) covers. `observe()` folds the remote reading into the
-clock's state and advances past it, so the device's next write compares later than everything it
-has just received: after observing a reading, the clock's next write always compares greater
-than it.
+That order is what an `lww` field rests on, and it is the same order the relay uses to refuse a
+contradictory repeat. [Merge model](/concepts/merge-model/) covers which fields decide by clock
+order alone.
+
+## Emission and the observation floor
+
+A device stamps a write above its emission floor, which is the greater of the last reading it
+emitted and its observation floor. When the system clock has moved past that floor's wall-clock
+value, the new reading takes the system value and a counter of 0. When it has not, the counter
+advances instead. A device's own readings therefore never repeat and never move backward, whatever
+its system clock does.
+
+The observation floor holds current-epoch readings the device knows were authoritative or accepted.
+Readings that were queued and later rejected do not enter it, so a correction after a rejection is
+not forced above a value the relay already refused.
+
+Uniqueness across devices is not a protocol invariant. Copying a database file, rolling storage
+back, and repairing a clock can each produce a reading a writer has already used. Two writes under
+one reading are resolved by content: identical content is a duplicate, and contradictory content is
+refused as `hlc_reuse`.
 
 ## Clock skew
 
-The relay checks every operation's HLC against its own wall-clock time. An operation whose
-wall-clock component is more than 5 minutes ahead of the relay's clock is rejected with reason
-`clock_skew`. A device retries automatically: it re-stamps the operation against the wall-clock
-time the relay reported and tries again, up to 3 times. The correction never lands at or below a
-reading the device has already had accepted, so a corrected write cannot be reordered behind one
-of the device's own earlier writes.
+The relay refuses a reading whose wall-clock component is more than its allowance ahead of trusted
+relay time, and stores a retryable `clock_skew` receipt. The default allowance is 60 seconds, and
+the same value is configured on both sides. The receipt reports relay time and the highest
+wall-clock value it would have accepted.
 
-If the 3 retries do not converge, the operation reaches quarantine under the same `clock_skew`
-reason. [Handling conflicts](/guides/handling-conflicts/) covers how an interface should present
-that quarantine entry to a person. The device's own system clock is wrong enough that resending
-will not fix it; the only way forward is to correct the clock and retry.
+Repair pauses transmission and authoring for that writer, acquires a fresh fence, and rewrites the
+unresolved suffix in causal order inside one device transaction. References between pending
+transactions are rewritten with it, so a transaction whose ancestor moved still names where that
+ancestor landed. A transaction rewritten only because it followed the corrected sequence spends no
+repair budget of its own.
+
+## A blocked clock
+
+Repair has no valid answer when the observation floor's wall-clock value is already beyond relay
+time plus the allowance. Every correction would have to be greater than the floor, and every value
+greater than the floor is one the relay refuses.
+
+Authoring then pauses, and local writes are accepted and held rather than refused.
+`SyncStatus.blockedClock` reports it. The condition is durable, survives a restart, and has no
+bounded duration; it clears on its own once relay time has moved far enough forward.
+
+## Relay time
+
+The relay keeps a safe time that never moves backward, advanced from the arrival time of each
+request against a scope. It measures how long a tombstone has existed, which decides when a purge
+may remove it. Device readings order a delete against a restore; they measure no duration.
+[Row lifecycle](/concepts/row-lifecycle/) covers the sweep that reads it.
 
 ## What the ordering does not give you
 
-Comparing two HLCs gives the same answer on every device. That answer says nothing about when
-either write actually happened in real time. A device whose clock runs a few seconds fast still
-produces readings that other devices treat as later, as long as the gap stays inside the skew
-threshold above. Two edits made without either device having seen the other's write are still
-totally ordered by their HLCs. Which one wins is decided arbitrarily, and every device applies
-the same arbitrary answer.
+Comparing two readings gives the same answer on every device. That answer says nothing about when
+either write happened in real time. A device whose clock runs a little fast produces readings other
+devices treat as later, for as long as the gap stays inside the allowance.
 
-That is enough for an `lww` field, where keeping one of two writes is the whole rule. It is not
-enough for prose: an edit that only happens to compare later should not overwrite one it never
-saw. That is why a `diff3` field is merged three ways instead of decided by clock order alone.
-The [merge model](/concepts/merge-model/) covers how the ordering is used, and where it stops
-being enough.
+Two edits made without either device having seen the other are still totally ordered, and the winner
+is decided by values that carry no meaning about intent. Every device applies the same answer, which
+is enough where keeping one of two writes is the whole rule. It is not enough for prose, which is
+what the three-way merge of a `diff3` field is for.

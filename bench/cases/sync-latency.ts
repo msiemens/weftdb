@@ -1,29 +1,28 @@
-// How long one edit takes to become visible on a second device. Every path here is the real
-// relay over the loopback interface, so what separates them is the protocol and the transport
-// rather than the network. See the caveats in RESULTS.md before quoting any of it.
-import type { WireValue } from "weftdb/core";
+import { http, websocket } from "../../packages/weftdb/src/client/index.ts";
+import type { RowUid } from "../../packages/weftdb/src/core/protocol/index.ts";
 import {
-  connectSocketTransport,
-  httpTransport,
-  inProcessTransport,
-  type SocketTransport,
-  WeftClient,
-} from "weftdb/client";
-import { WeftServer } from "weftdb/server";
-import {
-  HASH,
   TITLE,
   TODOS,
-  benchClient,
+  benchToken,
+  fieldOf,
+  handshake,
+  handshakeEnvelope,
+  httpExchange,
+  liveRows,
+  readyClient,
   seedRows,
+  socketExchange,
   startBenchRelay,
-  todoId,
-  updateTxn,
-  waitForSocket,
+  startInProcessRelay,
+  waitForSettled,
+  waitUntil,
+  type BenchClient,
 } from "../fixtures.ts";
 import { duration, repeatAsync, type BenchConfig, type BenchGroup, type CaseResult } from "../harness.ts";
 
 const GROUP = "Sync round trip";
+
+const HTTP_POLL_MS = 25;
 
 export const syncLatency: BenchGroup = {
   name: GROUP,
@@ -34,107 +33,100 @@ export const syncLatency: BenchGroup = {
   ],
 };
 
-/** The floor, the same session with no transport under it at all. */
 async function inProcessRoundTrip(config: BenchConfig): Promise<CaseResult> {
-  const server = new WeftServer();
-  const alpha = benchClient("device-0");
-  const beta = benchClient("device-1");
-  const row = todoId(0);
-  await seedRows(alpha, 1);
-  await alpha.syncWith(inProcessTransport(server), HASH);
-  await beta.syncWith(inProcessTransport(server), HASH);
-  let counter = 0;
-  const samples = [] as number[];
-  for (let index = 0; index < config.latencyBudget.warmup + config.latencyBudget.iterations; index += 1) {
-    counter += 1;
-    const expected = `title ${counter}`;
-    const start = performance.now();
-    await alpha.update(TODOS, row, { [TITLE]: expected }, updateTxn(row));
-    await alpha.syncWith(inProcessTransport(server), HASH);
-    await beta.syncWith(inProcessTransport(server), HASH);
-    const elapsed = performance.now() - start;
-    assertLanded(beta, expected);
-    if (index >= config.latencyBudget.warmup) samples.push(elapsed);
-  }
+  const relay = startInProcessRelay(2);
+  await using alpha = await readyClient({
+    file: ":memory:",
+    namespace: "latency-inprocess-a",
+    relay: relay.transport(benchToken(0)),
+    token: benchToken(0),
+  });
+  await using beta = await readyClient({
+    file: ":memory:",
+    namespace: "latency-inprocess-b",
+    relay: relay.transport(benchToken(1)),
+    token: benchToken(1),
+  });
+  const rowUid = await sharedRow(alpha, beta);
   return duration(
     {
       id: "sync.roundtrip.inProcess",
       group: GROUP,
       label: "Edit visible on a second device, in process",
-      note: "both devices share a heap and call the server directly; no serialization, no socket",
+      note: "both devices share a heap and call the relay runtime directly, with no serialization and no socket; device B is told the scope advanced and pulls, the same §5.22 path a subscribed browser tab takes",
     },
-    samples,
+    await measureRoundTrip(config, alpha, beta, rowUid),
   );
 }
 
 async function httpCases(config: BenchConfig): Promise<readonly CaseResult[]> {
-  const relay = await startBenchRelay(2);
-  try {
-    const alpha = benchClient("device-0");
-    const beta = benchClient("device-1");
-    const alphaTransport = httpTransport({ baseUrl: relay.baseUrl, token: relay.token(0) });
-    const betaTransport = httpTransport({ baseUrl: relay.baseUrl, token: relay.token(1) });
-    await seedRows(alpha, 1);
-    await alpha.syncWith(alphaTransport, HASH);
-    await beta.syncWith(betaTransport, HASH);
+  await using relay = await startBenchRelay(2);
+  const sync = { pollIntervalMs: HTTP_POLL_MS };
+  await using alpha = await readyClient({
+    file: ":memory:",
+    namespace: "latency-http-a",
+    relay: http({ url: relay.url }),
+    token: benchToken(0),
+    sync,
+  });
+  await using beta = await readyClient({
+    file: ":memory:",
+    namespace: "latency-http-b",
+    relay: http({ url: relay.url }),
+    token: benchToken(1),
+    sync,
+  });
+  const rowUid = await sharedRow(alpha, beta);
 
-    const handshake = duration(
-      {
-        id: "sync.request.http",
-        group: GROUP,
-        label: "One HTTP request to the relay (handshake)",
-        note: "a single POST /handshake over 127.0.0.1, answered by the in-memory relay",
-      },
-      await repeatAsync(async () => {
-        const start = performance.now();
-        await alphaTransport.handshake(alpha.handshakeRequest(HASH));
-        return performance.now() - start;
-      }, config.latencyBudget),
-    );
+  const exchange = httpExchange(relay.url, benchToken(0));
+  await handshake(exchange);
 
-    const roundTrip = duration(
-      {
-        id: "sync.roundtrip.http",
-        group: GROUP,
-        label: "Edit visible on a second device over HTTP",
-        note: "device A runs a full session (handshake, push, pull) and then device B does; five requests in all",
-      },
-      await measureRoundTrip(config, alpha, beta, async (expected) => {
-        await alpha.update(TODOS, todoId(0), { [TITLE]: expected }, updateTxn(todoId(0)));
-        await alpha.syncWith(alphaTransport, HASH);
-        await beta.syncWith(betaTransport, HASH);
-      }),
-    );
+  const request = duration(
+    {
+      id: "sync.request.http",
+      group: GROUP,
+      label: "One HTTP request to the relay (handshake)",
+      note: "a single POST of a handshake envelope over 127.0.0.1, answered by the in-memory relay on a connection the pool already holds open",
+    },
+    await repeatAsync(async () => {
+      const start = performance.now();
+      await exchange(handshakeEnvelope());
+      return performance.now() - start;
+    }, config.latencyBudget),
+  );
 
-    return [handshake, roundTrip];
-  } finally {
-    await relay.close();
-  }
+  const roundTrip = duration(
+    {
+      id: "sync.roundtrip.http",
+      group: GROUP,
+      label: "Edit visible on a second device over HTTP",
+      note: `HTTP carries no relay-initiated notice and no public call forces a pull, so device B learns of the edit on its next poll; both devices poll every ${HTTP_POLL_MS} ms here and the number therefore includes up to one poll of pure waiting`,
+    },
+    await measureRoundTrip(config, alpha, beta, rowUid),
+  );
+
+  return [request, roundTrip];
 }
 
 async function socketCases(config: BenchConfig): Promise<readonly CaseResult[]> {
-  const results: CaseResult[] = [];
-  results.push(...(await sessionOverSocket(config)));
-  results.push(await pushedBatch(config));
-  return results;
-}
+  await using relay = await startBenchRelay(2);
+  await using alpha = await readyClient({
+    file: ":memory:",
+    namespace: "latency-ws-a",
+    relay: websocket({ url: relay.socketUrl }),
+    token: benchToken(0),
+  });
+  await using beta = await readyClient({
+    file: ":memory:",
+    namespace: "latency-ws-b",
+    relay: websocket({ url: relay.socketUrl }),
+    token: benchToken(1),
+  });
+  const rowUid = await sharedRow(alpha, beta);
 
-async function sessionOverSocket(config: BenchConfig): Promise<readonly CaseResult[]> {
-  const relay = await startBenchRelay(2);
-  const sockets: SocketTransport[] = [];
+  const socket = await socketExchange(relay.socketUrl, benchToken(0));
   try {
-    const alpha = benchClient("device-0");
-    const beta = benchClient("device-1");
-    const alphaSocket = connectSocketTransport({ url: relay.socketUrl, token: relay.token(0) });
-    const betaSocket = connectSocketTransport({ url: relay.socketUrl, token: relay.token(1) });
-    sockets.push(alphaSocket, betaSocket);
-    await waitForSocket(alphaSocket);
-    await waitForSocket(betaSocket);
-    await seedRows(alpha, 1);
-    await alpha.syncWith(alphaSocket, HASH);
-    await beta.syncWith(betaSocket, HASH);
-
-    const handshake = duration(
+    const request = duration(
       {
         id: "sync.request.ws",
         group: GROUP,
@@ -143,133 +135,51 @@ async function sessionOverSocket(config: BenchConfig): Promise<readonly CaseResu
       },
       await repeatAsync(async () => {
         const start = performance.now();
-        await alphaSocket.handshake(alpha.handshakeRequest(HASH));
+        await socket.exchange(handshakeEnvelope());
         return performance.now() - start;
       }, config.latencyBudget),
     );
 
-    const roundTrip = duration(
-      {
-        id: "sync.roundtrip.ws",
-        group: GROUP,
-        label: "Edit visible on a second device over a WebSocket session",
-        note: "device B asks for the change rather than being sent it — what a poller does when its timer fires",
-      },
-      await measureRoundTrip(config, alpha, beta, async (expected) => {
-        await alpha.update(TODOS, todoId(0), { [TITLE]: expected }, updateTxn(todoId(0)));
-        await alpha.syncWith(alphaSocket, HASH);
-        await beta.syncWith(betaSocket, HASH);
-      }),
-    );
-
-    return [handshake, roundTrip];
-  } finally {
-    for (const socket of sockets) socket.close();
-    await relay.close();
-  }
-}
-
-/**
- * The subscribed path, where device B never asks. The relay sends it the batch its cursor is
- * missing the moment the scope moves, so the measurement ends when B has applied the edit
- * rather than when A's session finishes.
- */
-async function pushedBatch(config: BenchConfig): Promise<CaseResult> {
-  const relay = await startBenchRelay(2);
-  const sockets: SocketTransport[] = [];
-  try {
-    const alpha = benchClient("device-0");
-    const beta = benchClient("device-1");
-    const row = todoId(0);
-    let awaiting: { readonly expected: string; readonly resolve: () => void } | undefined;
-
-    const alphaSocket = connectSocketTransport({ url: relay.socketUrl, token: relay.token(0) });
-    const betaSocket = connectSocketTransport({
-      url: relay.socketUrl,
-      token: relay.token(1),
-      cursor: () => beta.lastServerSeq,
-      onBatch: async (batch) => {
-        await beta.applyPull(batch);
-        if (awaiting === undefined) return;
-        if (beta.getRow(TODOS, row)?.fields.get(TITLE) !== awaiting.expected) return;
-        const { resolve } = awaiting;
-        awaiting = undefined;
-        resolve();
-      },
-    });
-    sockets.push(alphaSocket, betaSocket);
-    await waitForSocket(alphaSocket);
-    await waitForSocket(betaSocket);
-    await seedRows(alpha, 1);
-    await alpha.syncWith(alphaSocket, HASH);
-    await beta.syncWith(betaSocket, HASH);
-
-    let counter = 0;
-    const samples = await repeatAsync(async () => {
-      counter += 1;
-      const expected = `title ${counter}`;
-      const landed = new Promise<void>((resolve) => {
-        awaiting = { expected, resolve };
-      });
-      const start = performance.now();
-      await alpha.update(TODOS, row, { [TITLE]: expected }, updateTxn(row));
-      const session = alpha.syncWith(alphaSocket, HASH);
-      await withTimeout(landed, "the relay never pushed the edit to the subscribed device");
-      const elapsed = performance.now() - start;
-      await session;
-      return elapsed;
-    }, config.latencyBudget);
-
-    return duration(
+    const pushed = duration(
       {
         id: "sync.roundtrip.pushed",
         group: GROUP,
         label: "Edit visible on a second device, pushed by the relay",
-        note: "device B is subscribed with a cursor, so the relay sends the batch unasked; timing ends when B has applied it",
+        note: "device B holds a socket, so §5.22 tells it the scope advanced and it pulls unasked at the library's default poll interval; timing ends when B's own domain columns hold the edit",
       },
-      samples,
+      await measureRoundTrip(config, alpha, beta, rowUid),
     );
+
+    return [request, pushed];
   } finally {
-    for (const socket of sockets) socket.close();
-    await relay.close();
+    socket.close();
   }
+}
+
+async function sharedRow(alpha: BenchClient, beta: BenchClient): Promise<RowUid> {
+  const rows = await seedRows(alpha.db, 1);
+  const rowUid = rows[0];
+  if (rowUid === undefined) throw new Error("device A created no row");
+  await waitForSettled(alpha.db);
+  await waitUntil(() => liveRows(beta.db) === 1, "device B never received the seeded row");
+  return rowUid;
 }
 
 async function measureRoundTrip(
   config: BenchConfig,
-  alpha: WeftClient,
-  beta: WeftClient,
-  exchange: (expected: string) => Promise<void>,
+  alpha: BenchClient,
+  beta: BenchClient,
+  rowUid: RowUid,
 ): Promise<readonly number[]> {
   let counter = 0;
   return repeatAsync(async () => {
     counter += 1;
     const expected = `title ${counter}`;
     const start = performance.now();
-    await exchange(expected);
+    await alpha.db.update(TODOS, rowUid, { title: expected });
+    await waitUntil(() => fieldOf(beta.db, String(rowUid), TITLE) === expected, "the edit never reached device B");
     const elapsed = performance.now() - start;
-    assertLanded(beta, expected);
-    if (alpha.outbox.length !== 0) throw new Error("the edit never left device A");
+    await waitForSettled(alpha.db);
     return elapsed;
   }, config.latencyBudget);
-}
-
-function assertLanded(beta: WeftClient, expected: WireValue): void {
-  if (beta.getRow(TODOS, todoId(0))?.fields.get(TITLE) !== expected) {
-    throw new Error("the edit never reached device B");
-  }
-}
-
-async function withTimeout(promise: Promise<void>, message: string, timeoutMs = 10_000): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }

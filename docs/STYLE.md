@@ -2,7 +2,7 @@
 
 Rules for prose in `docs/src/content/docs/**`.
 
-This file does not govern `DESIGN.md`, package READMEs, source comments, or commit messages.
+This file does not govern `SPEC.md`, `RFC.md`, package READMEs, source comments, or commit messages.
 Those have their own established voice and are written for contributors. Documentation pages are
 written for people using the library.
 
@@ -51,7 +51,7 @@ sentence, not an apology and not a warning label.
 
 ### Where the repository differs
 
-`DESIGN.md`, the package READMEs, and source comments use a looser voice with rhetorical
+`SPEC.md`, `RFC.md`, the package READMEs, and source comments use a looser voice with rhetorical
 contrast, em dashes, and figurative language. That is deliberate and stays as it is. Do not carry
 it into `docs/src/content/docs/**`, and do not copy sentences from those files into a page
 without rewriting them to this register.
@@ -89,7 +89,7 @@ Cut the number and let the list speak:
 | `update()` does four things as one synchronous unit:              | `update()` runs as one synchronous unit:                    |
 
 A number is not banned. It stays when it is the fact, not the preamble: a closed set the reader must
-know is closed ("a rank is one of `lww`, `diff3`, `fracIndex`, or `immutable`, and there are no
+know is closed ("a merge annotation is one of `lww`, `diff3`, or `immutable`, and there are no
 others"), a measurement ("29 pages"), a limit ("at most 8MB"), or a name for a mechanism ("a
 three-way merge", "the two liveness registers"). The test is whether the sentence still says
 something once the number is removed. If it does, remove it.
@@ -195,7 +195,7 @@ an exchange between them over time, and prose would be a list of edges. A diagra
 paragraph earns nothing.
 
 - Concept pages only. A guide showing a procedure uses an ordered list.
-- Label nodes with the identifier the reader will meet in source: `WeftClientMirror`, not `Mirror`.
+- Label nodes with the identifier the reader will meet in source: `WorkerMirror`, not `Mirror`.
 - Node and note text is prose, and section 2 applies to it. No em dashes, no rhetorical contrast.
 - A note in a sequence diagram states what happens at that step. It does not argue for the design.
 - The diagram is not the explanation. The paragraph after it says what the reader should take from
@@ -216,8 +216,12 @@ A term added to the table below is added to the glossary in the same change, wit
 covers it. A term with no owning page is a gap in the documentation, not a glossary entry that
 stands alone.
 
-A reader who meets `HLC`, `field store`, `scope`, `tombstone`, `quarantine`, `diff3` and
-`snapshot resync` in one page learns nothing from any of them. On an orientation page, prefer the
+Where the table names a term and the pages name the thing differently, the pages decide. Change the
+table to the word they use and carry that word into the glossary. Planting the table's word in a
+page to satisfy the table gives the reader a second name for something already named once.
+
+A reader who meets `HLC`, `fields` table, `scope`, `tombstone`, `quarantine`, `diff3` and
+`snapshot` in one page learns nothing from any of them. On an orientation page, prefer the
 plain description and give the term afterwards, or leave the term out entirely and let the concept
 page introduce it:
 
@@ -230,19 +234,19 @@ Acronyms are expanded at first use on every page, including reference pages.
 
 ### The canonical names
 
-| Use              | Do not use                   |
-| ---------------- | ---------------------------- |
-| relay            | server, backend, sync server |
-| scope            | user, tenant, workspace      |
-| device           | client, tab, browser         |
-| field store      | EAV table, key-value store   |
-| outbox           | pending queue, write queue   |
-| quarantine       | conflict table, error queue  |
-| tombstone        | deleted marker, soft delete  |
-| HLC              | timestamp, clock value       |
-| snapshot resync  | full sync, refresh           |
-| merge annotation | merge strategy, CRDT type    |
-| artifact         | generated file, output       |
+| Use              | Do not use                              |
+| ---------------- | --------------------------------------- |
+| relay            | server, backend, sync server            |
+| scope            | user, tenant, workspace                 |
+| device           | client, tab, browser                    |
+| `fields` table   | field store, EAV table, key-value store |
+| intent           | outbox, pending queue, write queue      |
+| quarantine       | conflict table, error queue             |
+| tombstone        | deleted marker, soft delete             |
+| HLC              | timestamp, clock value                  |
+| snapshot         | snapshot resync, full sync, refresh     |
+| merge annotation | merge strategy, CRDT type               |
+| artifact         | generated file, output                  |
 
 "Client" is permitted when naming the `WeftClient` type or the client half of the protocol. Use
 "device" when referring to a physical participant in sync.
@@ -270,7 +274,7 @@ Wrap in backticks: file paths, directory names, field names, column names, envir
 commands, flags, type names, package names, and literal values.
 
 Write type and function names exactly as they appear in source, including case. Do not pluralise
-an identifier inside its code span; write ``two `RowId` values``.
+an identifier inside its code span; write ``two `RowUid` values``.
 
 ## 10. Links
 
@@ -278,11 +282,11 @@ an identifier inside its code span; write ``two `RowId` values``.
 - Do not use `here`, `this page`, `see this`, `click`, or a bare URL as link text.
 - Internal links use absolute paths with a trailing slash: `/concepts/merge-model/`.
 - One link per concept per page. Do not link the same target three times in one section.
-- Never link to `DESIGN.md`, and do not cite it by section number either. Nothing serves it from
-  the built site, so a link is broken and a section reference sends a reader somewhere they cannot
-  go. `DESIGN.md` is a source you write _from_, never a destination you point _at_: state the fact
-  the specification establishes, and link to the concept page that owns it. If no page owns it
-  yet, state the fact anyway.
+- Never link to `SPEC.md` or `RFC.md`, and do not cite `SPEC.md` by section number either. Nothing
+  serves either from the built site, so a link is broken and a section reference sends a reader
+  somewhere they cannot go. Both are sources you write _from_, never destinations you point _at_:
+  state the fact the specification establishes, and link to the concept page that owns it. If no
+  page owns it yet, state the fact anyway.
 
 ## 11. Asides
 
@@ -306,7 +310,8 @@ Rules:
 
 - Use a table for an enumeration where each item has two or more attributes.
 - Header cells in sentence case.
-- Body cells are fragments without terminal periods.
+- Body cells are fragments without terminal periods. A cell holding one or more complete sentences
+  is punctuated as prose, which is how the glossary's `Meaning` column is written throughout.
 - Five columns maximum. Wide tables scroll and become unreadable on a phone.
 - Do not use a table for a sequence of steps. Use an ordered list.
 
@@ -339,12 +344,13 @@ Rules:
 
 ## 16. What belongs on which page
 
-| Page type   | Contains                                          | Excludes                            |
-| ----------- | ------------------------------------------------- | ----------------------------------- |
-| Guide       | Procedures, configuration, worked examples        | Rationale beyond one sentence       |
-| Concept     | Mechanism, constraints, the reason a design holds | Step-by-step instructions           |
-| Reference   | Exhaustive parameters, flags, defaults            | Narrative, worked examples          |
-| `DESIGN.md` | The specification and its numbered invariants     | Anything written for a library user |
+| Page type | Contains                                             | Excludes                            |
+| --------- | ---------------------------------------------------- | ----------------------------------- |
+| Guide     | Procedures, configuration, worked examples           | Rationale beyond one sentence       |
+| Concept   | Mechanism, constraints, the reason a design holds    | Step-by-step instructions           |
+| Reference | Exhaustive parameters, flags, defaults               | Narrative, worked examples          |
+| `SPEC.md` | The protocol specification and its numbered sections | Anything written for a library user |
+| `RFC.md`  | The implementation overview                          | Anything written for a library user |
 
 If a guide needs three paragraphs of rationale, move them to a concept page and link. If a
 concept page needs a procedure, move it to a guide and link.

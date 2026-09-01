@@ -1,4 +1,4 @@
-// The benchmark suite's entry point: `node bench/run.ts`, or `node bench/run.ts --quick` for a
+// The benchmark suite's entry point: `pnpm bench`, or `pnpm bench --quick` for a
 // smoke run at smaller sizes and fewer iterations.
 //
 // It writes two files beside itself. `bench/RESULTS.md` is the readable table, rendered from the
@@ -26,7 +26,7 @@
 //     ]
 //   }
 //
-// Case ids are stable; sizes are part of the id (`read.query.warm.10000`), so a run in `--quick`
+// Case ids are stable; sizes are part of the id (`read.query.warm.1000`), so a run in `--quick`
 // mode simply produces fewer of them rather than different ones.
 import { writeFileSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
@@ -59,19 +59,21 @@ const GROUPS: readonly BenchGroup[] = [
   convergence,
 ];
 
+// Op counts are multiples of the seven a create emits, so a size names a whole
+// number of rows and a pull can be checked against it exactly.
 const FULL: BenchConfig = {
   mode: "full",
   budget: { iterations: 25, warmup: 5 },
-  heavyBudget: { iterations: 20, warmup: 3 },
+  heavyBudget: { iterations: 15, warmup: 3 },
   latencyBudget: { iterations: 200, warmup: 50 },
-  relayBudget: { iterations: 30, warmup: 5 },
-  readSizes: [100, 1_000, 10_000],
-  snapshotSizes: [100, 1_000, 5_000],
-  persistenceSizes: [100, 1_000, 5_000],
-  relayBatchOps: [100, 1_000, 10_000],
-  backlogOps: [0, 1_000, 10_000],
+  relayBudget: { iterations: 20, warmup: 5 },
+  readSizes: [100, 400, 1_000],
+  snapshotSizes: [100, 400, 1_000],
+  persistenceSizes: [100, 400, 1_000],
+  relayBatchOps: [70, 350, 700],
+  backlogIntents: [0, 25, 100],
   deviceCounts: [2, 4, 8],
-  editsPerDevice: 10,
+  editsPerDevice: 5,
 };
 
 const QUICK: BenchConfig = {
@@ -80,13 +82,13 @@ const QUICK: BenchConfig = {
   heavyBudget: { iterations: 5, warmup: 1 },
   latencyBudget: { iterations: 30, warmup: 10 },
   relayBudget: { iterations: 8, warmup: 2 },
-  readSizes: [100, 1_000],
-  snapshotSizes: [100, 1_000],
-  persistenceSizes: [100, 1_000],
-  relayBatchOps: [100, 1_000],
-  backlogOps: [0, 1_000],
+  readSizes: [100, 400],
+  snapshotSizes: [100, 400],
+  persistenceSizes: [100, 400],
+  relayBatchOps: [70, 350],
+  backlogIntents: [0, 25],
   deviceCounts: [2, 4],
-  editsPerDevice: 5,
+  editsPerDevice: 3,
 };
 
 async function main(): Promise<void> {

@@ -27,7 +27,6 @@
     "./app": "./src/app.tsx",
     "./schema": "./src/schema.ts",
     "./scope": "./src/scope.ts",
-    "./bindings": "./src/generated/bindings.ts",
     "./style.css": "./src/style.css"
   }
 }

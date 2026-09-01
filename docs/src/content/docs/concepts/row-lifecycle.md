@@ -1,102 +1,109 @@
 ---
 title: Row lifecycle
-description: Delete, restore, prune, and why the two registers are independent.
+description: Row identity from a writer's namespace, the four mutation primitives, the liveness register, tombstone generations, and the purge.
 sidebar:
   order: 4
 ---
 
-Deletion in weftdb is tracked in a row-level register, separate from the per-field merge that
-resolves ordinary edits. A delete-wins rule and per-field merge would contradict each other if a
-delete had to be compared against a field's own history. The relay would need to decide, for every
-field, whether a tombstone or a later edit should win. Keeping deletion in its own register removes
-that comparison entirely.
+A row is created, its fields are set, and it is deleted and restored through a register that field
+writes never touch. Keeping deletion in its own register is what lets a late field write land on a
+deleted row without reviving it, and lets a delete and a restore converge whatever order they arrive
+in.
+
+## Row identity
+
+A row's identity is `(creator writer id, creator row seq)`, encoded as one string. The writer is the
+protocol identity of the device that created the row, described in
+[Writers and recovery](/concepts/writers-and-recovery/). The sequence is that writer's own counter.
+An application mints no identifiers; a create returns the `RowUid` the protocol allocated.
+
+The relay refuses a create as `row_uid_collision` unless the identity names the pushing writer and
+agrees with the sequence the operation declares. The sequence must also sit strictly above that
+writer's creation watermark, and no row the relay holds may already carry the identity.
+
+The watermark is retained for the life of the scope, including after a purge has removed the row
+itself. A row identity that was used once cannot be used again, so a delayed message carrying an old
+create cannot resurrect a purged row under its old identity.
+
+## The four operations
+
+Every mutation reaches the relay as one of four primitives, and there are no others.
+
+| Operation | Relay behaviour                                                                       |
+| --------- | ------------------------------------------------------------------------------------- |
+| `create`  | establishes a live row, or `row_uid_collision`                                        |
+| `set`     | writes one field register, or `missing_row` when the relay holds no record of the row |
+| `delete`  | writes the liveness register to deleted, or `missing_row`                             |
+| `restore` | writes the liveness register to live, or `missing_row`                                |
+
+A `set` never reads or writes liveness. A field write against a deleted row updates the field and
+leaves the row deleted. `delete` and `restore` carry no precondition beyond the row existing, and
+never touch field values.
 
 ## The liveness register
 
-On the relay, each row carries two columns beside its field data: `deleted_hlc` and
-`register_hlc`. `deleted_hlc` is `NULL` for a live row and holds a hybrid logical clock (HLC)
-reading for a tombstoned one. `register_hlc` is the highest HLC reading ever written to either
-column by a `delete` or a `restore`. [Clocks](/concepts/clocks/) covers how an HLC reading is built
-and compared. A `delete` writes both columns when its own HLC exceeds the row's current
-`register_hlc`; a `restore` does the same, except it clears `deleted_hlc` back to `NULL`. Neither
-operation touches the field values stored for the row. The `RowRecord` type names the pair
-`deletedHlc` and `registerHlc`:
+The register is one value: a state and the HLC that set it. A hybrid logical clock (HLC) reading is
+described in [Clocks](/concepts/clocks/). While the state is deleted, the register also carries the
+tombstone generation the row belongs to and the relay time at which that generation opened.
 
 ```ts
-import type { RowRecord } from "weftdb/server";
+import type { RowRecord } from "weftdb/client";
 
-// deletedHlc: null for a live row, an HLC reading for a tombstoned one.
-// registerHlc: the highest HLC ever written to either field, by a delete or a restore.
-type LivenessRegister = Pick<RowRecord, "deletedHlc" | "registerHlc">;
+type Liveness = RowRecord["liveness"];
 ```
 
-Leaving field values in place is what lets a restore return a complete row rather than a partial
-one. If a delete removed field values immediately, a device reconnecting after a restore and
-pushing one changed field would recreate the row holding only that field. Every other field the row
-once had would be gone. A restore also re-stamps the sequence number of every field the row still
-holds, so a device catching up with an incremental pull receives the row whole rather than empty.
-[Architecture](/concepts/architecture/) covers why current-state storage keeps no other historical
-record, and why a tombstone is the one exception.
+A `delete` or `restore` whose HLC is above the register's replaces it. Two writes carrying the same
+HLC are resolved by content: the same target state is a duplicate, and contradictory target states
+are refused as `hlc_reuse`. A lower HLC loses and changes nothing, and its transaction still
+commits.
 
-## Operation kinds
+Leaving field values in place is what lets a restore return a complete row. If a delete discarded
+them, a device that reconnected after a restore and pushed one changed field would leave a row
+holding that field alone.
 
-Every mutation a device sends reaches the relay as an operation tagged `create`, `set`, `delete`,
-`restore`, or `append`, and there are no others. [The push and pull
-exchange](/concepts/sync-protocol/) covers how an operation travels from device to relay; the
-table below covers what the relay does with each kind once it arrives.
+## Tombstone generations
 
-| Operation | Relay behaviour                                                                                                                                            |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create`  | Rejected as `row_exists` if the row is already known, live or tombstoned; otherwise inserts the row and records its first-seen time                        |
-| `set`     | Rejected as `row_absent` if the relay holds no row record at all; otherwise applies field by field, by HLC comparison, never touching `deleted_hlc`        |
-| `delete`  | Applies to the register only if its HLC exceeds `register_hlc`, setting `deleted_hlc` and `register_hlc`; leaves fields untouched                          |
-| `restore` | Applies to the register only if its HLC exceeds `register_hlc`, clearing `deleted_hlc`, stamping `register_hlc`, and re-stamping the row's retained fields |
-| `append`  | Creates a row of the append-only class; rejected as `row_exists` if the row already exists                                                                 |
+A live row moving to deleted opens a generation, stamped with the relay sequence number of that
+transaction and with the relay's safe time. A later delete against an already-deleted row moves the
+register's HLC and leaves the generation and its time anchor alone, so a repeated delete cannot
+extend how long a row survives.
 
-## The append-only exception
+A restore clears the generation outright. A delete after that restore opens a new one.
 
-A row created by `append` still needs field values, which the ordinary rule for `set` would
-forbid, since that rule requires the row to already exist. The relay resolves this by scoping the
-exception to one transaction: a `set` targeting an append-only row is accepted only when it carries
-the same transaction id as the row's own `append` operation. Every later operation against that
-row, `set`, `delete`, or `restore` alike, is rejected as `append_class_violation`, whichever device
-sends it. A row created this way is written once, atomically, and immutable from the next
-transaction on, matching what `S.eventLog()` promises to a schema that declares one.
+## The floor and the purge
 
-## Consequences of independence
+Purging is a prefix sweep over current generations. The relay finds the greatest generation whose
+age exceeds the retention period, removes every deleted row at or below it together with that row's
+fields, and installs that generation as the scope's tombstone floor. The default retention period is
+30 days.
 
-The register and the field values are tracked separately, which shapes the relay's behaviour:
+Age is measured against a relay clock that never moves backward. An implausible forward jump pauses
+the sweep rather than making a generation eligible early, so uncertainty can hold data longer than
+the configured period and cannot shorten it. Device HLCs order a delete against a restore and never
+measure how long a tombstone has existed.
 
-- A late field write does not resurrect a deleted row. Applying `set` never reads or compares
-  `deleted_hlc`, so a device that pushes an edit after missing a delete updates the field; the
-  row's register, and therefore its visibility, does not move.
-- A late write is not silently lost either. On a pull, a device that still holds unsent edits for a
-  row it finds tombstoned moves those edits to [quarantine](/guides/handling-conflicts/) instead of
-  dropping them. An interface then decides whether to restore or discard them.
-- Concurrent `delete` and `restore` converge on one outcome regardless of the order the two
-  operations arrive in, because both compare against the same `register_hlc` and the higher HLC
-  always wins.
+A sweep that removes at least one row advances the scope's relay sequence once, so the change
+reaches devices through an ordinary pull. Each device drops its own copy on the same boundary, using
+the tombstone generation rather than the row's mutable sequence number. Floor processing runs after
+that pull's rows and fields have been applied, so a restore delivered in the same cut is installed
+before the old generation is judged against the floor.
 
-## Purge and the `row_absent` rejection
+A device whose cursor sits below the floor missed a purge, and no incremental pull can be correct
+for it. The relay answers `cursor_below_tombstone_floor`, the device records that it owes a
+snapshot, and mutations are refused with `resync_required` until one has been applied. Below the
+floor a row's absence from a snapshot is the only signal left that it was deleted.
 
-A tombstoned row is not kept forever. [Retention and deletion](/guides/retention-and-deletion/)
-covers pruning as an operation an application schedules. On the relay itself, pruning a row deletes
-its row record and every field row stored for it, together, and advances the scope's tombstone
-floor to cover the sequence number the row last held. After that point the relay holds no record
-that the row id was ever used.
+## Consequences of an independent register
 
-Each device drops its own copy on the same boundary. A device records the sequence number its row
-record last carried, and its next pull removes every tombstone the floor has reached. A device
-below the floor learns the same thing from the snapshot resync its handshake forces. Both paths
-reach the same set of rows, so devices continue to agree about which rows exist. The id then
-becomes available to an explicit `create` again on every device.
+- A late field write does not revive a deleted row. The field moves; the row's visibility does not.
+- A late write is not dropped either. A device holding unsettled edits for a row that turns out to
+  be deleted quarantines the whole transaction and leaves the decision to a person, as
+  [Handling conflicts](/guides/handling-conflicts/) covers.
+- A delete and a restore issued at once converge on the same outcome everywhere, because both
+  compare against one register and the higher HLC always wins.
+- A write against a purged row is refused rather than treated as an implicit create, so no device
+  can recreate a row the relay holds no record of.
 
-That is exactly why a `set` against an absent row has to be rejected rather than treated as an
-implicit create. Without the rejection, two kinds of device could recreate a purged row from a
-single field write. One is a device whose cursor sits below the tombstone floor: its next handshake
-forces a snapshot resync, where the row's absence is authoritative rather than inferred. The other
-is a device whose cursor sits above the floor but has not pulled since the row was deleted and
-purged. It would otherwise push a `set` with no row record left for the relay to check it against.
-`row_absent` closes both paths at once. The push is rejected outright, and the operation moves into
-quarantine like any other rejection, instead of creating a new row under an id the relay holds no
-record of.
+[Deleting rows and pruning tombstones](/guides/retention-and-deletion/) covers configuring the
+retention period
+and the sweep interval.

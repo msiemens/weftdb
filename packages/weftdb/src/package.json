@@ -1,0 +1,28 @@
+{
+  "packageManager": "pnpm@10.30.0",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "fuzz": "tsx world.fuzz.ts",
+    "search": "tsx world.search.ts",
+    "example:generate": "tsx examples/browser/generate.ts",
+    "example": "pnpm example:generate && vite --config examples/browser/vite.config.ts",
+    "example:relay": "WEFT_TOKENS=dev-token:dev-user:example-scope tsx relay/main.ts",
+    "test:e2e": "vitest run --config e2e/vitest.config.ts",
+    "test:e2e:browser": "playwright test --config e2e/playwright/playwright.config.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.62.1",
+    "@types/node": "^26.4.0",
+    "fast-check": "^4.9.0",
+    "tsx": "^4.23.13",
+    "typescript": "^7.0.2",
+    "vite": "^8.2.2",
+    "vitest": "^4.1.11"
+  },
+  "dependencies": {
+    "kysely": "^0.29.5",
+    "wa-sqlite": "github:rhashimoto/wa-sqlite#2bf1c59d89eb6497535a4217bc62fec68a0bb994"
+  }
+}

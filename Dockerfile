@@ -24,7 +24,7 @@ COPY --from=build --chown=65532:65532 /data-template /data
 
 # The relay persists by default: a sync server that forgets its scope on restart would hand
 # every device a resync and lose anything not yet pushed. Mount a volume at /data to keep it
-# outside the container; set WEFT_DB= (empty) for a deliberately ephemeral instance.
+# outside the container; set WEFT_DB= (empty) for an ephemeral instance.
 #
 # WEFT_TOKENS is required and has no default: a relay that cannot authenticate anyone
 # refuses to start rather than coming up and rejecting every request.

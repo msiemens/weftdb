@@ -1,291 +1,175 @@
-// The storage worker every demo ships, minus the one thing that differs between them, the schema.
-//
-// A demo's own worker module is two lines, its schema and its SQLite build, because everything
-// interesting here is the same for all three. This worker's relay is not at a URL. It is a
-// `WeftServer` in a second `SharedWorker` of the same browser (`relay-worker.ts`), reachable only
-// over a `MessagePort`, and the page is the only side that can construct a `SharedWorker` and get
-// one. So the port is transferred in from the page over its own connection to this worker, and
-// turned into the transport the sync session runs over.
-//
-// One line per database. Each tab of a demo opens under a namespace of its own (`open.ts`), so this
-// one `SharedWorker` holds several clients, each of them a device with a port of its own to the
-// relay and a switch of its own on it. The relay factories are told which database they are being
-// built for, which is what a line is found by.
-//
-// Each connecting port carries the relay port, the online switch and the library's own `hydrate`.
-// The relay port and the switch are the demo's own, tagged so that `WeftStorageWorker`'s listener
-// drops them. The relay port arrives before anything else on the port, and the switch arrives
-// whenever somebody clicks it. `hydrate` says which database the port is for, and it arrives after
-// the other two, so what they carry is held until there is a line to put it on. The switch lives
-// here rather than on the page because the session lives here, and cutting the line where the
-// calls are made is what makes an offline tab an offline *device*, with its work piling up in the
-// outbox exactly as it would with the network gone.
-import type {
-  HandshakeRequest,
-  HandshakeResponse,
-  PullBatch,
-  PushOutcome,
-  ScopeId,
-  Snapshot,
-  WeftOp,
-} from "weftdb/core";
-import type { SchemaDefinition } from "weftdb/schema";
-import type { AsyncSyncTransport, SocketHandlers, SocketTransport, WorkerHostPortLike } from "weftdb/client";
-import type { WaSqliteBuild } from "weftdb/client/wasm-sqlite";
-import { serveWeftStorageWorker, type WeftStorageWorker } from "weftdb/client/worker-entry";
-import { RelayPortTransport, type RelayPortLike } from "./port-transport.ts";
+/**
+ * The storage worker every demo ships, minus the schema, which is the one
+ * thing that differs between them.
+ *
+ * One `SharedWorker` serves the origin and `startWeftWorker` multiplexes the
+ * databases inside it. Each tab of a demo opens under a namespace of its own
+ * (`open.ts`), so this worker holds several clients, each of them a device
+ * with its own writer, its own cursor and its own outbox.
+ *
+ * The relay is not at a URL. It runs in a second `SharedWorker` of this
+ * browser and is reachable only over a `MessagePort`, and a worker cannot
+ * construct a `SharedWorker`. So the page opens the relay and transfers the
+ * port in on a connection of its own, which is what `DEMO_RELAY_MESSAGE` is.
+ * Every connection brings a fresh port, because a worker the browser restarted
+ * holds none of the ports the tabs it lost handed in.
+ *
+ * Going offline is `db.setOnline(false)` on the page, which reaches this
+ * worker through the mirror and stops the device's session where the session
+ * actually runs. §1.4 already covers a client that stays offline indefinitely,
+ * so the edits keep landing in the outbox and drain when it comes back.
+ */
+
+import {
+  browserSqlite,
+  startWeftWorker,
+  type BrowserSqliteOptions,
+  type ClientConfig,
+  type WeftWorker,
+} from "weftdb/client";
+import { buildSchemaDescriptor } from "weftdb/schema";
+import type { SchemaDefinition } from "weftdb/codegen/dsl";
+import type { ScopeId } from "weftdb/core/protocol";
+import type { RelayTransport } from "weftdb/client";
+import { DemoRelayLine, relayOverLine, type DemoWorkerScope, type RelayEndpoint } from "./relay-port.ts";
+
+type DemoSyncConfig = BrowserSqliteOptions["sync"];
 
 /**
- * A tab handing this worker its line to the relay. Sent on the tab's own connection port, before
- * anything else on it. A `port` of `undefined` is a browser with no `SharedWorker` to run a relay
- * in, and the database is served all the same, with no session at all.
+ * How this worker reaches SQLite, given the line to the relay.
+ *
+ * A page gets wa-sqlite over IndexedDB. A test drives the same assembly under
+ * Node, where that build cannot load, so the connector is an argument.
  */
+export type DemoStorage = (relay: RelayTransport, sync: DemoSyncConfig) => ClientConfig["storage"];
+
+/** A tab handing this worker its line to the relay, before it opens anything. */
 export const DEMO_RELAY_MESSAGE = "weft-demo-relay";
 
-/** The page's online switch. Cuts and restores the four calls this tab's session makes. */
-export const DEMO_ONLINE_MESSAGE = "weft-demo-online";
-
-export interface DemoRelayMessage {
+/**
+ * The handoff names the database the port belongs to.
+ *
+ * One line per database, because a line is one port and so one connection at
+ * the relay. §5.1 discards a response belonging to another session, but an
+ * envelope arriving at all is evidence the connection is alive, so a shared
+ * line would put a device back online that its tab had taken offline.
+ */
+export interface DemoRelayHandoff {
   readonly weft: typeof DEMO_RELAY_MESSAGE;
-  readonly port: RelayPortLike | undefined;
+  readonly namespace: string;
+  readonly scopeId: string;
+  readonly port: RelayEndpoint;
 }
 
-export interface DemoOnlineMessage {
-  readonly weft: typeof DEMO_ONLINE_MESSAGE;
-  readonly online: boolean;
-}
+/**
+ * §5.6's idle re-poll, which §5.22's notification shortens and never replaces.
+ * A peer's write arrives on the notice, so this is what covers a notice that
+ * was dropped and a device that was away when one was owed.
+ */
+const DEMO_SYNC: DemoSyncConfig = {
+  requestTimeoutMs: 15_000,
+  pollIntervalMs: 5_000,
+};
 
 export interface DemoStorageWorkerOptions {
   readonly schema: SchemaDefinition;
-  /** This demo's wa-sqlite build, uninitialised. */
-  readonly sqlite: () => Promise<WaSqliteBuild>;
-  /** How long a blind device waits between polls. Short, because a relay in this browser is near. */
-  readonly pollWhileBlindMs?: number;
+  readonly sync?: DemoSyncConfig;
+  /** Defaults to wa-sqlite over IndexedDB, which is what a page runs. */
+  readonly storage?: DemoStorage;
+  readonly onError?: (error: Error) => void;
 }
 
-/** A demo's storage worker, built from the library's plus the line to the relay and the switch on it. */
 export interface DemoStorageWorker {
-  /** Serves one arriving port, and reads the demo's two messages and the routing off it. */
-  connect(port: WorkerHostPortLike): void;
-  /** Every database this worker has open, by key. For a test to read. */
-  readonly serving: readonly string[];
+  /** Serves one arriving port, whether it brings the demo's handoff or the library's traffic. */
+  connect(port: RelayEndpoint): void;
   stop(): Promise<void>;
 }
 
-/**
- * Serves every database this demo's origin opens, each over the relay port its own tab handed in.
- *
- * A line exists before its port does, and reports itself unreachable until one arrives, so a
- * session started by a tab that signed in before the relay was transferred is a device that is
- * offline for a moment rather than one with no session at all.
- */
+function isRelayHandoff(value: unknown): value is DemoRelayHandoff {
+  return (
+    typeof value === "object" && value !== null && (value as { readonly weft?: unknown }).weft === DEMO_RELAY_MESSAGE
+  );
+}
+
+const databaseKey = (namespace: string, scopeId: string): string => `${namespace}\u0000${scopeId}`;
+
 export function serveDemoStorageWorker(options: DemoStorageWorkerOptions): DemoStorageWorker {
+  const sync = { ...DEMO_SYNC, ...options.sync };
+
+  /** One line per database, keyed as the handoff and the connector both name it. */
   const lines = new Map<string, DemoRelayLine>();
-  const lineFor = (namespace: string): DemoRelayLine => {
-    const existing = lines.get(namespace);
+  const devices = new Map<string, { readonly wake: () => Promise<void> }>();
+
+  const lineFor = (key: string): DemoRelayLine => {
+    const existing = lines.get(key);
     if (existing !== undefined) return existing;
     const line = new DemoRelayLine();
-    lines.set(namespace, line);
+    lines.set(key, line);
+    // A port arriving turns a first open's failed send into a retry now
+    // instead of at the request timeout. §5.22 needs no wake here: the notice
+    // is an envelope the client core admits.
+    const wake = (): void =>
+      void devices
+        .get(key)
+        ?.wake()
+        .catch(() => undefined);
+    line.onAdopted(wake);
     return line;
   };
-  const worker: WeftStorageWorker = serveWeftStorageWorker({
-    schema: options.schema,
-    sqlite: options.sqlite,
-    relay: {
-      transport: (_token, database) => lineFor(database.namespace),
-      openSocket: (handlers: SocketHandlers, _token, database) =>
-        lineFor(database.namespace).listen(database.scopeId, handlers.onWake),
-      pollWhileBlindMs: options.pollWhileBlindMs ?? 1_000,
+
+  const build: DemoStorage =
+    options.storage ?? ((relay, syncConfig) => browserSqlite({ definition: options.schema, relay, sync: syncConfig }));
+
+  const storage: ClientConfig["storage"] = async (identity, schema, openOptions) => {
+    const key = databaseKey(identity.namespace, identity.scopeId);
+    const connect = build(relayOverLine(lineFor(key)), sync);
+    const connection = await connect(identity, schema, openOptions);
+    devices.set(key, { wake: () => connection.host.wake() });
+    return {
+      ...connection,
+      dispose: async () => {
+        devices.delete(key);
+        lines.get(key)?.close();
+        lines.delete(key);
+        await connection.dispose();
+      },
+    };
+  };
+
+  // `startWeftWorker` claims `onconnect`, and the demo's handoff arrives on a
+  // port of its own. Capturing the assignment leaves this module the one that
+  // decides what a connection means.
+  const captured: DemoWorkerScope = { onconnect: null };
+  const worker: WeftWorker = startWeftWorker({
+    schema: (scopeId: ScopeId) => buildSchemaDescriptor(options.schema, { scopeId }),
+    storage,
+    scope: captured,
+    openOptions: {
+      // The runtime that owns the session is the one that sees envelopes, so
+      // the log has to be enabled here. A tab's `open({ debug: true })` only
+      // proxies what this runtime already records.
+      debug: true,
+      ...(options.onError === undefined ? {} : { onError: options.onError }),
     },
   });
+  const serveDatabases = captured.onconnect;
+
   return {
-    get serving() {
-      return worker.serving;
-    },
     connect: (port) => {
-      const tab = new DemoConnection(lineFor);
-      // Attached before the library's, so this listener sees the demo's own messages and the
-      // routing on a port the library is about to take over reading.
       port.addEventListener("message", (event: MessageEvent<unknown>) => {
-        tab.read(event.data);
+        const message = event.data;
+        if (isRelayHandoff(message)) {
+          lineFor(databaseKey(message.namespace, message.scopeId)).adopt(message.port);
+        }
       });
-      worker.connect(port);
+      // The library reads its own traffic off this same port and drops what it
+      // does not recognise, as this listener drops everything but the handoff.
+      serveDatabases?.({ ports: [port] });
     },
-    stop: () => worker.stop(),
+    stop: async () => {
+      for (const line of lines.values()) line.close();
+      lines.clear();
+      await worker.stop();
+    },
   };
-}
-
-/**
- * One tab's connection, from the port arriving to the database it turns out to be for.
- *
- * The relay port and the switch reach this worker before the `hydrate` that names the database, so
- * both are held until there is a line to put them on. Every connection carries a port of its own,
- * because a worker the browser restarted holds none of the ports the tabs it lost handed in.
- */
-class DemoConnection {
-  readonly #lineFor: (namespace: string) => DemoRelayLine;
-  #line: DemoRelayLine | undefined;
-  #relay: RelayPortLike | undefined;
-  #online = true;
-
-  constructor(lineFor: (namespace: string) => DemoRelayLine) {
-    this.#lineFor = lineFor;
-  }
-
-  read(message: unknown): void {
-    if (isRelayMessage(message)) {
-      this.#relay = message.port;
-      this.#line?.adopt(message.port);
-    } else if (isOnlineMessage(message)) {
-      this.#online = message.online;
-      this.#line?.setOnline(message.online);
-    } else if (isHydrateRequest(message)) {
-      const line = this.#lineFor(message.namespace);
-      this.#line = line;
-      line.adopt(this.#relay);
-      line.setOnline(this.#online);
-    }
-  }
-}
-
-/**
- * The line one device syncs over, with that device's switch on it.
- *
- * One `RelayPortTransport` per port, wrapped rather than rebuilt per session. Two transports over
- * one port would number their calls from one apiece and each would settle the other's replies. A
- * session's teardown closes the socket it was handed, which puts down that session's wake handler
- * and leaves the port open for the next one.
- *
- * `connected` is what a session reads to decide whether it has a live connection, so the switch
- * turns it off. An offline device polls, fails, and shows its work as unsent.
- */
-class DemoRelayLine implements AsyncSyncTransport {
-  online = true;
-  #relay: RelayPortTransport | undefined;
-  /** scope -> the session watching it. The relay tells every port about every scope it serves. */
-  readonly #wake = new Map<string, () => void>();
-
-  get connected(): boolean {
-    return this.online && this.#relay !== undefined && this.#relay.connected;
-  }
-
-  /**
-   * Takes a port to the relay, and lets go of the one it was holding.
-   *
-   * The newest is the one known to be live. A port whose relay the browser stopped stays open at
-   * this end and answers nothing, and `RelayPortTransport.connected` cannot see that. A tab that
-   * has just built a fresh connection is the only evidence there is.
-   */
-  adopt(port: RelayPortLike | undefined): void {
-    if (port === undefined) return;
-    this.#relay?.close();
-    this.#relay = new RelayPortTransport({
-      port,
-      onWake: (advanced) => {
-        // Dropped while the line is cut, because acting on it would be a sync that cannot happen,
-        // and this device is meant to hear nothing at all while it is offline.
-        if (this.online) this.#wake.get(advanced.scopeId)?.();
-      },
-    });
-  }
-
-  setOnline(online: boolean): void {
-    this.online = online;
-  }
-
-  /** Points the line at a session's wake handler and hands it back as that session's socket. */
-  listen(scopeId: string, onWake: () => void): SocketTransport {
-    this.#wake.set(scopeId, onWake);
-    return new DemoRelaySocket(this, scopeId);
-  }
-
-  /** Ends one session's use of the line. The port itself outlives every session on it. */
-  release(scopeId: string): void {
-    this.#wake.delete(scopeId);
-  }
-
-  async handshake(request: HandshakeRequest): Promise<HandshakeResponse> {
-    return this.#reachable(async (relay) => relay.handshake(request));
-  }
-
-  async push(scopeId: ScopeId, ops: WeftOp[]): Promise<PushOutcome> {
-    return this.#reachable(async (relay) => relay.push(scopeId, ops));
-  }
-
-  async pull(scopeId: ScopeId, lastServerSeq: number): Promise<PullBatch> {
-    return this.#reachable(async (relay) => relay.pull(scopeId, lastServerSeq));
-  }
-
-  async snapshot(scopeId: ScopeId): Promise<Snapshot> {
-    return this.#reachable(async (relay) => relay.snapshot(scopeId));
-  }
-
-  async #reachable<T>(call: (relay: RelayPortTransport) => Promise<T>): Promise<T> {
-    if (!this.online) throw new Error("this device is offline, so the relay was not reached");
-    const relay = this.#relay;
-    if (relay === undefined) throw new Error("this device has no line to the relay yet");
-    return call(relay);
-  }
-}
-
-/**
- * One session's socket onto its device's line.
- *
- * A `SocketTransport`, because the relay says when a scope has moved and a session that hears it
- * syncs there and then. The four calls are the line's, and closing puts down this session's wake
- * handler alone. A line outlives the sessions on it, and a namespace with two scopes open has two
- * of them.
- */
-class DemoRelaySocket implements SocketTransport {
-  readonly #line: DemoRelayLine;
-  readonly #scopeId: string;
-
-  constructor(line: DemoRelayLine, scopeId: string) {
-    this.#line = line;
-    this.#scopeId = scopeId;
-  }
-
-  get connected(): boolean {
-    return this.#line.connected;
-  }
-
-  async handshake(request: HandshakeRequest): Promise<HandshakeResponse> {
-    return this.#line.handshake(request);
-  }
-
-  async push(scopeId: ScopeId, ops: WeftOp[]): Promise<PushOutcome> {
-    return this.#line.push(scopeId, ops);
-  }
-
-  async pull(scopeId: ScopeId, lastServerSeq: number): Promise<PullBatch> {
-    return this.#line.pull(scopeId, lastServerSeq);
-  }
-
-  async snapshot(scopeId: ScopeId): Promise<Snapshot> {
-    return this.#line.snapshot(scopeId);
-  }
-
-  close(): void {
-    this.#line.release(this.#scopeId);
-  }
-}
-
-function isRelayMessage(value: unknown): value is DemoRelayMessage {
-  return tagged(value) === DEMO_RELAY_MESSAGE;
-}
-
-function isOnlineMessage(value: unknown): value is DemoOnlineMessage {
-  return tagged(value) === DEMO_ONLINE_MESSAGE && typeof (value as DemoOnlineMessage).online === "boolean";
-}
-
-/** What the library reads off this same port to learn which database the tab that owns it wants. */
-function isHydrateRequest(value: unknown): value is { readonly namespace: string } {
-  if (typeof value !== "object" || value === null) return false;
-  const message = value as { readonly type?: unknown; readonly namespace?: unknown };
-  return message.type === "hydrate" && typeof message.namespace === "string";
-}
-
-/** The `weft` tag, since the worker protocol's own traffic arrives on this same port. */
-function tagged(value: unknown): unknown {
-  return typeof value === "object" && value !== null ? (value as { readonly weft?: unknown }).weft : undefined;
 }

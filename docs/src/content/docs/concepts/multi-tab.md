@@ -1,150 +1,99 @@
 ---
 title: Multi-tab coordination
-description: How one shared worker holds every database an origin has open, which database a port is served, and what each tab is sent.
+description: One shared worker holding every database an origin has open, which database a port is served, and what each tab is sent.
 sidebar:
-  order: 7
+  order: 8
 ---
 
-Every tab of an origin runs the same application, and one `SharedWorker` holds the database. A
-`SharedWorker` is identified by its script URL, so every tab that names the same one is served by
-the same instance. Each tab reaches it over a `MessagePort` of its own and speaks the whole
-protocol over that port.
+Only one connection may hold the write lock over a database file, so several tabs of one origin
+cannot each open the same file. A `SharedWorker` holds the database instead, and every tab reaches
+it over a `MessagePort` of its own.
 
-All the tabs of one browser profile are one device. They share a device identifier, an outbox, and a
-sync session, because they share the client those live in. A second tab is another view of the same
-device, and produces no second participant in sync.
+## One worker for the origin
 
-## The database a tab means
+A worker script calls `startWeftWorker`, which claims the worker's connection event. On the tab
+side, the `sharedWorker` connector constructs a worker from a script URL and hands over its port,
+and `workerEndpoint` takes a port a deployment already owns. The browser routes every tab naming the
+same script URL, and the same optional worker name, to one instance.
 
-A device's database is identified by its namespace and its scope together. The `scopeId` says whose
-rows these are; the `namespace` on the open options says which application in the origin keeps them,
-and it defaults to `"weft"`. Both are strings the application supplies.
+Inside the worker, a router holds one database per namespace and scope together, shared by every tab
+that names the pair. Each database is started once, not once per tab.
 
-Two `openWeftDatabase` calls that agree on both are two tabs of one database. Two that differ in
-either are two databases: two clients in the worker, two device identifiers, and no message from one
-reaching the other. The namespace also names the storage the file lives in, so two applications
-sharing an origin keep separate IndexedDB databases.
+The `browserSqlite` connector, used without a worker, owns the database in the calling context. That
+is a single-tab arrangement. [Storing data on the device](/guides/device-storage/) covers choosing
+between them.
 
-Either half may hold any character, punctuation and separators included. Two databases whose
-namespaces and scopes differ stay distinct however those strings are written.
-
-## The storage worker
-
-The worker holds one `WeftClient` per namespace and scope, each with the sync session that keeps it
-in touch with the relay. Every read a client makes is filtered by scope, so a client that read the
-whole file would load another scope's rows and outbox, and push them on its next flush.
-
-The database itself is SQLite compiled to WebAssembly over `IDBMirrorVFS`, which holds an open
-database in memory and mirrors it into IndexedDB. Storage reached that way is asynchronous, and
-every context can reach it, which is what lets one worker serve the whole origin.
-
-## The parts
-
-```mermaid
-flowchart TB
-  subgraph tabA["Tab A"]
-    direction TB
-    reactA["Components"]
-    mirrorA["WeftClientMirror"]
-  end
-
-  subgraph tabB["Tab B"]
-    direction TB
-    reactB["Components"]
-    mirrorB["WeftClientMirror"]
-  end
-
-  subgraph shared["SharedWorker"]
-    direction TB
-    entry["WeftStorageWorker"]
-    client["WeftClient"]
-    session["Sync session"]
-    sqlite["SQLite over IDBMirrorVFS"]
-  end
-
-  relay["Relay"]
-
-  reactA --- mirrorA
-  reactB --- mirrorB
-
-  mirrorA -- "MessagePort" --> entry
-  mirrorB -- "MessagePort" --> entry
-  entry -- "hydrate names the database" --> client
-
-  client --- sqlite
-  client --- session
-  session --- relay
-```
-
-Both tabs reach the client in one hop. Neither carries the other's traffic, and neither touches
-storage: the rows a component reads come from the mirror in its own tab, and the worker keeps each
-mirror in step by pushing every change.
-
-## Which database a port is served
+## The database a port is served
 
 A port arrives carrying no statement of which database it wants. The first request on every port is
-a `hydrate`, and it carries the scope, the device identifier, and the namespace. Those name the file
-to open and the client to serve the port from, and the worker opens both on the first port that asks
-for them.
+a hydrate, and it names the namespace and the scope. Anything the tab sent before that routing
+settled is queued and replayed rather than dropped.
 
-Anything the port sent before that routing settled is answered rather than dropped.
+The reply to that request seeds the tab's copy of `SyncStatus` and says whether the worker's runtime
+was opened with debugging enabled.
 
-The reply to that `hydrate` carries the schema the worker serves. A page whose own schema hashes
-differently is refused with `reason` `"schema-mismatch"`, because the worker's tables are generated
-from its own copy and a page reading them would select columns the database has never had.
+## Tabs and devices
+
+Two tabs that agree on namespace and scope are two views of one device. They share a writer, a
+cursor, and one set of unsettled intent, because they share the runtime those live in. A second such
+tab produces no second participant in sync.
+
+Two tabs that differ in either half are two databases: two runtimes in the worker, two writers, two
+files, and no message from one reaching the other. The demo applications take a namespace from
+session storage for exactly this reason, which makes each tab a device of its own.
 
 ## Delivery to each tab
 
-The worker runs each distinct watched statement once and sends each tab the results for the
-statements that tab watches. Two tabs rendering one list share a single execution. A tab watching
-nothing receives no statement results.
+The worker deduplicates watched statements by the cache key of the compiled statement and keeps a
+reference count per connection. Two tabs rendering one list share a single execution.
 
-Row changes go to every connected tab, because a row belongs to the scope rather than to the tab
-that wrote it.
+Each committed change re-runs every watched statement once. Each tab is then sent the row identities
+for the statements it watches, the row values behind them, the keys that left the result, and the
+current `SyncStatus`. A request that changes status without committing anything, such as going
+offline, broadcasts status on its own.
 
-| Message             | Direction      | Reaches                                 |
-| ------------------- | -------------- | --------------------------------------- |
-| `hydrate`           | tab to worker  | the tab that asked                      |
-| `mutate`            | tab to worker  | the tab that asked                      |
-| `watch` / `unwatch` | tab to worker  | recorded against that tab's connection  |
-| `disconnect`        | tab to worker  | releases that tab's registrations       |
-| Row changes         | worker to tabs | every connected tab                     |
-| Statement results   | worker to tabs | each tab, for the statements it watches |
-| Session status      | worker to tabs | every connected tab                     |
+| Message                 | Direction      | Reaches                                 |
+| ----------------------- | -------------- | --------------------------------------- |
+| hydrate                 | tab to worker  | the tab that asked                      |
+| mutate, transact, wake  | tab to worker  | the tab that asked                      |
+| watch and unwatch       | tab to worker  | recorded against that tab's connection  |
+| disconnect              | tab to worker  | releases that tab's registrations       |
+| statement results       | worker to tabs | each tab, for the statements it watches |
+| row values and removals | worker to tabs | every connected tab                     |
+| sync status             | worker to tabs | every connected tab                     |
 
-The sync session runs in the worker beside the client, and reads the outbox and the quarantine to
-report what is pending. The page holds the credential, because a worker has no `localStorage` and no
-redirect to read a token from. `setToken` sends it down, and a new token builds a new session.
-[The sync protocol](/concepts/sync-protocol/) covers what that session does with it.
+## Client transactions
+
+A client transaction holds the write connection, so one tab at a time may own one. The worker
+records the connection that began it, and refuses an apply, a read, or a commit from any other.
+Another tab's begin waits on write exclusion rather than racing.
+
+If the owning tab disconnects, the worker rolls the transaction back rather than leaving the write
+lock held by a tab that can never commit.
+
+## Credentials
+
+The page holds the credential, because a worker cannot read `localStorage` and has no redirect to
+read a token from. A tab sends it down, and the worker applies it to that database's transport.
+
+A token equal to the one already held changes nothing, so the tabs that arrive after the first do
+not disturb the session. A token that differs takes the connection offline and back online, which is
+what makes a new socket present it.
 
 ## Leaving and coming back
 
-`dispose` sends a `disconnect`, and the worker releases what that tab registered. A worker outlives
-every tab of its origin, so a registration nobody releases is a statement recomputed after every
-mutation for as long as the browser keeps the worker.
+Disconnecting releases what that tab registered. A worker outlives every tab of its origin, so a
+registration nobody releases is a statement recomputed after every mutation for as long as the
+browser keeps the worker.
 
-The worker drops a database once its last tab has disconnected, and closes the file with it. A tab
-that comes back opens both again and reads whatever committed. Holding them instead would keep one
-in-memory database per namespace and scope the origin had ever opened.
+The worker closes a database once its last tab has disconnected. A tab that comes back opens it
+again and reads whatever committed. A request the worker does not answer within 20 seconds is
+rejected, so the outcome of a mutation issued just before a worker went away is unknown to the page.
+The hydrate that follows carries whatever committed.
 
-A browser may stop a `SharedWorker` under memory pressure, and every port to it closes at once. The
-page hears that as its port closing, constructs one at the same URL again, and re-hydrates. Requests
-in flight when the port closed are rejected: the outcome of a mutation issued a moment before the
-worker vanished is unknown to the page, and the hydrate that follows carries whatever committed.
-Every statement the tab was watching is registered again, so its lists do not silently freeze.
+## Opening the same database twice
 
-## Failure conditions
-
-`openWeftDatabase` reports each of these as a `WeftOpenError` carrying a `reason`, and leaves
-nothing running behind a failed open.
-
-| Condition                            | `reason`            |
-| ------------------------------------ | ------------------- |
-| No `SharedWorker` constructor        | `no-worker`         |
-| No `localStorage` for a device id    | `no-device-storage` |
-| Worker built from a different schema | `schema-mismatch`   |
-
-Every tab reaches storage the same way, so a browser with no `SharedWorker` has no storage at all
-and is refused before anything is opened.
-
-[Storage on the device](/guides/device-storage/) covers opening a database and the modules it needs.
+Opening one namespace and scope more than once in a page shares a single connection, counted by
+holder. The connection closes when the last holder closes. A second open that supplies a different
+credential accessor is refused with a `WeftOpenError` whose reason is `conflicting_options`, because
+that configuration belongs to the shared connection rather than to one holder.

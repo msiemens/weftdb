@@ -4,7 +4,7 @@ import { defineConfig } from "vite";
 // node_modules and no source tree — just Node and `dist/server.mjs`.
 export default defineConfig({
   build: {
-    ssr: "packages/weftdb/src/server/main.ts",
+    ssr: "packages/weftdb/src/relay/main.ts",
     outDir: "dist",
     emptyOutDir: true,
     target: "node22",

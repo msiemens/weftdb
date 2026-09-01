@@ -5,24 +5,19 @@ Command-line tools for WeftDB.
 ## Commands
 
 ```sh
-weft serve
 weft generate --schema src/schema.ts --out src/generated
-weft hash --schema src/schema.ts
-weft server-ddl
 weft doctor --schema src/schema.ts
+weft hash --schema src/schema.ts
+weft client-ddl --schema src/schema.ts
+weft server-ddl
+weft serve --db relay.sqlite --tokens dev-token:user-1:user-1
+weft export --db relay.sqlite --scope user-1 --out snapshot.ndjson
 weft rehydrate --snapshot snapshot.ndjson --out rehydrated.sql
-weft set-schema-hash --scope user-1 --hash abc123 --version 4 --out set-schema.sql
 ```
 
-`serve` runs the relay, and is the same entry point the container image runs. Its flags are
-`--host`, `--port`, `--db`, the authentication pair `--tokens` / `--tokens-file`, and the
-`--jwt-*` set that verifies signed tokens instead of listing them; `weft serve --help` prints all
-of them. Every flag has an environment variable of the same name, which is what the container is
-configured with, and a flag wins over the environment.
-
-It is the one command here that does not transform a schema, so the server is imported only when
-it is asked for: `weft generate` in a build step never loads the socket stack or the SQLite
-binding.
+`weft` with no command, or one it does not know, prints the usage text to stderr and exits 1. `--out`
+names a directory on `generate` and `doctor` and a file everywhere else; a command that writes one
+file and is given no `--out` writes it to stdout.
 
 ## Schema Modules
 
@@ -37,26 +32,29 @@ export const schema = defineSchema({
 ```
 
 `--schema` accepts a TypeScript module or JSON schema file. TypeScript modules may export
-the schema as `schema`, as the default export, or as the only schema-shaped export.
+the schema as `schema`, as the default export, or as the only schema-shaped export. `doctor` takes
+the flag but does not need it, looking in the working directory for `weft.schema.ts`, `schema.ts`,
+`weft.schema.json` and `schema.json` in that order.
 
 ## Generated Files
 
-`weft generate` writes:
+`weft generate` writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts`, `client.sql` and
+`weft.lock.json` into `--out`, which defaults to `weft-generated`, plus `relationships.ts` when a
+collection declares a relationship. Every file written prints a line to stdout.
 
-- `client.sql`
-- `server.sql`
-- `database.d.ts`
-- `mutators.ts`
-- `bindings.ts`
-- `relationships.ts`
-- `nested-mappers.ts`
-- `schema-hash.txt`
+`weft.lock.json` records the schema those artifacts were last generated from. `generate` lints the
+change from it to the schema in hand before writing anything, and a non-additive change is refused
+with nothing written.
 
-## Hash
+## Hash and Client DDL
 
 ```sh
 weft hash --schema src/schema.ts
+weft client-ddl --schema src/schema.ts
 ```
+
+`hash` prints the schema hash. `client-ddl` prints the device's DDL, the same statements `generate`
+puts in `client.sql` under a `-- weft schema <version> <hash>` line.
 
 ## Doctor
 
@@ -64,12 +62,37 @@ weft hash --schema src/schema.ts
 weft doctor --schema src/schema.ts
 ```
 
-Checks schema shape, reserved field names, field definitions, relationship references,
-artifact generation, and schema hash generation.
+Reports the schema's path, version, hash and collection count. It checks field types, merge modes,
+enum values, `jsonType`, and the reserved `_weft_` prefix, warns where a relationship names a table
+or field the schema does not declare, and runs the same evolution lint `generate` runs against
+`weft.lock.json` in `--out`. A warning leaves the exit code at 0; a non-additive change does not.
+
+## Relay
+
+`serve` runs the relay, and is the same entry point the container image runs. Its flags are
+`--host`, `--port`, `--db`, `--keepalive-ms`, `--gc-interval-ms`, the authentication pair `--tokens`
+/ `--tokens-file`, and the `--jwt-*` set that verifies signed tokens instead of listing them;
+`weft serve --help` prints all of them. Every flag has an environment variable beside it
+(`WEFT_HOST`, `WEFT_DB`, `WEFT_JWT_ISSUER`, and so on), which is what the container is configured
+with, and a flag wins over the environment.
+
+`--db` names the SQLite file the relay keeps its state in. Without one it keeps that state in memory
+and loses every scope on restart.
+
+`serve` and `export` are the two commands that load the relay's runtime, and both import it at the
+moment they are asked for, so `weft generate` in a build step never loads the socket stack or the
+SQLite binding.
 
 ## Operator SQL
 
 ```sh
+weft server-ddl
+weft export --db relay.sqlite --scope user-1 --out snapshot.ndjson
 weft rehydrate --snapshot snapshot.ndjson --out rehydrated.sql
-weft set-schema-hash --scope user-1 --hash abc123 --version 4 --out set-schema.sql
 ```
+
+`server-ddl` prints the relay's tables and reads no schema, because the relay stores every
+application's data in the same protocol tables. `export` reads one scope out of the file `serve --db`
+writes, as the NDJSON a snapshot travels in, and `rehydrate` turns that into `INSERT` statements for
+a reporting database. What `rehydrate` produces is a projection to query; it cannot be loaded back
+into a relay or into a device.

@@ -1,166 +1,301 @@
 ---
 title: Configuration
-description: Environment variables, embeddable options objects, and the limits weftdb compiles in for the relay and the client.
+description: Relay environment variables, the relay and client options objects, sync status, and the limits weftdb compiles in.
 sidebar:
   order: 3
 ---
 
-The relay reads its configuration from environment variables, with no config file.
-`startRelay`, `createRelayHandler`, `SyncSocketHub`, and the client transports also accept
-options objects directly, for an application that embeds weftdb rather than running the bundled
-relay. A further set of numbers is compiled into weftdb and has no configuration surface at all.
-[CLI reference](/reference/cli/) covers the command-line flags, each of which sets one of the
-environment variables below.
+The relay reads its configuration from environment variables and from no configuration file. An
+application that assembles a relay or a client for itself passes options objects instead. A further
+set of numbers is compiled in and has no configuration surface. [CLI reference](/reference/cli/)
+holds the `weft serve` flags, each of which sets one of the environment variables below.
 
-## Environment variables
+## Relay environment variables
 
-A relay needs exactly one way to authenticate a request: either a token list, `WEFT_TOKENS` or
-`WEFT_TOKENS_FILE`, or JSON Web Token (JWT) verification, `WEFT_JWT_ALGORITHMS` plus either
-`WEFT_JWT_SECRET`/`WEFT_JWT_SECRET_FILE` or `WEFT_JWT_PUBLIC_KEY`/`WEFT_JWT_PUBLIC_KEY_FILE`.
-Setting both a token list and any `WEFT_JWT_*` variable is refused at startup, and setting
-neither is refused too.
+| Variable                   | Default                           | Meaning                                                                    |
+| -------------------------- | --------------------------------- | -------------------------------------------------------------------------- |
+| `WEFT_HOST`                | `0.0.0.0`                         | address the relay binds to                                                 |
+| `WEFT_PORT`                | `8787`                            | port the relay binds to, `0` to `65535`                                    |
+| `WEFT_DB`                  | unset                             | SQLite file relay state is kept in; unset or empty keeps it in memory      |
+| `WEFT_KEEPALIVE_MS`        | `30000`                           | how often a sync socket is pinged; `0` turns the keepalive off             |
+| `WEFT_GC_INTERVAL_MS`      | `86400000`                        | how often every known scope is offered a tombstone sweep; `0` turns it off |
+| `WEFT_TOKENS`              | required unless JWT is configured | static token entries, separated by commas                                  |
+| `WEFT_TOKENS_FILE`         | unset                             | path the entries are read from, with any whitespace run treated as a comma |
+| `WEFT_JWT_ALGORITHMS`      | unset                             | comma-separated algorithms this deployment accepts                         |
+| `WEFT_JWT_SECRET`          | unset                             | shared secret, for `HS256`, `HS384`, or `HS512`                            |
+| `WEFT_JWT_SECRET_FILE`     | unset                             | path `WEFT_JWT_SECRET` is read from                                        |
+| `WEFT_JWT_PUBLIC_KEY`      | unset                             | public key, for `RS256`, `RS384`, `RS512`, `ES256`, or `ES384`             |
+| `WEFT_JWT_PUBLIC_KEY_FILE` | unset                             | path `WEFT_JWT_PUBLIC_KEY` is read from                                    |
+| `WEFT_JWT_ISSUER`          | unset                             | required `iss` claim, if set                                               |
+| `WEFT_JWT_AUDIENCE`        | unset                             | required `aud` claim, if set                                               |
+| `WEFT_LOG`                 | `info`                            | lowest level the relay still logs: `error`, `warn`, `info`, or `debug`     |
 
-| Variable                   | Default                           | Meaning                                                                                                                              |
-| -------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `WEFT_HOST`                | `0.0.0.0`                         | interface the relay binds to                                                                                                         |
-| `WEFT_PORT`                | `8787`                            | port the relay binds to, `0` to `65535`                                                                                              |
-| `WEFT_DB`                  | unset (in-memory)                 | SQLite file to persist into; unset or empty runs entirely in memory                                                                  |
-| `WEFT_TOKENS`              | required unless JWT is configured | `token:scope_id:device_id` entries, separated by commas                                                                              |
-| `WEFT_TOKENS_FILE`         | unset                             | path to read `WEFT_TOKENS` from; entries in the file may be separated by any whitespace, which is converted to commas before parsing |
-| `WEFT_JWT_ALGORITHMS`      | unset                             | comma-separated algorithms this deployment accepts, required when a JWT key is set                                                   |
-| `WEFT_JWT_SECRET`          | unset                             | shared secret, for `HS256`, `HS384`, or `HS512`                                                                                      |
-| `WEFT_JWT_SECRET_FILE`     | unset                             | path to read `WEFT_JWT_SECRET` from                                                                                                  |
-| `WEFT_JWT_PUBLIC_KEY`      | unset                             | public key, for `RS256`, `RS384`, `RS512`, `ES256`, or `ES384`                                                                       |
-| `WEFT_JWT_PUBLIC_KEY_FILE` | unset                             | path to read `WEFT_JWT_PUBLIC_KEY` from                                                                                              |
-| `WEFT_JWT_ISSUER`          | unset                             | required `iss` claim, if set                                                                                                         |
-| `WEFT_JWT_AUDIENCE`        | unset                             | required `aud` claim, if set                                                                                                         |
-| `WEFT_PRUNE_INTERVAL_MS`   | `86400000` (a day)                | how often to prune tombstones across every scope; `0` turns the sweep off                                                            |
-| `WEFT_PRUNE_OLDER_THAN_MS` | unset (30 days)                   | passed to `pruneTombstones` on each scheduled sweep                                                                                  |
-| `WEFT_SKEW_THRESHOLD_MS`   | `300000` (5 minutes)              | how far ahead of the relay's clock a write may be stamped before it is refused                                                       |
+A file named by `WEFT_TOKENS_FILE`, `WEFT_JWT_SECRET_FILE`, or `WEFT_JWT_PUBLIC_KEY_FILE` replaces
+the corresponding variable. Exactly one authentication source is required: a token list together
+with any `WEFT_JWT_*` variable is refused at startup, and so is neither of them.
 
-Setting `WEFT_TOKENS` directly accepts only comma-separated entries; only `WEFT_TOKENS_FILE`
-converts whitespace, including newlines, to commas.
+`WEFT_LOG` is read by the logger rather than by the startup configuration, so an unrecognised value
+falls back to `info` instead of refusing to start. Log lines are `key=value` pairs on stderr and
+carry scope, writer, client, and request identifiers, envelope kinds, and outcome codes. No token,
+credential, or field value reaches them.
 
-The container image built from the repository's `Dockerfile` sets `WEFT_HOST=0.0.0.0`,
-`WEFT_PORT=8787`, and `WEFT_DB=/data/weft.sqlite`. The first two match the defaults above;
-`WEFT_DB` does not, so a container persists to `/data/weft.sqlite` by default instead of running
-in memory. Set `WEFT_DB=` (empty) to run a container entirely in memory. `WEFT_TOKENS` has no
-default in either the library or the image, so a relay refuses to start without it or without a
-JWT configuration.
+### Static tokens
+
+One entry is `token:subject:scope1|scope2`. Commas separate entries, and pipes separate the scopes
+one entry authorises, because the comma is already taken. An entry with no token or no subject is
+reported and skipped, and a list that yields no usable entry is refused.
+
+The relay compares the bearer token against this table and takes the subject and the authorised
+scopes from the entry that matches.
+
+### JWT verification
+
+Configuring any `WEFT_JWT_*` variable puts the relay into JSON Web Token (JWT) mode.
+`WEFT_JWT_ALGORITHMS` is then required, and the token's own `alg` header never widens it. Accepted
+algorithms are `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, and `ES384`.
+
+| Rule                                                           | Refusal                                                                        |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| A key is set with no `WEFT_JWT_ALGORITHMS`                     | `WEFT_JWT_ALGORITHMS is required when a JWT key is set`                        |
+| Neither a secret nor a public key is set                       | `set WEFT_JWT_SECRET for HMAC algorithms, or WEFT_JWT_PUBLIC_KEY for the rest` |
+| Both a secret and a public key are set                         | `WEFT_JWT_SECRET and WEFT_JWT_PUBLIC_KEY are both set`                         |
+| `HS*` and `RS*`/`ES*` appear in one list                       | `WEFT_JWT_ALGORITHMS mixes HMAC and public-key algorithms`                     |
+| An `HS*` algorithm is paired with a public key, or the reverse | the algorithm names the variable it needs                                      |
+| The secret is shorter than the algorithm requires              | `WEFT_JWT_SECRET must be at least <n> bytes`                                   |
+
+A shared secret must be at least 32 bytes for `HS256`, 48 for `HS384`, and 64 for `HS512`. Where
+several `HS*` algorithms are listed, the longest one sets the minimum.
+
+The subject comes from the `sub` claim, and a token without one is rejected. Authorised scopes come
+from a space-separated `scope` claim, or from a `scopes` array where `scope` is absent. A verified
+token with no scopes authorises nothing and is still a valid credential. Expiry and not-before are
+checked against the current time with a tolerance of 60 seconds.
 
 ## Relay options
 
 ### Startup options
 
-`startRelay`, from `weftdb/server/serve`, takes a `ServeOptions` object.
+`startRelay`, from `weftdb/relay/http/serve`, takes a `ServeOptions`.
 
-| Field              | Type                               | Default                       | Meaning                                                                        |
-| ------------------ | ---------------------------------- | ----------------------------- | ------------------------------------------------------------------------------ |
-| `host`             | `string`                           | none, required                | interface to bind to                                                           |
-| `port`             | `number`                           | none, required                | port to bind to                                                                |
-| `databasePath`     | `string`                           | undefined (in-memory)         | SQLite file to persist into                                                    |
-| `tokens`           | `ReadonlyMap<string, AuthContext>` | none, required                | the static token table, used unless `verifier` is set                          |
-| `verifier`         | `TokenVerifier`                    | `staticTokenVerifier(tokens)` | replaces the static token table, for example with `jwtVerifier(...)`           |
-| `keepaliveMs`      | `number`                           | 30 seconds                    | how often the sync socket pings; `0` turns the keepalive off                   |
-| `pruneIntervalMs`  | `number`                           | `86400000` (a day)            | how often to prune tombstones across every scope; `0` turns the sweep off      |
-| `pruneOlderThanMs` | `number`                           | unset (30 days)               | passed to `pruneTombstones` on each scheduled sweep                            |
-| `skewThresholdMs`  | `number`                           | 5 minutes                     | how far ahead of the relay's clock a write may be stamped before it is refused |
+| Field           | Type                    | Default             | Meaning                                                        |
+| --------------- | ----------------------- | ------------------- | -------------------------------------------------------------- |
+| `host`          | `string`                | none, required      | address to bind to                                             |
+| `port`          | `number`                | none, required      | port to bind to                                                |
+| `authenticator` | `Authenticator<string>` | none, required      | resolves a bearer token to a subject and its authorised scopes |
+| `store`         | `LinearizableStore`     | from `databasePath` | where relay state is held                                      |
+| `databasePath`  | `string`                | unset               | SQLite file the store is opened on                             |
+| `keepaliveMs`   | `number`                | `30000`             | socket ping interval; `0` turns the keepalive off              |
+| `gcIntervalMs`  | `number`                | `86400000`          | tombstone sweep interval; `0` turns the sweep off              |
+| `authMode`      | `string`                | `custom`            | label the startup log line carries                             |
+| `logger`        | `Logger`                | the stderr logger   | where structured lines go                                      |
+| `nowMs`         | `() => number`          | `Date.now`          | clock the relay reads                                          |
 
-### Relay handler options
+A `store` the caller passes wins over `databasePath`. The relay creates the file `databasePath`
+names where it does not exist, and installs the tables `weft server-ddl` prints. A relay given
+neither a `store` nor a `databasePath` holds its state in a process-local in-memory store, and the
+process exit discards it.
 
-`createRelayHandler` and `syncOperations`, from `weftdb/server/relay`, take a `RelayOptions`
-object.
+`serveOptionsFromEnv`, from the same module, builds `host`, `port`, `authenticator`, `authMode`,
+`databasePath`, `keepaliveMs`, and `gcIntervalMs` from an environment map, and reports every
+configuration error it finds rather than the first one. `main` composes it with `envFromArgv` and
+`resolveTokenSource`, and is what `weft serve` runs.
 
-| Field      | Type            | Default        | Meaning                                       |
-| ---------- | --------------- | -------------- | --------------------------------------------- |
-| `server`   | `WeftServer`    | none, required | the `WeftServer` instance to read and write   |
-| `verifier` | `TokenVerifier` | none, required | resolves a bearer token to a scope and device |
+`startRelay` returns a `RunningRelay`, holding the bound URL, a `storage` description, the runtime,
+the socket hub, and a `close` function. `storage` is what the startup line reports: the value of
+`databasePath`, `in-memory (nothing is persisted)`, or `external` where the caller passed a `store`.
 
-### Sync socket options
+The relay answers `GET /health` with `{"ok":true}` before authentication, takes one protocol
+envelope per `POST` with a bearer token, and upgrades a WebSocket connection that offers both the
+`weft.sync.v1` subprotocol and a `weft.token.<token>` subprotocol.
 
-`SyncSocketHub`, from `weftdb/server/websocket`, takes a `SyncSocketOptions` object.
+### HTTP handler options
 
-| Field         | Type                                                | Default        | Meaning                                                    |
-| ------------- | --------------------------------------------------- | -------------- | ---------------------------------------------------------- |
-| `verifier`    | `TokenVerifier`                                     | none, required | resolves a bearer token to a scope and device              |
-| `operations`  | `SyncOperations`                                    | none, required | the protocol's four calls, which the socket carries        |
-| `pull`        | `(scopeId, lastServerSeq) => { serverSeq: number }` | none, required | reads what a scope has beyond a cursor, for its subscriber |
-| `keepaliveMs` | `number`                                            | 30 seconds     | how often to ping; `0` or less turns the keepalive off     |
+`createRelayHttpHandler`, from `weftdb/relay/http/handler`, takes a runtime and these options.
 
-### WeftServer settings
+| Field    | Type     | Default           | Meaning                                 |
+| -------- | -------- | ----------------- | --------------------------------------- |
+| `logger` | `Logger` | the stderr logger | where the handler's structured lines go |
 
-`WeftServer`, from `weftdb/server`, takes two constructor parameters and one method parameter.
+The handler answers one status per refused request:
 
-| Setting                                                  | Type           | Default    | Configurable                                                                   |
-| -------------------------------------------------------- | -------------- | ---------- | ------------------------------------------------------------------------------ |
-| `now` (constructor parameter)                            | `() => number` | `Date.now` | passed to `new WeftServer(now)`; not reachable through `startRelay`            |
-| `skewThresholdMs` (constructor parameter)                | `number`       | 5 minutes  | `new WeftServer(now, skewThresholdMs)`, or `skewThresholdMs` on `ServeOptions` |
-| `olderThanMs` in `pruneTombstones(scopeId, olderThanMs)` | `number`       | 30 days    | method parameter; `startRelay` supplies it from `pruneOlderThanMs`             |
+| Status | Condition                                           |
+| ------ | --------------------------------------------------- |
+| `405`  | a method other than `POST`                          |
+| `401`  | no bearer token, or one that fails verification     |
+| `400`  | a body that is not JSON, or not a protocol envelope |
+| `500`  | an error inside the runtime                         |
+| `502`  | the runtime produced no response for this request   |
 
-`startRelay` calls `pruneTombstones` on a schedule, covering every scope the server knows about. A
-deployment that embeds `WeftServer` directly rather than through `startRelay` gets no schedule and
-calls `pruneTombstones` itself.
+`createRequestListener`, the Node adapter around the handler, answers `413` with
+`payload_too_large` for a body over the cap.
 
-### JWT verifier options
+### Protocol limits
 
-`jwtVerifier`, from `weftdb/server/jwt`, takes a `JwtVerifierOptions` object.
+`createRelayProtocol`, from `weftdb/relay`, takes a `RelayConfig` whose `limits` field is a
+`RelayLimits`. `weft serve` passes `DEFAULT_RELAY_LIMITS` and exposes no way to change it.
 
-| Field                   | Type                                                                | Default        | Meaning                                                                                        |
-| ----------------------- | ------------------------------------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------- |
-| `keys`                  | `(header: JwtHeader) => KeyObject \| string \| Buffer \| undefined` | none, required | resolves the key for a token's header; returning `undefined` refuses the token                 |
-| `algorithms`            | `readonly JwtAlgorithm[]`                                           | none, required | accepted algorithms: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, or `ES384` |
-| `context`               | `(claims: JwtClaims) => AuthContext \| undefined`                   | none, required | resolves the scope and device the verified claims name                                         |
-| `issuer`                | `string`                                                            | unset          | required `iss` claim, if set                                                                   |
-| `audience`              | `string`                                                            | unset          | required `aud` claim, if set                                                                   |
-| `clockToleranceSeconds` | `number`                                                            | 60 seconds     | tolerance for `exp` and `nbf` against the current time                                         |
-| `now`                   | `() => number`                                                      | `Date.now`     | clock the verifier checks `exp` and `nbf` against                                              |
+| Limit                              | Default                | Meaning                                                                 |
+| ---------------------------------- | ---------------------- | ----------------------------------------------------------------------- |
+| `maxRetryableReceiptsPerSlot`      | `16`                   | retryable receipts one open writer slot may accumulate                  |
+| `maxUnackedTerminalSlotsPerWriter` | `64`                   | terminal slots one writer may leave unacknowledged                      |
+| `maxClockSkewMs`                   | `60000`                | how far ahead of relay time a stamp may be, before it is refused        |
+| `tombstoneTtlMs`                   | `2592000000` (30 days) | how long a tombstone generation is retained before a sweep may purge it |
+
+These are resource ceilings against a client that misbehaves. A device stops at its own retry
+budget well below them; see the client retry limit under [Fixed limits](#fixed-limits).
 
 ## Client options
 
-### HTTP transport options
+### Client configuration
 
-`httpTransport`, from `weftdb/client`, takes an `HttpTransportOptions` object.
+`configureClient`, from `weftdb/client`, takes a `ClientConfig` and returns a `WeftClient` whose
+`open(scopeId, options)` resolves to a database.
 
-| Field     | Type        | Default            | Meaning                                                              |
-| --------- | ----------- | ------------------ | -------------------------------------------------------------------- |
-| `baseUrl` | `string`    | none, required     | where the relay is mounted, for example `/api` or an absolute origin |
-| `token`   | `string`    | none, required     | bearer token; the relay derives the scope and device from it         |
-| `fetch`   | `FetchLike` | `globalThis.fetch` | fetch implementation to use                                          |
+| Field       | Type                                     | Default        | Meaning                                   |
+| ----------- | ---------------------------------------- | -------------- | ----------------------------------------- |
+| `schema`    | `(scopeId: ScopeId) => SchemaDescriptor` | none, required | builds the descriptor for one scope       |
+| `storage`   | `Connector`                              | none, required | where the device database lives           |
+| `namespace` | `string`                                 | `weft`         | identity of the database beside the scope |
 
-### Socket transport options
+The generated `client.ts` exports a wrapper that supplies `schema` from the schema module, so an
+application passes `storage` and `namespace` only. Two `open` calls naming one namespace and one
+scope share a connection, and the database closes when the last holder has closed. Opening the same
+identity with a different `credential` accessor throws a `WeftOpenError` with reason
+`conflicting_options`.
 
-`connectSocketTransport`, from `weftdb/client`, takes a `SocketTransportOptions` object. It
-carries whole sync sessions over the socket, so it replaces `httpTransport` rather than
-supplementing it.
+### Open options
 
-| Field            | Type                                             | Default                            | Meaning                                                                            |
-| ---------------- | ------------------------------------------------ | ---------------------------------- | ---------------------------------------------------------------------------------- |
-| `url`            | `string`                                         | none, required                     | where the sync socket is mounted                                                   |
-| `token`          | `string`                                         | none, required                     | bearer token, sent as a WebSocket subprotocol                                      |
-| `onWake`         | `(advanced: ScopeAdvanced \| undefined) => void` | unset                              | called when the relay says the scope moved, and on every reconnect                 |
-| `onBatch`        | `(batch: PullBatch) => void`                     | unset                              | called with a batch the relay sent unasked, once subscribed                        |
-| `cursor`         | `() => number`                                   | unset                              | where this client has got to; given one, the transport subscribes on every connect |
-| `onStatusChange` | `(connected: boolean) => void`                   | unset                              | called when the socket connects or disconnects                                     |
-| `WebSocket`      | `WebSocketFactory`                               | the global `WebSocket` constructor | factory used to open the socket                                                    |
-| `timeoutMs`      | `number`                                         | 15 seconds                         | how long a request waits before the connection is treated as gone quiet            |
+`open` takes an `OpenOptions`.
 
-Given `onBatch` and `cursor`, the connection subscribes and the relay sends what changed. Given
-neither, it calls `onWake` on every connect and whenever the relay says the scope moved, and the
-device syncs for itself over the transport and the timer it already runs.
+| Field          | Type                     | Default | Meaning                                                                |
+| -------------- | ------------------------ | ------- | ---------------------------------------------------------------------- |
+| `credential`   | `() => string \| null`   | unset   | credential the sync session runs under, re-read by `refreshCredential` |
+| `onError`      | `(error: Error) => void` | unset   | failures with no caller to reject, such as a reconnect that failed     |
+| `debug`        | `boolean`                | `false` | exposes `db.debug` for inspection and the envelope log                 |
+| `wireLogLimit` | `number`                 | `64`    | envelopes the log retains when `debug` is set                          |
+
+A mutation that does not become durable throws a `MutationError` at the caller rather than reaching
+`onError`.
+
+### Connectors
+
+A connector decides where the device database lives. `sqlite`, `browserSqlite`, `inProcess`,
+`sharedWorker`, and `workerEndpoint` come from `weftdb/client`; `nodeSqlite` comes from
+`weftdb/client/storage/node`. [Storing data on the device](/guides/device-storage/) covers which to
+use.
+
+| Connector        | Options                                                      | Notes                                                     |
+| ---------------- | ------------------------------------------------------------ | --------------------------------------------------------- |
+| `sqlite`         | `executor`, `definition`, `relay`, `sync`, `timers`, `nowMs` | takes an `AsyncSqlExecutor` the caller opened             |
+| `browserSqlite`  | `definition`, `relay`, `name`, `sync`, `timers`, `nowMs`     | loads wa-sqlite over an IndexedDB store on first open     |
+| `nodeSqlite`     | `file`, `definition`, `relay`, `timers`, `nowMs`             | opens `node:sqlite` on `file`; `:memory:` for a throwaway |
+| `inProcess`      | `store`, `transport`, `query`, `timers`, `nowMs`             | takes storage, transport, and query from the caller       |
+| `sharedWorker`   | `url`, `name`, `workerType`, `deadlineMs`                    | constructs the `SharedWorker` and joins it                |
+| `workerEndpoint` | `endpoint`, `deadlineMs`                                     | joins a worker through a port the caller already holds    |
+
+`definition` is the `SchemaDefinition` the schema module exports, and `relay` is a `RelayTransport`.
+`name` on `browserSqlite` pins every identity to one database file, so it suits a build that opens
+one scope and one namespace. `workerType` defaults to `module`, because the worker entry point is an
+ES module and the platform default is `classic`. `deadlineMs` is how long a tab waits for the worker
+to answer one request, and defaults to 20000.
+
+`browserSqlite`, `sharedWorker`, and `workerEndpoint` need a browser. `nodeSqlite` needs Node.
+`sqlite` and `inProcess` run in both.
+
+### Storage worker
+
+`startWeftWorker`, from `weftdb/client`, is what a `SharedWorker` script calls.
+
+| Field         | Type                                     | Default                   | Meaning                                         |
+| ------------- | ---------------------------------------- | ------------------------- | ----------------------------------------------- |
+| `schema`      | `(scopeId: ScopeId) => SchemaDescriptor` | none, required            | builds the descriptor for one scope             |
+| `storage`     | `Connector`                              | none, required            | connector the worker opens each database with   |
+| `openOptions` | `OpenOptions`                            | `{}`                      | applied to every database the worker opens      |
+| `scope`       | `WeftWorkerScope`                        | the ambient worker global | object whose `onconnect` is wired to the router |
+
+The connector passed as `storage` has to own its database, so a connector that proxies to another
+worker is refused. A tab replaces the worker's starting credential by sending its own, and the
+worker reconnects only where the token actually moved.
+
+### Relay transports
+
+`websocket` and `http`, from `weftdb/client`, each return a `RelayTransport` the connector calls
+once per open. [Syncing over a WebSocket](/guides/sync-over-websocket/) covers the difference.
+
+| Transport   | Options            | Meaning                                                         |
+| ----------- | ------------------ | --------------------------------------------------------------- |
+| `websocket` | `url`, `WebSocket` | where the relay is mounted, and the constructor to open it with |
+| `http`      | `url`, `fetch`     | where the relay is mounted, and the fetch implementation to use |
+
+A socket presents its credential at connect time, so a rotated token needs a new connection. The
+HTTP transport reads the credential accessor per request.
+
+### Sync timing
+
+The `sync` option on the SQLite connectors is a partial `ClientSyncConfig`. Anything left out keeps
+its default.
+
+| Field              | Default  | Meaning                                                                    |
+| ------------------ | -------- | -------------------------------------------------------------------------- |
+| `requestTimeoutMs` | `120000` | when the device re-opens the window for a request it has not seen answered |
+| `pollIntervalMs`   | `30000`  | how often a device pulls without a hint from the relay                     |
+| `maxClockSkewMs`   | `60000`  | future-clock allowance; it has to match the relay's                        |
+
+A timeout below the round trip retires every window and stalls progress, and a long one only delays
+a retry for a request that was actually lost.
+
+## Sync status
+
+`db.status()` returns a `SyncStatus`, and `db.observeStatus(listener)` streams it. Every field is
+read off protocol state, and none is derived by the surface that reports it.
+
+| Field                              | Type                       | Meaning                                                              |
+| ---------------------------------- | -------------------------- | -------------------------------------------------------------------- |
+| `started`                          | `boolean`                  | `start()` has run and `stop()` has not                               |
+| `online`                           | `boolean`                  | the transport's own opinion of the connection                        |
+| `sessionEstablished`               | `boolean`                  | a session exists; a handshake is next where it does not              |
+| `outstandingPhases`                | `readonly CarrierKind[]`   | phases with a request in flight                                      |
+| `pendingIntentCount`               | `number`                   | local writes that have not settled                                   |
+| `awaitingVisibilityCount`          | `number`                   | writes whose outcome is known and whose cursor has not arrived       |
+| `resyncRequired`                   | `boolean`                  | the cursor fell below the tombstone floor; only a snapshot clears it |
+| `blockedClock`                     | `boolean`                  | every stamp this device would write is one the relay would refuse    |
+| `writerPaused`                     | `boolean`                  | transmission is paused for a status scan; authoring continues        |
+| `clientTransactionOpen`            | `boolean`                  | a `transact` call holds the write connection                         |
+| `writesWaitingOnClientTransaction` | `boolean`                  | at least one write is queued behind that transaction                 |
+| `quarantinedCount`                 | `number`                   | entries waiting on a human decision                                  |
+| `cursor`                           | `RelaySeq`                 | how far this device has installed authoritative state                |
+| `epoch`                            | `Epoch \| null`            | the relay incarnation this device authors under, or none yet         |
+| `schemaGeneration`                 | `SchemaGeneration \| null` | the generation the relay accepted this build under                   |
+| `schemaRefusal`                    | `SchemaRefusal \| null`    | why the relay refused this build's schema identity                   |
+| `writerId`                         | `WriterId`                 | the protocol identity this device writes under                       |
+
+`outstandingPhases` holds `handshake`, `push`, `pull`, `snapshot`, `txn_status`, and
+`retire_writer`. `schemaRefusal` is `schema_hash_mismatch`, `schema_mismatch`, or
+`schema_upgrade_blocked`. A refused device acquires no writer fence and pushes nothing. It goes on
+authoring where it already holds a `schemaGeneration`, and holds its writes where it does not.
+
+`db.health()` reduces the same values to `stopped`, `offline`, `syncing`, `idle`, or `attention`.
+`attention` is reported ahead of the rest and names its reasons: `resync_required`,
+`blocked_clock`, and `quarantined`.
 
 ## Fixed limits
 
-These numbers are compiled into weftdb. None of them has an environment variable, an option, or
-a flag.
+These numbers are compiled in. None has an environment variable or a flag.
 
-| Limit                     | Value            | Applies to                                                                                              |
-| ------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------- |
-| Request body cap          | `8 MiB`          | HTTP request bodies; over the limit, the relay returns `413` with `payload_too_large`                   |
-| WebSocket frame cap       | `8 MiB`          | the payload of one raw WebSocket frame; a larger one is refused on read and cannot be produced on write |
-| Socket chunk size         | `32KB`           | size of each piece when an answer or an unsolicited batch is split across several socket messages       |
-| Reconnect backoff floor   | 500 milliseconds | first retry delay after a client socket disconnects, in `connectSocketTransport`                        |
-| Reconnect backoff ceiling | 30 seconds       | the retry delay doubles on each attempt and stops growing here                                          |
+| Limit                    | Value            | Applies to                                                                      |
+| ------------------------ | ---------------- | ------------------------------------------------------------------------------- |
+| Request body cap         | `8 MiB`          | one HTTP request body; over it the relay answers `413` with `payload_too_large` |
+| WebSocket payload cap    | `8 MiB`          | one WebSocket frame; a longer answer is split across frames                     |
+| Worker request deadline  | 20 seconds       | how long a tab waits for its storage worker to answer one request               |
+| Client transaction bound | 10 seconds       | default `maxDurationMs` for `transact`; over it the transaction rolls back      |
+| Client retry limit       | `5`              | rebase, re-stamp, and clock repairs one write may take before it is quarantined |
+| Reconnect delay base     | 500 milliseconds | the ceiling for the first retry after a socket drops                            |
+| Reconnect delay ceiling  | 30 seconds       | the ceiling doubles per attempt and stops growing here                          |
+| Envelope log length      | `64`             | envelopes retained when a database is opened with `debug`                       |
 
-The suite reads a further set of variables that tune its own run counts and seeds. None of them
-configures the library, and none has a relay or client option; they are documented in `TESTING.md`
-alongside the suites they belong to.
+The reconnect delay is half the current ceiling plus a random amount up to that half, so a fleet
+that lost one relay does not retry in lockstep. The first retry therefore falls between 250 and 500
+milliseconds.
+
+`buildSchemaDescriptor`, from `weftdb/schema`, accepts a `clientRetryLimit`. The generated
+`client.ts` calls it without one, so an application built on the generated client gets 5.

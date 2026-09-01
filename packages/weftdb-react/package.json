@@ -8,6 +8,6 @@
     "react": ">=18.0.0"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.tsx"
   }
 }

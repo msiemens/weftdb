@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Weft Playwright fixture</title>
+    <style>
+      body {
+        margin: 0 auto;
+        padding: 1rem;
+        max-width: 42rem;
+        font:
+          14px/1.5 system-ui,
+          sans-serif;
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+      }
+      li {
+        display: flex;
+        gap: 0.5rem;
+        align-items: baseline;
+        padding: 0.25rem 0;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Weft Playwright fixture</h1>
+
+    <!--
+      Every id/`data-testid` below is a test hook, and this page exists only to
+      expose them. `#status` renders the exact `SyncHealth` wording the specs
+      assert on: "idle" / "syncing" / "stopped", "offline, N unsent", and
+      "needs attention: reason, reason".
+    -->
+    <p id="status" data-testid="status">starting…</p>
+    <p>arrangement: <span id="arrangement" data-testid="arrangement">?</span></p>
+    <p>pending: <span id="pending" data-testid="pending">0</span></p>
+    <!--
+      A deterministic completion signal for the fire-and-forget DOM handlers
+      below (`rename`/`archive` cannot be awaited from a `blur`/`click`
+      listener). It counts SETTLED mutations, so a spec waits on a DOM value it
+      can express as an ordinary `expect(...).toHaveText(...)`, with no console
+      event and no listener that has to be armed before the click that triggers it.
+    -->
+    <p>settled: <span id="settled" data-testid="settled">0</span></p>
+    <p><button id="add" data-testid="add">Add note</button></p>
+    <ul id="notes" data-testid="notes"></ul>
+
+    <h2>Quarantine (<span id="quarantine-count" data-testid="quarantine-count">0</span>)</h2>
+    <ul id="quarantine" data-testid="quarantine"></ul>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,102 +1,124 @@
 ---
-title: Authentication
-description: Static tokens, JWT verification, and the limits of both.
+title: Authenticating devices
+description: Presenting a bearer token, static token lists, signed tokens, writing an authenticator, and what expiry costs.
 sidebar:
   order: 8
 ---
 
-A device authenticates to the relay with a bearer token. The token resolves to exactly one
-[scope](/concepts/scopes/), the same `scope_id` a `WeftClient` is constructed with, and to one
-device inside it. Authorisation is scope equality: an operation is permitted when the scope it
-names matches the scope the token resolved to, and nothing else is checked.
+A device presents a bearer token to the relay. The relay resolves it to an `AuthContext`: a subject
+naming who the token belongs to, and the set of scopes it may act in. Authorisation is membership
+of that set, checked before any protocol state is read or written, and nothing finer is checked.
 
-## Resolving a bearer token
+## Presenting a credential
 
-The relay reads the token from the `Authorization: Bearer <token>` header and passes it to a
-`TokenVerifier`, an object with a `verify` method that returns an `AuthContext` or `undefined`.
-`AuthContext` holds two fields, `scopeId` and `deviceId`, and every downstream call, handshake,
-push, pull, or snapshot, receives this context rather than the request body. The scope an
-operation acts on always comes from the context, never from anything a device sent in that
-request. A request with no bearer token, or a token the verifier does not resolve, gets a 401
-response.
+Over HTTP the token travels in `Authorization: Bearer <token>` and is resolved on every request. A
+request with no bearer token, or a token the relay refuses, answers 401.
 
-A request is held inside its own scope at whichever point it enters. A handshake carries a `scope_id`
-in its body, to match against a device's local state, and the relay answers 403 before the
-handshake runs if that value differs from the context's `scopeId`. A push carries no scope in
-its body at all: every operation in it names the scope it belongs to, and the relay rejects any
-operation whose scope differs from the context's. That rejection travels back inside the ordinary
-push response, not as an HTTP error status.
+Over a WebSocket it travels as a subprotocol, `weft.token.<token>`, offered alongside
+`weft.sync.v1` at the upgrade. It is resolved at the upgrade and again on every message, so a token
+that expires mid-connection is caught rather than trusted until the socket closes.
+[Syncing over a WebSocket](/guides/sync-over-websocket/) covers what that costs a token's format.
 
-## Verifying against a static list
+On the device, `credential` is the accessor passed to `open`:
 
-The default verifier is `staticTokenVerifier`, built from a fixed table of token to
-`AuthContext`. `--tokens` (`WEFT_TOKENS`) lists entries as `token:scope_id:device_id`, separated
-by commas, and `--tokens-file` (`WEFT_TOKENS_FILE`) reads the same list from a mounted file
-instead of an environment variable. Either way, the table is read once, when the relay starts.
-
-A static token has no expiry, no rotation, and no revocation. It authenticates until its entry is
-removed from the list and the relay is restarted with the new one. That suits a single
-self-hosted relay with a short, known list of devices. A deployment serving more than one scope
-needs tokens that expire, which is what the verifier below checks for.
-
-```sh
-weft serve --tokens-file /run/secrets/weft-tokens --db weft.sqlite
-```
-
-## Verifying a signed token
-
-`jwtVerifier`, from `weftdb/server/jwt`, checks a signed token against configuration the
-deployment supplies, rather than trusting what the token claims about itself. `weft serve` wires
-it up when `--jwt-algorithms` and either `--jwt-secret` or `--jwt-public-key` are set instead of
-`--tokens`; setting a token list together with any `--jwt-*` flag is refused at startup.
-
-| Flag                                         | Meaning                                                        |
-| -------------------------------------------- | -------------------------------------------------------------- |
-| `--jwt-algorithms`                           | Algorithms this deployment accepts, for example `RS256`        |
-| `--jwt-secret` / `--jwt-secret-file`         | Shared secret, for `HS256`, `HS384`, or `HS512`                |
-| `--jwt-public-key` / `--jwt-public-key-file` | Public key, for `RS256`, `RS384`, `RS512`, `ES256`, or `ES384` |
-| `--jwt-issuer`                               | Required `iss` claim, if set                                   |
-| `--jwt-audience`                             | Required `aud` claim, if set                                   |
-
-A secret and a public key are never both set, and the algorithms named must match which one is
-given: an `HS*` algorithm needs `--jwt-secret`, and `RS*` or `ES*` needs `--jwt-public-key`. The
-verifier checks the signature, then `exp` and `nbf` against the current time with a tolerance (60
-seconds by default), then `iss` and `aud` if those flags are set. It hands the verified claims to
-`claimsToContext`, which reads a `scope` claim and a `device` claim, falling back to `sub` when
-there is no `device` claim, and refuses the token if a scope or a usable device name is still
-missing.
-
-Two decisions hold the verifier to what the deployment configured, not to what a token asks for.
-The accepted algorithms are the `--jwt-algorithms` list: a token whose header names anything
-outside it, including `none` or an `HS*` algorithm where a public key is configured, is refused
-before its signature is checked. Key discovery is the caller's: `keys` receives the token's
-header and returns a key or `undefined`, and `undefined` is how an unknown `kid` is refused.
-Fetching and caching a JWKS, where a deployment wants one, happens inside that callback.
-
-```ts title="serve-with-jwt.ts"
-import { jwtVerifier, claimsToContext } from "weftdb/server/jwt";
-
-const verifier = jwtVerifier({
-  keys: () => process.env.JWT_PUBLIC_KEY ?? "",
-  algorithms: ["RS256"],
-  context: claimsToContext,
-  issuer: "https://auth.example.com",
-  audience: "weftdb-relay",
+```ts
+const db = await client.open("user-1", {
+  credential: () => localStorage.getItem("weft-token"),
 });
 ```
 
-## Running without TLS or rate limiting
+It is re-read whenever a transport is built. Call `refreshCredential()` after signing in again; the
+session is rebuilt around the new token rather than patched, because a transport carries its own
+credential.
 
-The relay listens over plain HTTP and applies no rate limiting to any request, authenticated or
-not. Neither verifier, nor the relay around them, limits how often a token can be tried or how
-many connections one caller can open. Terminate TLS and add rate limiting in a proxy placed in
-front of the relay for any deployment reachable from outside a trusted network.
-[Running the relay](/guides/running-the-relay/) covers how the process itself is started and
-deployed.
+## Listing static tokens
 
-## Surviving session expiry
+`--tokens` (`WEFT_TOKENS`) is a comma-separated list of `token:subject:scope1|scope2` entries.
+Scopes are separated by pipes, because commas already separate entries. `--tokens-file`
+(`WEFT_TOKENS_FILE`) reads the same list from a mounted path, treating any run of whitespace as an
+entry separator:
 
-A token's expiry is a client concern, not a data-loss risk. The local outbox, the writes queued
-but not yet acknowledged by the relay, is keyed by scope rather than by session, so it stays on
-disk while a token is expired. Signing in again and obtaining a token for the same scope pushes
-whatever was queued. Nothing about resolving a new token clears what was waiting.
+```sh
+weft serve --tokens laptop-token:user-1:user-1,phone-token:user-1:user-1
+```
+
+A static token has no expiry, no rotation, and no revocation. It authenticates until its entry
+leaves the list and the relay is restarted, because the table is read once at startup. That suits a
+self-hosted relay with a short, known list of devices.
+
+## Verifying a signed token
+
+Setting `--jwt-algorithms` together with a key switches the relay to verifying signed tokens.
+Setting a token list and any `--jwt-*` flag together is refused at startup:
+
+| Flag                                         | Meaning                                                        |
+| -------------------------------------------- | -------------------------------------------------------------- |
+| `--jwt-algorithms`                           | Algorithms this deployment accepts, as a comma-separated list  |
+| `--jwt-secret` / `--jwt-secret-file`         | Shared secret, for `HS256`, `HS384`, or `HS512`                |
+| `--jwt-public-key` / `--jwt-public-key-file` | Public key, for `RS256`, `RS384`, `RS512`, `ES256`, or `ES384` |
+| `--jwt-issuer`                               | Required `iss` claim, where set                                |
+| `--jwt-audience`                             | Required `aud` claim, where set                                |
+
+Each has an environment variable of the same name, such as `WEFT_JWT_ALGORITHMS`. The relay refuses
+a configuration it cannot honour, and names what is wrong before it starts:
+
+- A list mixing HMAC and public-key algorithms, which one key cannot verify.
+- A secret and a public key both set.
+- An `HS*` algorithm given a public key, or an `RS*` or `ES*` algorithm given a secret.
+- An algorithm outside the eight above.
+- A secret shorter than the algorithm needs: 32 bytes for `HS256`, 48 for `HS384`, 64 for `HS512`.
+
+Verification takes the algorithm from the configured list and never from the token's own header. A
+token naming `none`, or naming `HS256` where a public key is configured, is refused before its
+signature is checked. The relay then verifies the signature, checks `exp` and `nbf` against the
+current time with a 60 second tolerance, and checks `iss` and `aud` where those flags are set.
+
+The claims become an `AuthContext`: `sub` is the subject, and the scopes come from a
+space-separated `scope` claim or, where that is absent, an array `scopes` claim. A token with no
+`sub` is refused. A token with no scopes resolves, and every request it makes is then refused for
+naming a scope it does not hold.
+
+## Writing an authenticator
+
+`startRelay` takes an `authenticator`, so a deployment whose sessions live in its own database
+supplies one instead of using either form above:
+
+```ts title="src/authenticator.ts"
+import type { AuthContext, Authenticator } from "weftdb/relay";
+import type { ScopeId } from "weftdb/core/protocol";
+
+// The application's own session store.
+declare function lookUpSession(token: string): Promise<{ readonly user: string; readonly scope: string } | null>;
+
+export const authenticator: Authenticator<string> = {
+  async authenticate(token: string): Promise<AuthContext> {
+    const session = await lookUpSession(token);
+    if (session === null) throw new Error("no session for this token");
+    return { subject: session.user, authorizedScopes: new Set([session.scope as ScopeId]) };
+  },
+};
+```
+
+Throwing rejects the credential. `authenticate` runs outside the store's write transaction, so a
+lookup that reaches a database of its own does not serialise other devices. It runs once per HTTP
+request and once per WebSocket message, so cache what a per-request lookup would otherwise cost.
+
+## Authorising a scope
+
+Every envelope names the scope it acts in, and the relay refuses it where the resolved
+`authorizedScopes` does not hold that scope. A session envelope is answered with
+`scope_forbidden`; a handshake for a scope the subject does not hold is answered with nothing at
+all, which the HTTP surface reports as a 502.
+
+The scope an operation acts on always comes from the envelope and is checked against the context,
+so a token can never widen what it reaches by what it sends. [Scopes](/concepts/scopes/) covers
+what a scope is and how to choose one.
+
+## Handling expiry on the device
+
+A token expiring costs the session and nothing durable. Unsent work belongs to the device rather
+than to the session that would have pushed it, and it stays on disk while the token is unusable.
+Obtaining a token for the same scope and calling `refreshCredential()` pushes whatever was waiting.
+
+The relay applies no rate limiting to authentication, so nothing bounds how often a token can be
+tried. [Running the relay](/guides/running-the-relay/) covers the proxy that has to supply it.

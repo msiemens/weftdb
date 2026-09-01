@@ -1,26 +1,29 @@
 # weftdb benchmarks
 
-Generated 2026-08-24T21:56:32.736Z by `node bench/run.ts`, in 68.0s.
+Generated 2026-09-01T17:14:58.257Z by `pnpm bench`, in 291.2s.
 
-| Machine  |                                                   |
-| -------- | ------------------------------------------------- |
-| CPU      | Intel(R) Core(TM) Ultra 7 265H (16 logical cores) |
-| Memory   | 31.4 GiB                                          |
-| Platform | win32 x64                                         |
-| Node     | v24.9.0 (V8 13.6.233.10-node.27)                  |
+| Machine  |                                  |
+| -------- | -------------------------------- |
+| CPU      | Apple M1 Max (10 logical cores)  |
+| Memory   | 32.0 GiB                         |
+| Platform | darwin arm64                     |
+| Node     | v26.8.1 (V8 14.6.202.34-node.28) |
 
 ## Headline
 
-| Measurement                                          |        Median |           p95 | Iterations | What is measured                                                                                              |
-| ---------------------------------------------------- | ------------: | ------------: | ---------: | ------------------------------------------------------------------------------------------------------------- |
-| Local create (row with six fields)                   | 138,900 ops/s | 111,700 ops/s |         25 | 500 creates per sample into a fresh in-memory client; each create enqueues 10 protocol ops                    |
-| Local update, last-writer-wins field                 | 368,400 ops/s | 202,600 ops/s |         25 | 200 updates per sample across distinct rows of a 1000-row client with a drained outbox                        |
-| Query 10,000 rows, unchanged (cached result)         |       1.19 ms |       1.71 ms |         25 | the subscription engine still filters and sorts every row before it can tell the result is unchanged          |
-| Edit visible on a second device, pushed by the relay |      0.162 ms |      0.282 ms |        200 | device B is subscribed with a cursor, so the relay sends the batch unasked; timing ends when B has applied it |
-| Edit visible on a second device over HTTP            |       2.25 ms |       3.79 ms |        200 | device A runs a full session (handshake, push, pull) and then device B does; five requests in all             |
-| Push 10,000 ops over HTTP                            | 167,400 ops/s | 122,500 ops/s |         30 | one push of a 10000-op outbox into a fresh in-memory scope, over 127.0.0.1                                    |
-| Apply a 1,000-row snapshot to an empty device        |       9.22 ms |      10.21 ms |         25 | every record is folded into the local store and into the device's clock                                       |
-| One edit with a 1,000-row store attached             |       1.00 ms |       1.50 ms |         20 | a single field update, including the durable write it triggers                                                |
+| Measurement                                          |           Median |              p95 | Iterations | What is measured                                                                                                                                                                                                              |
+| ---------------------------------------------------- | ---------------: | ---------------: | ---------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local create (row with six fields)                   |        246 ops/s |        203 ops/s |         25 | 100 creates per sample into a fresh in-memory SQLite database with the transport offline; each create is one writer slot carrying 7 protocol ops, committed durably before it returns                                         |
+| Local update, last-writer-wins field                 |         42 ops/s |         38 ops/s |         25 | 25 updates per sample across distinct rows of a 200-row offline device; each update is one writer slot and one durable commit                                                                                                 |
+| Query 1,000 rows, unchanged (cached result)          |         0.395 ms |         0.833 ms |         25 | the subscription engine still filters and sorts every cached row before it can tell the result is unchanged                                                                                                                   |
+| Run the list statement over 1,000 rows               |         0.433 ms |         0.461 ms |         25 | one compiled SELECT of every live row uid in rank order, executed against the client's own SQLite database                                                                                                                    |
+| Edit visible on a second device, pushed by the relay |          3.68 ms |          7.52 ms |        200 | device B holds a socket, so §5.22 tells it the scope advanced and it pulls unasked at the library's default poll interval; timing ends when B's own domain columns hold the edit                                              |
+| Edit visible on a second device over HTTP            |         29.41 ms |         38.57 ms |        200 | HTTP carries no relay-initiated notice and no public call forces a pull, so device B learns of the edit on its next poll; both devices poll every 25 ms here and the number therefore includes up to one poll of pure waiting |
+| Push 700 ops over HTTP                               |      8,936 ops/s |      5,395 ops/s |         20 | one push of a 700-op transaction into a fresh in-memory scope over 127.0.0.1, timed until the client has settled the receipt                                                                                                  |
+| Catch a device up on 700 records over HTTP           | 21,870 records/s | 18,450 records/s |         20 | a full session on an empty device: open, handshake, admit the relay's records, and materialize every one of them locally                                                                                                      |
+| Apply a 1,000-row snapshot to an empty device        |           198 ms |           236 ms |         15 | a fresh in-memory database opens, handshakes, admits the relay's set replacement, and materializes every record into its own domain columns                                                                                   |
+| Create one row with a 1,000-row database on disk     |           113 ms |           141 ms |         15 | the row op, its six field sets, the durable protocol state and the domain columns, committed together in one SQLite transaction (§7.13)                                                                                       |
+| One edit with a 1,000-row database on disk           |           105 ms |           145 ms |         15 | a single field update on a database opened for this sample, so every statement it needs is prepared inside the measurement                                                                                                    |
 
 ## Methodology
 
@@ -35,19 +38,21 @@ rate, the rate is derived from the duration distribution: `median` is the rate a
 duration and **`p95` is the rate at the 95th-percentile — that is, the slowest — duration**. For a
 rate, therefore, p95 is the pessimistic tail and is always the lower of the two numbers.
 
-There is no benchmarking library here. The repository takes no runtime dependencies, runs its tests
-on `node:test` and its storage on `node:sqlite`, and a benchmark suite is not the place to break
-that; the run must also work with no network access at all. What a library would have added over
-this harness is adaptive sample counts and calibrated subtraction of its own overhead. Instead the
+There is no benchmarking library here. The repository runs its client and relay storage on
+`node:sqlite`, and a benchmark suite is not the place to add a dependency the library refuses; the
+run must also work with no network access at all. What a library would have added over this
+harness is adaptive sample counts and calibrated subtraction of its own overhead. Instead the
 overhead is measured and published — see _Cost of one empty timed region_ under Harness. Every
 duration reported elsewhere is orders of magnitude above it, so nothing here is the timer.
 
 The suite is self-contained: no fixture the repository does not carry, and no network traffic that
-leaves `127.0.0.1`. Relays are started on an ephemeral loopback port with their keepalive turned
-off, so no ping timer can fire inside a timed region. SQLite cases run against real files under the
-OS temp directory, which are deleted when the group ends.
+leaves `127.0.0.1`. Relays are started on an ephemeral loopback port with keepalive and tombstone
+GC turned off, so no timer of theirs can fire inside a timed region. Devices poll at the library
+default of thirty seconds, so a reading device is driven by the relay's own advance notice or by an
+explicit wake rather than by a poll landing mid-measurement. Cases that need a file on disk use one
+under the OS temp directory, deleted when the group ends; the rest open SQLite in memory.
 
-Sizes are sanity checks as much as data points: a case measured at 100, 1,000 and 10,000 rows is one
+Sizes are sanity checks as much as data points: a case measured at 100, 400 and 1,000 rows is one
 whose cost can be seen to scale with its input rather than with the harness.
 
 Running the whole suite twice on this machine moves the typical median by about 5%. The cases whose
@@ -72,157 +77,177 @@ their p95 says more about how the host scheduled the process than about the rela
 - **One machine, one process, one run.** These are medians from one process on the machine named
   above, with V8 warm and garbage collection left to itself. Another machine, another Node version
   or a laptop on battery will produce different numbers.
-- **Byte sizes are uncompressed.** Snapshot sizes are the bytes the protocol produces. Nothing here
-  measures transfer encoding, and a relay behind gzip or brotli would send considerably less.
-- **The dataset is one shape.** Every row is a demo todo: six fields, an eight-line prose note, a
-  string rank. A schema with wider rows, larger values or many collections will not match these
-  numbers.
+- **Byte sizes are uncompressed.** The snapshot size is the encoded response the relay sends, with
+  every field value base64-tagged because it travels as canonical bytes. Nothing here measures
+  transfer encoding, and a relay behind gzip or brotli would send considerably less.
+- **Cost per mutation grows with the size of the database.** The client store keeps its durable
+  protocol state as one JSON document and rewrites the whole document on every commit, so one
+  create costs about 1 ms against an empty database, 22 ms against 200 rows and 360 ms against
+  3,200. Every per-mutation number below is therefore a number _at that size_, and the sizes here
+  stop at 1,000 rows because the suite would otherwise not finish. Read the size series, not one
+  row of it.
+- **A local write is a durable write.** §7.13 commits the domain change and its synchronization
+  intent in one SQLite transaction, so there is no in-memory-only mutation path to measure. Every
+  number under Local writes therefore includes a commit; what varies is whether that database is
+  in memory or on disk.
+- **A relay push is one transaction, not one op.** §3.8 gives a writer one open slot, so a device
+  drains a backlog one transaction at a time. The relay-throughput cases put the whole batch in a
+  single `transact`, which is the best case; a device that made the same edits as separate
+  mutations pays a round trip for each.
+- **The dataset is one shape.** Every row is a todo: six fields, an eight-line prose note, a string
+  rank. A schema with wider rows, larger values or many collections will not match these numbers.
 - **Convergence excludes startup.** The convergence clock starts at the first edit and stops when
-  every device holds identical state; starting the relay and opening the transports is setup and is
+  every device holds identical state; starting the relay and opening the devices is setup and is
   not in the number.
-- **Convergence is quantised.** Devices settle in whole sync rounds, so a history that needs one
-  more round than the last costs a whole round more. That is why the disjoint convergence cases have
-  a much wider median-to-p95 spread than anything else here; it is the shape of the workload, not
-  jitter.
-- **A 100-op relay batch is too small to time well.** That sample is around two milliseconds, so a
-  single scheduling hiccup on the host dominates its p95. It is published because the three sizes
+- **Convergence waits on notices.** Devices settle when the relay tells them the scope advanced and
+  they pull, so a history needing one more exchange than the last costs a whole exchange more. That
+  is why the convergence cases have a wider median-to-p95 spread than anything else here; it is the
+  shape of the workload, not jitter.
+- **A 100-op relay batch is too small to time well.** That sample is a millisecond or two, so a
+  single scheduling hiccup on the host dominates its p95. It is published because the sizes
   together show how per-request overhead is amortised, not because its tail means anything.
 
 ## All results
 
 ### Harness
 
-| Measurement                    |       Median |          p95 | Iterations | What is measured                                                                |
-| ------------------------------ | -----------: | -----------: | ---------: | ------------------------------------------------------------------------------- |
-| Cost of one empty timed region | 0.0000835 ms | 0.0000888 ms |         25 | two performance.now() calls and a subtraction, averaged over 100,000 per sample |
+| Measurement                    |       Median |         p95 | Iterations | What is measured                                                                |
+| ------------------------------ | -----------: | ----------: | ---------: | ------------------------------------------------------------------------------- |
+| Cost of one empty timed region | 0.0000608 ms | 0.000111 ms |         25 | two performance.now() calls and a subtraction, averaged over 100,000 per sample |
 
 ### Local writes
 
-| Measurement                                |        Median |           p95 | Iterations | What is measured                                                                           |
-| ------------------------------------------ | ------------: | ------------: | ---------: | ------------------------------------------------------------------------------------------ |
-| Local create (row with six fields)         | 138,900 ops/s | 111,700 ops/s |         25 | 500 creates per sample into a fresh in-memory client; each create enqueues 10 protocol ops |
-| Local update, last-writer-wins field       | 368,400 ops/s | 202,600 ops/s |         25 | 200 updates per sample across distinct rows of a 1000-row client with a drained outbox     |
-| Local update, diff3 prose field            | 148,900 ops/s |  65,760 ops/s |         25 | 200 updates per sample across distinct rows of a 1000-row client with a drained outbox     |
-| Local update with 0 unsent ops queued      | 377,900 ops/s | 287,900 ops/s |         25 | 50 updates per sample to one field of a synced row, behind 0 unsent ops                    |
-| Local update with 1,000 unsent ops queued  | 330,300 ops/s | 119,200 ops/s |         25 | 50 updates per sample to one field of a synced row, behind 1000 unsent ops                 |
-| Local update with 10,000 unsent ops queued | 296,700 ops/s | 179,200 ops/s |         25 | 50 updates per sample to one field of a synced row, behind 10000 unsent ops                |
+| Measurement                                 |      Median |         p95 | Iterations | What is measured                                                                                                                                                                      |
+| ------------------------------------------- | ----------: | ----------: | ---------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local create (row with six fields)          |   246 ops/s |   203 ops/s |         25 | 100 creates per sample into a fresh in-memory SQLite database with the transport offline; each create is one writer slot carrying 7 protocol ops, committed durably before it returns |
+| Local update, last-writer-wins field        |    42 ops/s |    38 ops/s |         25 | 25 updates per sample across distinct rows of a 200-row offline device; each update is one writer slot and one durable commit                                                         |
+| Local update, diff3 prose field             |    34 ops/s |    29 ops/s |         25 | 25 updates per sample across distinct rows of a 200-row offline device; each update is one writer slot and one durable commit                                                         |
+| Local update with 0 unsent intents queued   | 2,818 ops/s | 1,756 ops/s |         25 | 25 updates per sample to one field of one row, behind 0 unsettled local transactions on an offline device                                                                             |
+| Local update with 25 unsent intents queued  | 2,281 ops/s | 1,470 ops/s |         25 | 25 updates per sample to one field of one row, behind 25 unsettled local transactions on an offline device                                                                            |
+| Local update with 100 unsent intents queued |   943 ops/s |   512 ops/s |         25 | 25 updates per sample to one field of one row, behind 100 unsettled local transactions on an offline device                                                                           |
 
 ### Local reads
 
-| Measurement                                  |    Median |       p95 | Iterations | What is measured                                                                                         |
-| -------------------------------------------- | --------: | --------: | ---------: | -------------------------------------------------------------------------------------------------------- |
-| Query 100 rows, unchanged (cached result)    | 0.0172 ms | 0.0377 ms |         25 | the subscription engine still filters and sorts every row before it can tell the result is unchanged     |
-| Query 100 rows, cold engine                  | 0.0572 ms | 0.0731 ms |         25 | a fresh subscription engine per sample, so every row is filtered, sorted and materialized                |
-| Re-query 100 rows after one row changed      | 0.0265 ms | 0.0637 ms |         25 | the cached result no longer matches, so the engine rebuilds the result and computes the delta against it |
-| listRows over 100 rows                       | 0.0404 ms | 0.0649 ms |         25 | every row is copied into a fresh materialized row, with no identity cache in the way                     |
-| Query 1,000 rows, unchanged (cached result)  | 0.0857 ms |  0.205 ms |         25 | the subscription engine still filters and sorts every row before it can tell the result is unchanged     |
-| Query 1,000 rows, cold engine                |  0.521 ms |  0.623 ms |         25 | a fresh subscription engine per sample, so every row is filtered, sorted and materialized                |
-| Re-query 1,000 rows after one row changed    |  0.181 ms |  0.222 ms |         25 | the cached result no longer matches, so the engine rebuilds the result and computes the delta against it |
-| listRows over 1,000 rows                     |  0.374 ms |  0.457 ms |         25 | every row is copied into a fresh materialized row, with no identity cache in the way                     |
-| Query 10,000 rows, unchanged (cached result) |   1.19 ms |   1.71 ms |         25 | the subscription engine still filters and sorts every row before it can tell the result is unchanged     |
-| Query 10,000 rows, cold engine               |   8.79 ms |  14.80 ms |         25 | a fresh subscription engine per sample, so every row is filtered, sorted and materialized                |
-| Re-query 10,000 rows after one row changed   |   5.23 ms |   8.60 ms |         25 | the cached result no longer matches, so the engine rebuilds the result and computes the delta against it |
-| listRows over 10,000 rows                    |   4.32 ms |   5.54 ms |         25 | every row is copied into a fresh materialized row, with no identity cache in the way                     |
+| Measurement                                 |    Median |       p95 | Iterations | What is measured                                                                                            |
+| ------------------------------------------- | --------: | --------: | ---------: | ----------------------------------------------------------------------------------------------------------- |
+| Query 100 rows, unchanged (cached result)   | 0.0473 ms | 0.0546 ms |         25 | the subscription engine still filters and sorts every cached row before it can tell the result is unchanged |
+| Query 100 rows, cold engine                 | 0.0608 ms | 0.0834 ms |         25 | a fresh subscription engine per sample, so every row is filtered, sorted and materialized                   |
+| Re-query 100 rows after one row changed     |  0.112 ms |  0.138 ms |         25 | the cached result no longer matches, so the engine rebuilds the result and computes the delta against it    |
+| Run the list statement over 100 rows        | 0.0525 ms | 0.0695 ms |         25 | one compiled SELECT of every live row uid in rank order, executed against the client's own SQLite database  |
+| Query 400 rows, unchanged (cached result)   |  0.122 ms |  0.327 ms |         25 | the subscription engine still filters and sorts every cached row before it can tell the result is unchanged |
+| Query 400 rows, cold engine                 |  0.258 ms |   2.78 ms |         25 | a fresh subscription engine per sample, so every row is filtered, sorted and materialized                   |
+| Re-query 400 rows after one row changed     |  0.512 ms |  0.564 ms |         25 | the cached result no longer matches, so the engine rebuilds the result and computes the delta against it    |
+| Run the list statement over 400 rows        |  0.176 ms |  0.188 ms |         25 | one compiled SELECT of every live row uid in rank order, executed against the client's own SQLite database  |
+| Query 1,000 rows, unchanged (cached result) |  0.395 ms |  0.833 ms |         25 | the subscription engine still filters and sorts every cached row before it can tell the result is unchanged |
+| Query 1,000 rows, cold engine               |  0.526 ms |   6.57 ms |         25 | a fresh subscription engine per sample, so every row is filtered, sorted and materialized                   |
+| Re-query 1,000 rows after one row changed   |   1.04 ms |   1.69 ms |         25 | the cached result no longer matches, so the engine rebuilds the result and computes the delta against it    |
+| Run the list statement over 1,000 rows      |  0.433 ms |  0.461 ms |         25 | one compiled SELECT of every live row uid in rank order, executed against the client's own SQLite database  |
 
 ### Merge
 
-| Measurement                                     |        Median |           p95 | Iterations | What is measured                                                          |
-| ----------------------------------------------- | ------------: | ------------: | ---------: | ------------------------------------------------------------------------- |
-| diff3 prose merge, disjoint edits               | 384,200 ops/s | 311,500 ops/s |         25 | 20-line document, one line changed on each side, 2000 merges per sample   |
-| diff3 prose merge, conflicting edits            | 397,600 ops/s | 348,000 ops/s |         25 | 20-line document, one line changed on each side, 2000 merges per sample   |
-| Last-writer-wins field write through the server | 965,000 ops/s | 426,300 ops/s |         25 | 2000 single-op pushes per sample against an in-process server, no network |
+| Measurement                                    |        Median |           p95 | Iterations | What is measured                                                                                                                                                    |
+| ---------------------------------------------- | ------------: | ------------: | ---------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| diff3 prose merge, disjoint edits              | 303,800 ops/s |  81,030 ops/s |         25 | 20-line document, one line changed on each side, 2000 merges per sample                                                                                             |
+| diff3 prose merge, conflicting edits           | 318,700 ops/s | 109,000 ops/s |         25 | 20-line document, one line changed on each side, 2000 merges per sample                                                                                             |
+| Last-writer-wins field write through the relay |  75,290 ops/s |  34,370 ops/s |         20 | 500 ordered writes to one register in one attempt, pushed to an in-process relay and timed until the client has settled the receipt; no serialization and no socket |
 
 ### Snapshot
 
-| Measurement                                   |       Median |          p95 | Iterations | What is measured                                                                                                                               |
-| --------------------------------------------- | -----------: | -----------: | ---------: | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Build a snapshot of 100 rows                  |   0.00880 ms |    0.0218 ms |         25 | the server scans every record it holds and keeps the ones in this scope; it holds one scope here, so the scan and the answer are the same size |
-| Order and encode a 100-row snapshot           |      1.28 ms |      2.89 ms |         20 | records are sorted into key order and written as NDJSON; no digest is taken                                                                    |
-| Digest a 100-row snapshot body                |      1.06 ms |      1.61 ms |         20 | SHA-256 in portable TypeScript, so that a browser client and a Node relay agree without either taking a dependency                             |
-| Content-address a 100-row snapshot            |      2.82 ms |      3.19 ms |         20 | what GET /snapshot does: the digest and the body, each of which encodes the snapshot, so the encoding happens twice                            |
-| Apply a 100-row snapshot to an empty device   |     0.838 ms |      1.22 ms |         25 | every record is folded into the local store and into the device's clock                                                                        |
-| Snapshot body for 100 rows                    |    226,900 B |    226,900 B |          1 | the NDJSON encoding the digest is taken over, uncompressed                                                                                     |
-| /snapshot response for 100 rows               |    263,600 B |    263,600 B |          1 | the envelope as the relay sends it: the NDJSON body and the digest of those bytes                                                              |
-| Build a snapshot of 1,000 rows                |     0.131 ms |     0.238 ms |         25 | the server scans every record it holds and keeps the ones in this scope; it holds one scope here, so the scan and the answer are the same size |
-| Order and encode a 1,000-row snapshot         |     13.29 ms |     14.48 ms |         20 | records are sorted into key order and written as NDJSON; no digest is taken                                                                    |
-| Digest a 1,000-row snapshot body              |     11.00 ms |     16.53 ms |         20 | SHA-256 in portable TypeScript, so that a browser client and a Node relay agree without either taking a dependency                             |
-| Content-address a 1,000-row snapshot          |     26.28 ms |     29.05 ms |         20 | what GET /snapshot does: the digest and the body, each of which encodes the snapshot, so the encoding happens twice                            |
-| Apply a 1,000-row snapshot to an empty device |      9.22 ms |     10.21 ms |         25 | every record is folded into the local store and into the device's clock                                                                        |
-| Snapshot body for 1,000 rows                  |  2,287,000 B |  2,287,000 B |          1 | the NDJSON encoding the digest is taken over, uncompressed                                                                                     |
-| /snapshot response for 1,000 rows             |  2,652,000 B |  2,652,000 B |          1 | the envelope as the relay sends it: the NDJSON body and the digest of those bytes                                                              |
-| Build a snapshot of 5,000 rows                |     0.751 ms |     0.927 ms |         25 | the server scans every record it holds and keeps the ones in this scope; it holds one scope here, so the scan and the answer are the same size |
-| Order and encode a 5,000-row snapshot         |     76.60 ms |     94.27 ms |         20 | records are sorted into key order and written as NDJSON; no digest is taken                                                                    |
-| Digest a 5,000-row snapshot body              |     57.69 ms |     65.89 ms |         20 | SHA-256 in portable TypeScript, so that a browser client and a Node relay agree without either taking a dependency                             |
-| Content-address a 5,000-row snapshot          |       139 ms |       159 ms |         20 | what GET /snapshot does: the digest and the body, each of which encodes the snapshot, so the encoding happens twice                            |
-| Apply a 5,000-row snapshot to an empty device |     48.57 ms |     58.69 ms |         25 | every record is folded into the local store and into the device's clock                                                                        |
-| Snapshot body for 5,000 rows                  | 11,520,000 B | 11,520,000 B |          1 | the NDJSON encoding the digest is taken over, uncompressed                                                                                     |
-| /snapshot response for 5,000 rows             | 13,340,000 B | 13,340,000 B |          1 | the envelope as the relay sends it: the NDJSON body and the digest of those bytes                                                              |
+| Measurement                                   |      Median |         p95 | Iterations | What is measured                                                                                                                                                        |
+| --------------------------------------------- | ----------: | ----------: | ---------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Build a snapshot of 100 rows                  |   0.0466 ms |   0.0818 ms |         15 | one §5.13 snapshot request answered from the in-memory relay store, with no transport under it; the relay holds one scope, so the scan and the answer are the same size |
+| Encode a 100-row snapshot for the wire        |     1.01 ms |     3.11 ms |         15 | every field value is `CanonicalBytes`, so encoding base64s each one before the whole response is stringified                                                            |
+| Digest a 100-row snapshot body                |     1.13 ms |     2.77 ms |         15 | SHA-256 in portable TypeScript, so that a browser client and a Node relay agree without either taking a dependency                                                      |
+| Apply a 100-row snapshot to an empty device   |    20.33 ms |    40.91 ms |         15 | a fresh in-memory database opens, handshakes, admits the relay's set replacement, and materializes every record into its own domain columns                             |
+| Snapshot response for 100 rows                |   197,700 B |   197,700 B |          1 | the encoded §5.13 response, uncompressed; 7 records per row, each field value base64-tagged                                                                             |
+| Build a snapshot of 400 rows                  |    0.431 ms |     3.17 ms |         15 | one §5.13 snapshot request answered from the in-memory relay store, with no transport under it; the relay holds one scope, so the scan and the answer are the same size |
+| Encode a 400-row snapshot for the wire        |     4.21 ms |    12.98 ms |         15 | every field value is `CanonicalBytes`, so encoding base64s each one before the whole response is stringified                                                            |
+| Digest a 400-row snapshot body                |     4.64 ms |    10.42 ms |         15 | SHA-256 in portable TypeScript, so that a browser client and a Node relay agree without either taking a dependency                                                      |
+| Apply a 400-row snapshot to an empty device   |    61.16 ms |    79.13 ms |         15 | a fresh in-memory database opens, handshakes, admits the relay's set replacement, and materializes every record into its own domain columns                             |
+| Snapshot response for 400 rows                |   799,800 B |   799,800 B |          1 | the encoded §5.13 response, uncompressed; 7 records per row, each field value base64-tagged                                                                             |
+| Build a snapshot of 1,000 rows                |     1.43 ms |    22.61 ms |         15 | one §5.13 snapshot request answered from the in-memory relay store, with no transport under it; the relay holds one scope, so the scan and the answer are the same size |
+| Encode a 1,000-row snapshot for the wire      |    13.16 ms |    27.04 ms |         15 | every field value is `CanonicalBytes`, so encoding base64s each one before the whole response is stringified                                                            |
+| Digest a 1,000-row snapshot body              |    11.64 ms |    19.16 ms |         15 | SHA-256 in portable TypeScript, so that a browser client and a Node relay agree without either taking a dependency                                                      |
+| Apply a 1,000-row snapshot to an empty device |      198 ms |      236 ms |         15 | a fresh in-memory database opens, handshakes, admits the relay's set replacement, and materializes every record into its own domain columns                             |
+| Snapshot response for 1,000 rows              | 2,005,000 B | 2,005,000 B |          1 | the encoded §5.13 response, uncompressed; 7 records per row, each field value base64-tagged                                                                             |
 
 ### Persistence
 
-| Measurement                              |   Median |      p95 | Iterations | What is measured                                                                                                                                                 |
-| ---------------------------------------- | -------: | -------: | ---------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Save a 100-row scope to SQLite           | 0.617 ms | 0.797 ms |         20 | the store rewrites the whole scope rather than the rows that changed: one transaction that deletes every row and writes it back, committed with synchronous=FULL |
-| One edit with a 100-row store attached   | 0.980 ms |  1.10 ms |         20 | a single field update, including the durable write it triggers                                                                                                   |
-| Hydrate a 100-row client from SQLite     | 0.617 ms | 0.940 ms |         20 | every row, tombstone and queued op is read back and decoded; the file is warm in the OS cache                                                                    |
-| Save a 1,000-row scope to SQLite         | 0.736 ms |  1.02 ms |         20 | the store rewrites the whole scope rather than the rows that changed: one transaction that deletes every row and writes it back, committed with synchronous=FULL |
-| One edit with a 1,000-row store attached |  1.00 ms |  1.50 ms |         20 | a single field update, including the durable write it triggers                                                                                                   |
-| Hydrate a 1,000-row client from SQLite   |  4.94 ms |  7.41 ms |         20 | every row, tombstone and queued op is read back and decoded; the file is warm in the OS cache                                                                    |
-| Save a 5,000-row scope to SQLite         |  1.32 ms |  1.98 ms |         20 | the store rewrites the whole scope rather than the rows that changed: one transaction that deletes every row and writes it back, committed with synchronous=FULL |
-| One edit with a 5,000-row store attached |  1.58 ms |  1.95 ms |         20 | a single field update, including the durable write it triggers                                                                                                   |
-| Hydrate a 5,000-row client from SQLite   | 24.45 ms | 32.30 ms |         20 | every row, tombstone and queued op is read back and decoded; the file is warm in the OS cache                                                                    |
+| Measurement                                      |   Median |      p95 | Iterations | What is measured                                                                                                                                              |
+| ------------------------------------------------ | -------: | -------: | ---------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Create one row with a 100-row database on disk   |  8.43 ms | 21.96 ms |         15 | the row op, its six field sets, the durable protocol state and the domain columns, committed together in one SQLite transaction (§7.13)                       |
+| One edit with a 100-row database on disk         |  9.79 ms | 25.92 ms |         15 | a single field update on a database opened for this sample, so every statement it needs is prepared inside the measurement                                    |
+| Hydrate a 100-row client from SQLite             |  2.68 ms |  4.83 ms |         15 | every shadow record and overlay key is read back out of the four tables the client store keeps them in, and every pending transaction out of its document row |
+| Create one row with a 400-row database on disk   | 40.47 ms | 70.41 ms |         15 | the row op, its six field sets, the durable protocol state and the domain columns, committed together in one SQLite transaction (§7.13)                       |
+| One edit with a 400-row database on disk         | 42.34 ms | 57.71 ms |         15 | a single field update on a database opened for this sample, so every statement it needs is prepared inside the measurement                                    |
+| Hydrate a 400-row client from SQLite             | 11.88 ms | 21.76 ms |         15 | every shadow record and overlay key is read back out of the four tables the client store keeps them in, and every pending transaction out of its document row |
+| Create one row with a 1,000-row database on disk |   113 ms |   141 ms |         15 | the row op, its six field sets, the durable protocol state and the domain columns, committed together in one SQLite transaction (§7.13)                       |
+| One edit with a 1,000-row database on disk       |   105 ms |   145 ms |         15 | a single field update on a database opened for this sample, so every statement it needs is prepared inside the measurement                                    |
+| Hydrate a 1,000-row client from SQLite           | 42.26 ms |   106 ms |         15 | every shadow record and overlay key is read back out of the four tables the client store keeps them in, and every pending transaction out of its document row |
+
+### Worker boundary
+
+| Measurement                                                      |     Median |        p95 | Iterations | What is measured                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------------------------- | ---------: | ---------: | ---------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Request/response over a MessageChannel, empty answer             | 0.00413 ms | 0.00492 ms |        200 | one WorkerRequest out and one response back with a null value, both ports on this thread; Node's structured clone and worker scheduling are not a browser's, so this is a control for the browser harness rather than a prediction of what a tab pays                                                                                             |
+| Request/response over a MessageChannel, 1-row answer             |  0.0211 ms |  0.0249 ms |        200 | the same hop, answered with the WorkerWatchResult a registered query returns, carrying 1 decoded six-field todo row; the difference from the empty case is the structured clone; Node's structured clone and worker scheduling are not a browser's, so this is a control for the browser harness rather than a prediction of what a tab pays      |
+| Request/response over a MessageChannel, 100-row answer           |   0.114 ms |   0.126 ms |        200 | the same hop, answered with the WorkerWatchResult a registered query returns, carrying 100 decoded six-field todo rows; the difference from the empty case is the structured clone; Node's structured clone and worker scheduling are not a browser's, so this is a control for the browser harness rather than a prediction of what a tab pays   |
+| Request/response to a real worker thread, empty answer           |  0.0317 ms |  0.0571 ms |        200 | a node:worker_threads Worker echoes an empty response, so the number is the thread hop and not the query; Node's structured clone and worker scheduling are not a browser's, so this is a control for the browser harness rather than a prediction of what a tab pays                                                                             |
+| Request/response from a tab that was handed a port to the worker |  0.0314 ms |  0.0883 ms |        200 | a second tab's own MessagePort into the one worker thread, transferred to it through the broker; compare with boundary.worker.empty, which is what the tab that made the worker pays; Node's structured clone and worker scheduling are not a browser's, so this is a control for the browser harness rather than a prediction of what a tab pays |
+| One mutation committed to SQLite, 100-row database               |    6.58 ms |   20.09 ms |         15 | the database is opened once and stays open across samples, so this is the steady-state per-mutation commit rather than the cold open persist.edit measures                                                                                                                                                                                        |
+| One mutation committed to SQLite, 400-row database               |   36.31 ms |   58.27 ms |         15 | the database is opened once and stays open across samples, so this is the steady-state per-mutation commit rather than the cold open persist.edit measures                                                                                                                                                                                        |
+| One mutation committed to SQLite, 1,000-row database             |   82.35 ms |     103 ms |         15 | the database is opened once and stays open across samples, so this is the steady-state per-mutation commit rather than the cold open persist.edit measures                                                                                                                                                                                        |
 
 ### Sync round trip
 
-| Measurement                                              |    Median |       p95 | Iterations | What is measured                                                                                              |
-| -------------------------------------------------------- | --------: | --------: | ---------: | ------------------------------------------------------------------------------------------------------------- |
-| Edit visible on a second device, in process              | 0.0102 ms | 0.0221 ms |        200 | both devices share a heap and call the server directly; no serialization, no socket                           |
-| One HTTP request to the relay (handshake)                |  0.702 ms |   1.08 ms |        200 | a single POST /handshake over 127.0.0.1, answered by the in-memory relay                                      |
-| Edit visible on a second device over HTTP                |   2.25 ms |   3.79 ms |        200 | device A runs a full session (handshake, push, pull) and then device B does; five requests in all             |
-| One WebSocket request to the relay (handshake)           | 0.0537 ms | 0.0722 ms |        200 | the same handshake over an already-open socket, so no connection is set up per request                        |
-| Edit visible on a second device over a WebSocket session |  0.284 ms |  0.581 ms |        200 | device B asks for the change rather than being sent it — what a poller does when its timer fires              |
-| Edit visible on a second device, pushed by the relay     |  0.162 ms |  0.282 ms |        200 | device B is subscribed with a cursor, so the relay sends the batch unasked; timing ends when B has applied it |
+| Measurement                                          |   Median |      p95 | Iterations | What is measured                                                                                                                                                                                                              |
+| ---------------------------------------------------- | -------: | -------: | ---------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Edit visible on a second device, in process          |  4.55 ms |  7.93 ms |        200 | both devices share a heap and call the relay runtime directly, with no serialization and no socket; device B is told the scope advanced and pulls, the same §5.22 path a subscribed browser tab takes                         |
+| One HTTP request to the relay (handshake)            |  3.18 ms |  5.13 ms |        200 | a single POST of a handshake envelope over 127.0.0.1, answered by the in-memory relay on a connection the pool already holds open                                                                                             |
+| Edit visible on a second device over HTTP            | 29.41 ms | 38.57 ms |        200 | HTTP carries no relay-initiated notice and no public call forces a pull, so device B learns of the edit on its next poll; both devices poll every 25 ms here and the number therefore includes up to one poll of pure waiting |
+| One WebSocket request to the relay (handshake)       | 0.178 ms | 0.344 ms |        200 | the same handshake over an already-open socket, so no connection is set up per request                                                                                                                                        |
+| Edit visible on a second device, pushed by the relay |  3.68 ms |  7.52 ms |        200 | device B holds a socket, so §5.22 tells it the scope advanced and it pulls unasked at the library's default poll interval; timing ends when B's own domain columns hold the edit                                              |
 
 ### Relay throughput
 
-| Measurement                                   |            Median |               p95 | Iterations | What is measured                                                                        |
-| --------------------------------------------- | ----------------: | ----------------: | ---------: | --------------------------------------------------------------------------------------- |
-| Push 100 ops in process                       |     666,700 ops/s |     472,600 ops/s |         30 | no serialization and no socket; the floor the two transports below are measured against |
-| Push 100 ops over HTTP                        |      58,470 ops/s |       3,877 ops/s |         30 | one push of a 100-op outbox into a fresh in-memory scope, over 127.0.0.1                |
-| Push 100 ops over a WebSocket                 |     101,100 ops/s |       5,949 ops/s |         30 | one push of a 100-op outbox into a fresh in-memory scope, over 127.0.0.1                |
-| Pull 100 records over HTTP                    | 135,400 records/s |   6,819 records/s |         30 | one GET /pull from a cursor of zero; the records are decoded but not applied            |
-| Catch a device up on 100 records over HTTP    |  74,070 records/s |   5,992 records/s |         30 | a full session on an empty device: handshake, pull, and applying every record locally   |
-| Push 1,000 ops in process                     |     708,700 ops/s |     337,200 ops/s |         30 | no serialization and no socket; the floor the two transports below are measured against |
-| Push 1,000 ops over HTTP                      |      85,060 ops/s |      35,350 ops/s |         30 | one push of a 1000-op outbox into a fresh in-memory scope, over 127.0.0.1               |
-| Push 1,000 ops over a WebSocket               |     198,300 ops/s |      49,540 ops/s |         30 | one push of a 1000-op outbox into a fresh in-memory scope, over 127.0.0.1               |
-| Pull 1,000 records over HTTP                  | 338,200 records/s |  37,950 records/s |         30 | one GET /pull from a cursor of zero; the records are decoded but not applied            |
-| Catch a device up on 1,000 records over HTTP  | 236,300 records/s |  34,340 records/s |         30 | a full session on an empty device: handshake, pull, and applying every record locally   |
-| Push 10,000 ops in process                    |     490,500 ops/s |     412,100 ops/s |         30 | no serialization and no socket; the floor the two transports below are measured against |
-| Push 10,000 ops over HTTP                     |     167,400 ops/s |     122,500 ops/s |         30 | one push of a 10000-op outbox into a fresh in-memory scope, over 127.0.0.1              |
-| Push 10,000 ops over a WebSocket              |     171,800 ops/s |     112,000 ops/s |         30 | one push of a 10000-op outbox into a fresh in-memory scope, over 127.0.0.1              |
-| Pull 10,000 records over HTTP                 | 414,300 records/s | 227,500 records/s |         30 | one GET /pull from a cursor of zero; the records are decoded but not applied            |
-| Catch a device up on 10,000 records over HTTP | 305,200 records/s | 194,500 records/s |         30 | a full session on an empty device: handshake, pull, and applying every record locally   |
+| Measurement                                |           Median |              p95 | Iterations | What is measured                                                                                                             |
+| ------------------------------------------ | ---------------: | ---------------: | ---------: | ---------------------------------------------------------------------------------------------------------------------------- |
+| Push 70 ops in process                     |     10,560 ops/s |      6,353 ops/s |         20 | no serialization and no socket; the floor the two transports below are measured against                                      |
+| Push 70 ops over HTTP                      |      4,274 ops/s |      2,574 ops/s |         20 | one push of a 70-op transaction into a fresh in-memory scope over 127.0.0.1, timed until the client has settled the receipt  |
+| Push 70 ops over a WebSocket               |      6,655 ops/s |      3,877 ops/s |         20 | one push of a 70-op transaction into a fresh in-memory scope over 127.0.0.1, timed until the client has settled the receipt  |
+| Pull 70 records over HTTP                  | 20,570 records/s | 14,020 records/s |         20 | one POST of a pull envelope from a cursor of zero; the records are decoded but not applied                                   |
+| Catch a device up on 70 records over HTTP  |  5,269 records/s |  3,630 records/s |         20 | a full session on an empty device: open, handshake, admit the relay's records, and materialize every one of them locally     |
+| Push 350 ops in process                    |     24,420 ops/s |     15,800 ops/s |         20 | no serialization and no socket; the floor the two transports below are measured against                                      |
+| Push 350 ops over HTTP                     |      8,177 ops/s |      5,185 ops/s |         20 | one push of a 350-op transaction into a fresh in-memory scope over 127.0.0.1, timed until the client has settled the receipt |
+| Push 350 ops over a WebSocket              |     11,990 ops/s |      7,978 ops/s |         20 | one push of a 350-op transaction into a fresh in-memory scope over 127.0.0.1, timed until the client has settled the receipt |
+| Pull 350 records over HTTP                 | 53,460 records/s | 24,670 records/s |         20 | one POST of a pull envelope from a cursor of zero; the records are decoded but not applied                                   |
+| Catch a device up on 350 records over HTTP | 15,410 records/s | 11,090 records/s |         20 | a full session on an empty device: open, handshake, admit the relay's records, and materialize every one of them locally     |
+| Push 700 ops in process                    |     13,770 ops/s |     10,100 ops/s |         20 | no serialization and no socket; the floor the two transports below are measured against                                      |
+| Push 700 ops over HTTP                     |      8,936 ops/s |      5,395 ops/s |         20 | one push of a 700-op transaction into a fresh in-memory scope over 127.0.0.1, timed until the client has settled the receipt |
+| Push 700 ops over a WebSocket              |     10,470 ops/s |      7,855 ops/s |         20 | one push of a 700-op transaction into a fresh in-memory scope over 127.0.0.1, timed until the client has settled the receipt |
+| Pull 700 records over HTTP                 | 66,840 records/s | 43,970 records/s |         20 | one POST of a pull envelope from a cursor of zero; the records are decoded but not applied                                   |
+| Catch a device up on 700 records over HTTP | 21,870 records/s | 18,450 records/s |         20 | a full session on an empty device: open, handshake, admit the relay's records, and materialize every one of them locally     |
 
 ### Durable relay
 
-| Measurement                                                  |       Median |          p95 | Iterations | What is measured                                                                        |
-| ------------------------------------------------------------ | -----------: | -----------: | ---------: | --------------------------------------------------------------------------------------- |
-| Push 100 ops to a SQLite-backed relay                        | 23,600 ops/s |  4,334 ops/s |         20 | one push into an empty scope, committed with synchronous=FULL before it is acknowledged |
-| Push 1,000 ops to a SQLite-backed relay                      | 34,220 ops/s | 26,040 ops/s |         20 | one push into an empty scope, committed with synchronous=FULL before it is acknowledged |
-| Push 10,000 ops to a SQLite-backed relay                     | 53,590 ops/s | 46,090 ops/s |         20 | one push into an empty scope, committed with synchronous=FULL before it is acknowledged |
-| Push one new row into a durable scope holding 1,000 records  |      2.31 ms |      2.90 ms |         20 | 10 ops on the wire either way; only the size of the scope around them differs           |
-| Push one new row into a durable scope holding 10,000 records |      2.95 ms |     18.45 ms |         20 | 10 ops on the wire either way; only the size of the scope around them differs           |
+| Measurement                                                 |      Median |         p95 | Iterations | What is measured                                                                    |
+| ----------------------------------------------------------- | ----------: | ----------: | ---------: | ----------------------------------------------------------------------------------- |
+| Push 70 ops to a SQLite-backed relay                        | 3,516 ops/s | 2,553 ops/s |         15 | one push into an empty scope, committed to a SQLite file before the receipt is sent |
+| Push 350 ops to a SQLite-backed relay                       | 6,656 ops/s | 4,460 ops/s |         15 | one push into an empty scope, committed to a SQLite file before the receipt is sent |
+| Push 700 ops to a SQLite-backed relay                       | 7,509 ops/s | 5,946 ops/s |         15 | one push into an empty scope, committed to a SQLite file before the receipt is sent |
+| Push one new row into a durable scope holding 700 records   |    41.71 ms |    56.85 ms |         15 | 7 ops on the wire either way; only the size of the scope around them differs        |
+| Push one new row into a durable scope holding 3,500 records |      146 ms |      224 ms |         15 | 7 ops on the wire either way; only the size of the scope around them differs        |
 
 ### Convergence
 
-| Measurement                           |   Median |      p95 | Iterations | What is measured                                                                                                          |
-| ------------------------------------- | -------: | -------: | ---------: | ------------------------------------------------------------------------------------------------------------------------- |
-| 2 devices, 10 new rows each, converge | 13.80 ms | 36.58 ms |         20 | each device creates its own rows offline, then all of them sync through one relay until every device holds the same state |
-| 2 devices editing one field, converge |  4.58 ms |  5.62 ms |         20 | every device writes the same field of the same row while offline; the highest stamp wins and the rest learn it            |
-| 4 devices, 10 new rows each, converge | 28.13 ms | 57.95 ms |         20 | each device creates its own rows offline, then all of them sync through one relay until every device holds the same state |
-| 4 devices editing one field, converge |  9.93 ms | 16.03 ms |         20 | every device writes the same field of the same row while offline; the highest stamp wins and the rest learn it            |
-| 8 devices, 10 new rows each, converge | 81.55 ms |   116 ms |         20 | each device creates its own rows offline, then all of them sync through one relay until every device holds the same state |
-| 8 devices editing one field, converge | 18.83 ms | 22.14 ms |         20 | every device writes the same field of the same row while offline; the highest stamp wins and the rest learn it            |
+| Measurement                           |   Median |      p95 | Iterations | What is measured                                                                                                                                |
+| ------------------------------------- | -------: | -------: | ---------: | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2 devices, 5 new rows each, converge  | 29.31 ms | 42.11 ms |         15 | each device creates its own rows at the same moment; the clock stops once every device holds identical state and none has anything left to send |
+| 2 devices editing one field, converge |  3.12 ms |  6.10 ms |         15 | every device writes the same field of the same row at once; the highest stamp wins and the rest learn it                                        |
+| 4 devices, 5 new rows each, converge  | 96.52 ms |   120 ms |         15 | each device creates its own rows at the same moment; the clock stops once every device holds identical state and none has anything left to send |
+| 4 devices editing one field, converge |  4.63 ms |  8.54 ms |         15 | every device writes the same field of the same row at once; the highest stamp wins and the rest learn it                                        |
+| 8 devices, 5 new rows each, converge  |   293 ms |   350 ms |         15 | each device creates its own rows at the same moment; the clock stops once every device holds identical state and none has anything left to send |
+| 8 devices editing one field, converge |  8.06 ms | 13.82 ms |         15 | every device writes the same field of the same row at once; the highest stamp wins and the rest learn it                                        |
 
 ## The file this is generated from
 

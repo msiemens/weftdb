@@ -1,28 +1,16 @@
 ---
 title: Generating artifacts
-description: What weft generate writes, when to re-run it, and how to use the artifacts programmatically.
+description: What weft generate writes, where to put it, when to re-run it, and how to call the generator from a script.
 sidebar:
   order: 2
 ---
 
-A schema is a TypeScript value: a description of collections and fields that nothing has acted on
-yet. `weft generate` reads it and writes a set of artifacts, the files it derives from the schema.
-A device and the relay, the server devices sync through, run as separate processes and need
-something to compare without running each other's TypeScript. Some of what a schema implies is
-written to disk for that reason. The rest is expressed as ordinary types, applied to those files
-rather than generated again for every query.
+`weft generate` reads a schema module and writes the files an application imports. Those are the
+row types, the typed mutators, the read hooks, the Kysely table types a statement is compiled
+against, and the SQL that creates the local tables. It also writes `weft.lock.json`, the copy of
+the schema those files were last generated from.
 
-## Splitting artifacts from inferred types
-
-A `CREATE TABLE` statement is not a type, and SQLite has nothing else to execute, so the client's
-own database needs literal SQL on disk. The schema hash needs to exist as a plain string for the
-same reason: a device and the relay each read it without running the other's TypeScript.
-
-Query result shapes do not need a second round of generation. `bindings.ts` types a query's result
-and a decoded row using `TypedQueryKey` and `MaterializedRow`, two generic types from
-`weftdb/client`, applied to the `Database` interface `weft generate` already wrote. Adding a query
-does not add a file: the generic types cover it once, against the shape of the row, not once per
-query.
+The command lives in `weftdb-cli`, which installs `weft` on the path.
 
 ## Writing the artifact set
 
@@ -30,75 +18,117 @@ query.
 weft generate --schema src/schema.ts --out src/generated
 ```
 
-Three of the tables `client.sql` creates support sync rather than any one collection:
+`--schema` names the module exporting the schema. It is read from the `schema` export, the default
+export, or the sole export carrying `collections` and `schemaVersion`. `--out` names the directory
+to write into, and defaults to `weft-generated` in the working directory. The command writes:
 
-- The outbox holds writes not yet pushed to the relay.
-- The quarantine holds writes the relay rejected.
-- Tombstones record a deletion.
+| Artifact           | What it holds                                                                       |
+| ------------------ | ----------------------------------------------------------------------------------- |
+| `database.ts`      | the `Database` interface: one property per collection, domain and `_weft_` columns  |
+| `client.ts`        | `AppSchema`, and a `configureClient` bound to it                                    |
+| `mutators.ts`      | `create`, `set`, `update`, `delete`, and `restore` per collection, typed on its row |
+| `hooks.ts`         | a row type, a decoder, and a `watch<Collection>` store per collection               |
+| `relationships.ts` | one lookup function and result type per relationship, where the schema declares any |
+| `client.sql`       | the `CREATE TABLE` and `CREATE INDEX` statements for the local database             |
+| `weft.lock.json`   | the schema this run generated from, read by the next run and by `weft doctor`       |
 
-`sync_state` records a scope's own progress: the last sequence it pulled, the highest clock reading
-it has written, and whether it needs a snapshot resync. The command above writes:
+`relationships.ts` is omitted where no collection declares a relationship, rather than written
+empty. `client.sql` opens with a comment naming the schema version and hash it was generated from.
 
-| Artifact            | What it holds                                                                                                                                                                                                   |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `client.sql`        | domain columns per collection, `_weft_hlc_<field>`, `_weft_relay_<field>` and `_weft_relay_hlc_<field>` sidecar columns, and the `outbox`, `outbox_quarantine`, `tombstones`, and `sync_state` tables           |
-| `server.sql`        | a `fields` table keyed on `scope_id`, `table_name`, `row_id`, and `field`, plus `rows`, `scope_state`, and `devices`, the same regardless of schema                                                             |
-| `database.d.ts`     | the `Database` interface, one row shape per collection, domain columns only                                                                                                                                     |
-| `mutators.ts`       | a `<Name>Mutation` input interface and a `<Name>Mutators` interface per collection                                                                                                                              |
-| `bindings.ts`       | table name constants, row and field types, query builders, decoders, a `<name>Mutators(client)` factory per collection, a `use<Name>` React hook, and reorder helpers for a collection with a `fracIndex` field |
-| `relationships.ts`  | a `<table>_<relationship>Relation(targets)` accessor, which indexes the target rows and returns a lookup over that index, and a `<Table><Relationship>Result` type, per relationship the schema declares        |
-| `nested-mappers.ts` | a `map<Name>Row()` function that reassembles `__`-separated columns into a nested object, per collection that has any                                                                                           |
-| `schema-hash.txt`   | the schema hash, as plain text                                                                                                                                                                                  |
-
-`client.sql` and `server.sql` both open with a comment naming the schema version and the hash they
-were generated from, so the two files a device and the relay load carry their own provenance.
+Each generated module imports the next by a fixed filename, and `hooks.ts` imports
+`relationships.ts` where it exists. Moving one of them out of the directory breaks those imports.
+`--schema-module` overrides the specifier `client.ts` imports the schema by, which is otherwise
+computed as a path from `--out` to `--schema`.
 
 ## Placing and committing the output
 
-`--out` names the directory `weft generate` writes into. Every example writes it to
-`src/generated`, beside the schema; omitting `--out` writes into `weft-generated` in the current
-directory instead.
+Every demo writes into `src/generated`, beside the schema. Commit what the command writes, in the
+same commit as the schema edit that produced it. Each demo's build reads `src/generated` directly,
+so building a page never runs the generator, and a schema edit's effect on generated code shows up
+as an ordinary diff in the change that caused it.
 
-Commit the artifacts, in the same commit as the schema edit that produced them. The todo list demo
-does this. Its build reads `src/generated` directly, so building the page never runs the generator.
-A schema edit's effect on generated code then shows up as an ordinary diff in the review that
-changed the schema. An artifact produced only at build time hides that diff instead.
+`weft generate` derives everything it writes from the schema object. No timestamp and no random
+value enters an artifact, so running the command twice against an unchanged schema writes the same
+bytes both times.
 
 ## Regenerating after a schema edit
 
-Run `weft generate` again after every edit to the schema; nothing rebuilds it automatically. A
-device computes its own schema hash from the schema module it was built with. The relay records
-the hash and version reported by the first device it saw for a given scope, and it advances that
-record only when a later device reports a higher version.
+Run `weft generate` after every edit to the schema. Nothing rebuilds the artifacts on its own. A
+device computes its schema hash from the schema module it was built with, so a stale artifact set
+is a device disagreeing with the schema it ships.
 
-A device whose schema falls behind that record gets a mismatch on its next handshake.
-`WeftClient.syncWith` then returns without pushing or pulling anything, and neither side's data
-changes. [Schema changes](/guides/schema-changes/) covers every handshake outcome and the order in
-which a schema change should reach devices and the relay.
+The command reads `weft.lock.json` from `--out` before writing anything. Where the edit is not
+additive it prints the offending paths and writes no file:
 
-## Calling the generator programmatically
+```sh
+$ weft generate --schema src/schema.ts --out src/generated
 
-The `generate` command calls `generateArtifacts` and `generateServerDdl` from `weftdb/codegen`,
-then writes their return values to the files named above. Both are available directly:
-
-```ts
-import { generateArtifacts, generateServerDdl } from "weftdb/codegen";
-import { schema } from "./src/schema.ts";
-
-const artifacts = generateArtifacts(schema);
-console.log(artifacts.schemaHash); // what schema-hash.txt holds
-console.log(artifacts.clientDdl); // most of what client.sql holds
-console.log(generateServerDdl()); // what server.sql holds; takes no schema argument
+weft generate: schema evolution is not additive; nothing written
+  todos.notes: todos.notes changed merge from lww to diff3 [changed_field_merge]
+  (weft.lock.json records the schema these artifacts were last generated from)
 ```
 
-`generateArtifacts` returns `schemaHash`, `clientDdl`, `databaseDts`, `mutatorsTs`, `bindingsTs`,
-`relationshipsTs`, and `nestedMappersTs`, one string property per artifact in the table above.
-`generateServerDdl` takes no schema, because the table it describes does not depend on one.
+[Changing the schema](/guides/schema-changes/) covers which edits are additive and how a change
+reaches devices and the relay.
 
-## Diffing regenerated output
+## Checking a schema without writing
 
-`weft generate` writes only what it derives from the schema object: no timestamp and no random
-value enters an artifact. (`bindings.ts` contains the text `crypto.randomUUID()`, but that call
-belongs to the mutator function the artifact defines, and runs later, when a row is created; the
-generator itself never calls it.) Running the command twice on an unchanged schema writes the same
-bytes both times, so a diff after regenerating shows only what the schema edit changed.
+`weft doctor` validates a schema and lints it against the lock file, without writing an artifact.
+With no `--schema` it looks for `weft.schema.ts`, `schema.ts`, `weft.schema.json`, and
+`schema.json`, in that order:
+
+```sh
+$ weft doctor --schema src/schema.ts --out src/generated
+
+weft doctor: schema src/schema.ts
+weft doctor: version 1
+weft doctor: hash da8b4c89d463cca58cad237f122138da13ca83d2bec07d3cc1b4a1235abc05aa
+weft doctor: collections 2
+weft doctor: evolution from weft.lock.json is additive
+weft doctor: ok
+```
+
+It exits non-zero on a non-additive change, which is what makes it usable as a build step. Where
+`--out` holds no lock file it says so and checks the schema alone.
+
+## Printing one artifact
+
+Three commands print a single value, to standard output or to `--out`:
+
+- `weft hash --schema src/schema.ts` prints the schema hash.
+- `weft client-ddl --schema src/schema.ts` prints the client DDL, without the provenance comment
+  `weft generate` adds.
+- `weft server-ddl` prints the relay's DDL. It takes no schema, because the relay's tables do not
+  depend on one.
+
+## Calling the generator from a script
+
+The command is a thin wrapper over `generate` from `weftdb/codegen/generate` and
+`generateClientDdl` from `weftdb/codegen`. Both are importable, for a project that writes its
+artifacts from its own build script:
+
+```ts title="scripts/generate.ts"
+import { mkdir, writeFile } from "node:fs/promises";
+import { generateClientDdl } from "weftdb/codegen";
+import { generate } from "weftdb/codegen/generate";
+import { schema } from "../src/schema.ts";
+
+const files = generate(schema, {
+  clientModule: "weftdb/client",
+  queryModule: "weftdb/client/query",
+  runtimeModule: "weftdb/schema",
+  // Relative to the output directory, which is where the generated files sit.
+  schemaModule: "../schema.ts",
+});
+
+await mkdir("src/generated", { recursive: true });
+for (const [name, contents] of Object.entries(files)) {
+  await writeFile(`src/generated/${name}`, contents);
+}
+await writeFile("src/generated/client.sql", generateClientDdl(schema));
+```
+
+`generate` returns the TypeScript files keyed by filename. `client.sql` and `weft.lock.json` are
+the command's own work, so a script that replaces it writes those two itself. The four module
+specifiers are emitted into the generated imports verbatim; the values above are what
+`weft generate` passes.

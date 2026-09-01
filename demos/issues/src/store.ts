@@ -1,67 +1,58 @@
-// What remains of an application's data layer once the library and codegen have written the
-// rest. Rows, decoding, mutators, hooks, reordering and the relationship accessors come from
-// `src/generated`, which `weft generate` writes from the schema. The database, the worker that
-// holds it and the sync session come from `openWeftDatabase`. What is left here is which scope
-// this visitor is on, how a row looks once the client's own knowledge is added to it, and the
-// tracker a first visit arrives at.
+/**
+ * What remains once the library and codegen have written the rest: the
+ * statements the page reads, the writes it makes, and the tracker a first
+ * visit arrives at.
+ *
+ * Row types, decoders, watches, mutators and the relationship lookups come
+ * from `src/generated`, which `weft generate` writes from the schema. The
+ * database, the worker holding it and the sync session come from
+ * `openDemoDatabase`.
+ *
+ * Nothing here holds the database. A component reads it from `WeftProvider`
+ * and passes it in, so no value in this module can be read before something
+ * has subscribed to it.
+ *
+ * A row is mutated by its `RowUid` (§2.6). The `id` each collection declares
+ * is what the joins read, because a relationship reads declared fields and
+ * protocol identity is not one.
+ */
+
+import { openDemoDatabase, seedScopeOnce, type DemoDatabase, type DemoOpenOverrides } from "weftdb-demo-shared/open";
+import { tabIdentity, type KeyValueStorage, type TabIdentity } from "weftdb-demo-shared/identity";
 import {
-  deviceId as toDeviceId,
-  hasConflictMarkers,
+  rankAfterLast,
   rankBetween,
-  rankString,
-  rowId,
-  type DeviceId,
-  type RowId,
-  type TableName,
-} from "weftdb/core";
-import type { SessionStatus, StorageLike, WeftClientMirror } from "weftdb/client";
-import {
-  openDemoDatabase,
-  seedScopeOnce,
-  DemoSync,
-  type DemoDatabase,
-  type DemoOpenOverrides,
-} from "weftdb-demo-shared/open";
-import { tabIdentity, type TabIdentity } from "weftdb-demo-shared/identity";
-import { schema } from "./schema.ts";
+  ranksForAppend,
+  ranksForNarrowedMove,
+  type MoveDirection,
+} from "weftdb-demo-shared/rank";
+import { hasConflictMarkers, type RowUid, type WeftDatabase } from "weftdb/client";
+import type { ExternalStore } from "weftdb/client/query";
 import { DEMO } from "./scope.ts";
 import relayWorkerUrl from "./relay-worker.ts?sharedworker&url";
 import storageWorkerUrl from "./storage-worker.ts?sharedworker&url";
+import { configureClient, type AppSchema } from "./generated/client.ts";
 import {
-  commentsMutators,
-  commentsQuery,
-  commentsTable,
-  decodeComments,
-  decodeIssues,
-  decodeProjects,
-  issuesMutators,
-  issuesQuery,
-  issuesTable,
-  moveIssues,
-  nextIssuesRank,
-  nextProjectsRank,
-  projectsMutators,
-  projectsQuery,
-  projectsTable,
-  type CommentsMutators,
+  watchComments,
+  watchIssues,
+  watchProjects,
   type CommentsRow,
-  type IssuesMutators,
   type IssuesRow,
-  type ProjectsMutators,
   type ProjectsRow,
-} from "./generated/bindings.ts";
-import { mapCommentsRow } from "./generated/nested-mappers.ts";
+} from "./generated/hooks.ts";
+import {
+  createComments,
+  createIssues,
+  createProjects,
+  deleteIssues,
+  deleteProjects,
+  updateIssues,
+  updateProjects,
+} from "./generated/mutators.ts";
 
-export {
-  commentsQuery,
-  issuesQuery,
-  projectsQuery,
-  useComments,
-  useIssues,
-  useIssuesQuery,
-  useProjects,
-} from "./generated/bindings.ts";
-export type { CommentsRow, IssuesRow, ProjectsRow } from "./generated/bindings.ts";
+export type { CommentsRow, IssuesRow, ProjectsRow };
+export type IssueDatabase = WeftDatabase<AppSchema>;
+
 export {
   comments_issueRelation,
   issues_commentsRelation,
@@ -70,8 +61,9 @@ export {
 } from "./generated/relationships.ts";
 
 /**
- * The statuses an issue moves between, in the order the button cycles them. `status` is an
- * `S.enum` in the schema, so the row type is the union and this list has to agree with it.
+ * The statuses an issue moves between, in the order the button cycles them.
+ * `status` is an `S.enum`, so the row type is the union and this list has to
+ * agree with it.
  */
 export type Status = IssuesRow["status"];
 export const STATUSES: readonly [Status, ...Status[]] = ["open", "started", "closed"];
@@ -81,282 +73,275 @@ export function nextStatus(status: Status): Status {
   return STATUSES[(index + 1) % STATUSES.length] ?? STATUSES[0];
 }
 
-// --- rows, plus what only the client knows -------------------------------------------------
+// ===========================================================================
+// Rows, plus what only the client knows
+// ===========================================================================
 
-/** A comment after the generated mapper has folded `author__*` into an object. */
-export interface CommentAuthor {
-  readonly label: string;
-  readonly device: string;
-}
-
-export interface NestedComment {
-  readonly id: string;
-  readonly scope_id: string;
-  readonly created: string;
-  readonly issue_id: string;
-  readonly body: string;
-  readonly rank: string;
-  readonly author: CommentAuthor;
-}
-
-export interface CommentView extends NestedComment {
-  /** Local work the server has not acknowledged. */
+export interface ProjectView extends ProjectsRow {
+  /** Local work no relay has acknowledged, read off `_weft_dirty` (§2.12). */
   readonly dirty: boolean;
 }
 
 export interface IssueView extends IssuesRow {
   readonly dirty: boolean;
+  /** The body holds diff3 markers (§4.10), so two tabs edited one line while apart. */
   readonly conflicted: boolean;
 }
 
-export interface ProjectView extends ProjectsRow {
+export interface CommentView extends CommentsRow {
   readonly dirty: boolean;
 }
 
-export type StoreStatus = SessionStatus;
-
-export interface IssueStoreOptions {
-  readonly identity: TabIdentity;
-  readonly database: DemoDatabase;
+export function projectView(row: ProjectsRow, dirty: ReadonlySet<string>): ProjectView {
+  return { ...row, dirty: dirty.has(String(row.rowUid)) };
 }
 
-export interface WindowLike {
-  readonly sessionStorage: StorageLike;
-  readonly localStorage: StorageLike;
+export function issueView(row: IssuesRow, dirty: ReadonlySet<string>): IssueView {
+  return {
+    ...row,
+    dirty: dirty.has(String(row.rowUid)),
+    conflicted: hasConflictMarkers(row.body),
+  };
 }
 
-export class IssueStore {
+export function commentView(row: CommentsRow, dirty: ReadonlySet<string>): CommentView {
+  return { ...row, dirty: dirty.has(String(row.rowUid)) };
+}
+
+/** Row uids of everything in `rows`, for the `dirty` flags above. */
+export function uidSet(rows: readonly { readonly rowUid: RowUid }[]): ReadonlySet<string> {
+  return new Set(rows.map((row) => String(row.rowUid)));
+}
+
+// ===========================================================================
+// Opening
+// ===========================================================================
+
+export interface WindowStorages {
+  readonly sessionStorage: KeyValueStorage;
+  readonly localStorage: KeyValueStorage;
+}
+
+export interface IssueApp {
   readonly identity: TabIdentity;
-  readonly database: DemoDatabase;
-  /**
-   * What the React hooks read from and what the mutators write through, the mirror of the client
-   * that the storage worker holds. It is a `WeftSource`, so both `use<Collection>` and
-   * `use<Collection>Query` work over it, because a real SQLite sits on the other side of the port
-   * for a compiled statement to run against.
-   */
-  readonly source: WeftClientMirror;
-  /** This tab as the relay knows it, minted by `openWeftDatabase` under this tab's namespace. */
-  readonly deviceId: DeviceId;
-  readonly projects: ProjectsMutators;
-  readonly issues: IssuesMutators;
-  readonly comments: CommentsMutators;
-  /** The status pills, the online toggle, and the methods the header's buttons call. */
-  readonly connection: DemoSync;
+  readonly database: DemoDatabase<AppSchema>;
+  readonly db: IssueDatabase;
+}
 
-  constructor(options: IssueStoreOptions) {
-    this.identity = options.identity;
-    this.database = options.database;
-    this.source = options.database.weft.source;
-    this.deviceId = toDeviceId(this.source.deviceId);
-    this.connection = new DemoSync(options.database);
-    // The worker's echo wakes the subscriptions when the change arrives, so a `notify` callback
-    // fired when the mutator returns would wake them before there was anything new to read.
-    this.projects = projectsMutators(this.source);
-    this.issues = issuesMutators(this.source);
-    this.comments = commentsMutators(this.source);
-  }
+/**
+ * Opens this tab's database.
+ *
+ * The scope comes from local storage, so every tab of this browser opens the
+ * same tracker while another visitor opens their own. The namespace comes from
+ * session storage, so each tab is a database of its own, which makes a second
+ * tab a second device instead of a second view.
+ */
+export async function openIssueApp(window: WindowStorages, overrides?: DemoOpenOverrides): Promise<IssueApp> {
+  const identity = await tabIdentity(window.sessionStorage, window.localStorage, { demo: DEMO });
+  const database = await openDemoDatabase<AppSchema>({
+    configure: configureClient,
+    identity,
+    storageWorker: storageWorkerUrl,
+    relayWorker: relayWorkerUrl,
+    ...(overrides === undefined ? {} : { overrides }),
+  });
+  return { identity, database, db: database.db };
+}
 
-  /**
-   * Opens this tab's database and seeds it on a first visit.
-   *
-   * The scope comes from local storage, so every tab of this browser opens the same tracker while
-   * another visitor opens their own. The namespace comes from session storage, so each tab gets a
-   * database of its own, with its own client in the storage worker, its own file and its own
-   * device id. A second tab is therefore a second device, not a second view onto the first.
-   */
-  static async open(window: WindowLike, overrides?: DemoOpenOverrides): Promise<IssueStore> {
-    const identity = await tabIdentity(window.sessionStorage, window.localStorage, { demo: DEMO });
-    const database = await openDemoDatabase({
-      schema,
-      scopeId: identity.scopeId,
-      namespace: `weftdb-demo/${DEMO}/${identity.deviceId}`,
-      worker: storageWorkerUrl,
-      relayWorker: relayWorkerUrl,
-      ...(overrides === undefined ? {} : { overrides }),
-    });
-    const store = new IssueStore({ identity, database });
-    void store.seed(window.localStorage);
-    return store;
-  }
+// ===========================================================================
+// Statements
+// ===========================================================================
 
-  /** Writes the starting rows, once per visitor scope. */
-  async seed(local: StorageLike): Promise<void> {
-    await seedScopeOnce({
-      storage: local,
-      key: `weftdb-demo/${DEMO}/${this.identity.scopeId}/seeded`,
-      database: this.database,
-      count: () => this.projectRows().length + this.issueRows().length,
-      write: () => this.#writeSeed(),
-    });
-  }
+export function projectsStore(db: IssueDatabase): ExternalStore<readonly ProjectsRow[]> {
+  return watchProjects(db.query, (statement) => statement.orderBy("rank"));
+}
 
-  async #writeSeed(): Promise<void> {
-    let projectRank: string | null = null;
-    // `rank` orders the whole `issues` collection, so the chain has to run across the whole seed.
-    // Restarting it per project would give every project's first issue the same rank, and the
-    // unfiltered list would then interleave them.
-    let issueRank: string | null = null;
-    for (const project of SEED) {
-      const projectId = newProjectId();
-      projectRank = rankBetween(projectRank === null ? null : rankString(projectRank), null, this.deviceId);
-      await this.projects.create(projectId, { name: project.name, rank: projectRank });
+/**
+ * Every issue, in rank order. `rank` orders the whole collection, so the rail
+ * and the status filter narrow this list in the page rather than in a
+ * statement per project, and one ordering serves both.
+ */
+export function issuesStore(db: IssueDatabase): ExternalStore<readonly IssuesRow[]> {
+  return watchIssues(db.query, (statement) => statement.orderBy("rank"));
+}
 
-      for (const issue of project.issues) {
-        const issueId = newIssueId();
-        issueRank = rankBetween(issueRank === null ? null : rankString(issueRank), null, this.deviceId);
-        await this.issues.create(issueId, {
-          project_id: projectId,
-          title: issue.title,
-          body: issue.body,
-          status: issue.status,
-          rank: issueRank,
-        });
-        // Ranked in the order they are written, so the thread reads the way the seed reads. The
-        // chain is per issue, which is the scope the thread is filtered to.
-        let commentRank: string | null = null;
-        for (const comment of issue.comments ?? []) {
-          commentRank = rankBetween(commentRank === null ? null : rankString(commentRank), null, this.deviceId);
-          await this.comments.create(newCommentId(), {
-            issue_id: issueId,
-            body: comment.body,
-            rank: commentRank,
-            author__label: comment.label,
-            author__device: comment.device,
-          });
-        }
-      }
+/** One issue's thread, narrowed in SQL so only that thread crosses the port. */
+export function commentsStore(db: IssueDatabase, issueId: string): ExternalStore<readonly CommentsRow[]> {
+  return watchComments(db.query, (statement) => statement.where("issue_id", "=", issueId).orderBy("rank"));
+}
+
+export function dirtyProjectsStore(db: IssueDatabase): ExternalStore<readonly ProjectsRow[]> {
+  return watchProjects(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+}
+
+export function dirtyIssuesStore(db: IssueDatabase): ExternalStore<readonly IssuesRow[]> {
+  return watchIssues(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+}
+
+export function dirtyCommentsStore(db: IssueDatabase): ExternalStore<readonly CommentsRow[]> {
+  return watchComments(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+}
+
+// ===========================================================================
+// Writes
+// ===========================================================================
+
+export function newId(prefix: string): string {
+  return `${prefix}-${crypto.randomUUID()}`;
+}
+
+/**
+ * A project after every project already in the rail, with whatever respacing
+ * its key needed written beside it.
+ *
+ * §7.13 makes the two one transaction, so no other device reads a rail where
+ * some of the respacing has landed and some has not.
+ */
+export async function addProject(
+  db: IssueDatabase,
+  identity: TabIdentity,
+  name: string,
+  after: readonly ProjectsRow[],
+): Promise<void> {
+  const placement = ranksForAppend(after, identity.deviceId);
+  await db.transact(async (tx) => {
+    await createProjects(tx, { id: newId("project"), name, rank: placement.rank });
+    for (const change of placement.changes) {
+      const row = after[change.at];
+      if (row !== undefined) await updateProjects(tx, row.rowUid, { rank: change.rank });
     }
-  }
-
-  start(): () => void {
-    return () => undefined;
-  }
-
-  /** Adds what only the client knows to a decoded project. */
-  projectView(row: ProjectsRow): ProjectView {
-    return { ...row, dirty: this.#dirty(projectsTable, row.id) };
-  }
-
-  issueView(row: IssuesRow): IssueView {
-    return {
-      ...row,
-      dirty: this.#dirty(issuesTable, row.id),
-      conflicted: hasConflictMarkers(row.body),
-    };
-  }
-
-  /**
-   * A comment as the page renders it. `mapCommentsRow` comes from `weft generate` and folds the
-   * flat `author__label` and `author__device` columns into `author`, so the page reads
-   * `comment.author.label` instead of the column names the field store uses.
-   */
-  commentView(row: CommentsRow): CommentView {
-    const nested = mapCommentsRow(row) as unknown as NestedComment;
-    return { ...nested, dirty: this.#dirty(commentsTable, row.id) };
-  }
-
-  /** The projects outside a render, in rank order, for the handlers that mint a new rank. */
-  projectRows(): readonly ProjectsRow[] {
-    return this.source.engine
-      .getSnapshot(projectsQuery("rank"), this.source.rows.values())
-      .rows.map((row) => decodeProjects(row));
-  }
-
-  /** Every issue outside a render, in rank order. */
-  issueRows(): readonly IssuesRow[] {
-    return this.source.engine
-      .getSnapshot(issuesQuery("rank"), this.source.rows.values())
-      .rows.map((row) => decodeIssues(row));
-  }
-
-  /** One issue's comments outside a render, in the order the thread reads. */
-  commentRows(issueId: string): readonly CommentsRow[] {
-    return this.source.engine
-      .getSnapshot(commentsQuery("rank"), this.source.rows.values())
-      .rows.map((row) => decodeComments(row))
-      .filter((row) => row.issue_id === issueId);
-  }
-
-  status(): StoreStatus {
-    return this.connection.status();
-  }
-
-  subscribeStatus(listener: () => void): () => void {
-    return this.connection.subscribe(listener);
-  }
-
-  get online(): boolean {
-    return this.connection.online;
-  }
-
-  setOnline(online: boolean): void {
-    this.connection.setOnline(online);
-  }
-
-  /** A rank that puts a new project at the end of the rail. */
-  nextProjectRank(): string {
-    return nextProjectsRank(this.projectRows(), this.deviceId);
-  }
-
-  /**
-   * A rank that puts a new issue after every issue there is, so it lands last in its own project
-   * and last in the unfiltered list too.
-   *
-   * `rank` orders the whole collection. Minting from one project's slice would give the first
-   * issue of every project the same rank, and the unfiltered list would then fall back to
-   * comparing row ids instead.
-   */
-  nextIssueRank(): string {
-    return nextIssuesRank(this.issueRows(), this.deviceId);
-  }
-
-  /** A rank that puts a new comment at the end of its issue's thread. */
-  nextCommentRank(issueId: string): string {
-    const last = this.commentRows(issueId).at(-1);
-    return rankBetween(last === undefined ? null : rankString(last.rank), null, this.deviceId);
-  }
-
-  /**
-   * Moves an issue one place within the list it is being shown in.
-   *
-   * The caller passes the rows instead of this method reading them back, because the list on
-   * screen is what the arrows move within. It has been narrowed by the rail's project and by the
-   * status filter, and a move computed against every issue in the scope would land the row between
-   * two the person cannot see. Reordering writes one field, the row's new rank, so two devices
-   * reordering at once do not undo each other.
-   */
-  async moveIssue(rows: readonly IssuesRow[], index: number, direction: "up" | "down"): Promise<void> {
-    await moveIssues(this.issues, rows, index, direction, this.deviceId);
-  }
-
-  async discardQuarantine(): Promise<void> {
-    await this.connection.discardQuarantine();
-  }
-
-  async sync(): Promise<void> {
-    await this.connection.sync();
-  }
-
-  async dispose(): Promise<void> {
-    await this.database.dispose();
-  }
-
-  #dirty(table: TableName, id: string): boolean {
-    return this.source.isRowDirty(table, rowId(id));
-  }
+  });
 }
 
-export function newProjectId(): RowId {
-  return rowId(`project-${crypto.randomUUID()}`);
+export interface NewIssue {
+  readonly projectId: string;
+  readonly title: string;
+  readonly body?: string;
+  readonly status?: Status;
 }
 
-export function newIssueId(): RowId {
-  return rowId(`issue-${crypto.randomUUID()}`);
+/**
+ * `after` is every issue, not the slice on screen. `rank` orders the whole
+ * collection, so minting from one project's slice would give the first issue
+ * of every project the same key, and the unfiltered list would interleave them.
+ * It is also the list a respacing is spread over, for the same reason.
+ */
+export async function addIssue(
+  db: IssueDatabase,
+  identity: TabIdentity,
+  issue: NewIssue,
+  after: readonly IssuesRow[],
+): Promise<void> {
+  const placement = ranksForAppend(after, identity.deviceId);
+  await db.transact(async (tx) => {
+    await createIssues(tx, {
+      id: newId("issue"),
+      project_id: issue.projectId,
+      title: issue.title,
+      body: issue.body ?? "",
+      status: issue.status ?? "open",
+      rank: placement.rank,
+    });
+    for (const change of placement.changes) {
+      const row = after[change.at];
+      if (row !== undefined) await updateIssues(tx, row.rowUid, { rank: change.rank });
+    }
+  });
 }
 
-export function newCommentId(): RowId {
-  return rowId(`comment-${crypto.randomUUID()}`);
+/**
+ * A comment at the end of its thread.
+ *
+ * `comments` is append-class (§4.4), so a comment's key is the one it was
+ * written with for ever and no respacing can reach it. Nothing here checks the
+ * length, because a thread would have to reach about sixteen hundred comments
+ * for the keys to grow past the limit, and there would be nothing to do about
+ * it then.
+ */
+export async function addComment(
+  db: IssueDatabase,
+  identity: TabIdentity,
+  issueId: string,
+  body: string,
+  thread: readonly CommentsRow[],
+): Promise<void> {
+  const trimmed = body.trim();
+  if (trimmed === "") return;
+  await createComments(db, {
+    id: newId("comment"),
+    issue_id: issueId,
+    body: trimmed,
+    rank: rankAfterLast(thread, identity.deviceId),
+    created: Date.now(),
+    author_label: identity.label,
+    author_device: identity.deviceId,
+  });
 }
+
+export async function renameProject(db: IssueDatabase, rowUid: RowUid, name: string): Promise<void> {
+  await updateProjects(db, rowUid, { name });
+}
+
+export async function setIssueTitle(db: IssueDatabase, rowUid: RowUid, title: string): Promise<void> {
+  await updateIssues(db, rowUid, { title });
+}
+
+export async function setIssueBody(db: IssueDatabase, rowUid: RowUid, body: string): Promise<void> {
+  await updateIssues(db, rowUid, { body });
+}
+
+export async function setIssueStatus(db: IssueDatabase, rowUid: RowUid, status: Status): Promise<void> {
+  await updateIssues(db, rowUid, { status });
+}
+
+/**
+ * §4.11 / §4.12. A pure last-writer-wins write to the row's liveness register,
+ * with no expected register and no precondition. The issues that named this
+ * project keep their `project_id`, because the protocol has no cascade and a
+ * join that resolves to nothing renders as an unknown project.
+ */
+export async function removeProject(db: IssueDatabase, rowUid: RowUid): Promise<void> {
+  await deleteProjects(db, rowUid);
+}
+
+export async function removeIssue(db: IssueDatabase, rowUid: RowUid): Promise<void> {
+  await deleteIssues(db, rowUid);
+}
+
+/**
+ * Moves an issue one place within the list it is shown in.
+ *
+ * `shown` has been narrowed by the rail's project and by the status filter, and
+ * it says which issue the row passes, because a move computed against every
+ * issue in the scope would put the row between two the person cannot see.
+ *
+ * `all` is every issue. It bounds the new key against the issues the filter
+ * hid, and it is what a respacing of long keys is spread over. Respacing the
+ * rows on screen alone would hold their order and the order of the issues
+ * filtered out of them, and let the two interleave differently, on as many rows
+ * as the run is wide.
+ */
+export async function moveIssue(
+  db: IssueDatabase,
+  identity: TabIdentity,
+  all: readonly IssuesRow[],
+  shown: readonly IssuesRow[],
+  index: number,
+  direction: MoveDirection,
+): Promise<void> {
+  const changes = ranksForNarrowedMove(all, shown, index, direction, identity.deviceId);
+  if (changes.length === 0) return;
+  await db.transact(async (tx) => {
+    for (const change of changes) {
+      const row = all[change.at];
+      if (row !== undefined) await updateIssues(tx, row.rowUid, { rank: change.rank });
+    }
+  });
+}
+
+// ===========================================================================
+// The tracker a first visit arrives at
+// ===========================================================================
 
 interface SeedComment {
   readonly body: string;
@@ -377,8 +362,9 @@ interface SeedProject {
 }
 
 /**
- * What a first visit opens on. Two projects, issues across all three statuses, and one thread, so
- * every join on the page has something to resolve before anyone has typed anything.
+ * What a first visit opens on. Two projects, issues across all three statuses,
+ * and one thread, so every join on the page resolves to something before
+ * anyone has typed anything.
  */
 const SEED: readonly SeedProject[] = [
   {
@@ -441,3 +427,64 @@ const SEED: readonly SeedProject[] = [
     ],
   },
 ];
+
+/**
+ * Writes the starting rows once per visitor scope, through the same mutators
+ * the page uses.
+ *
+ * Every rank is chained from the one before instead of read back, because
+ * React re-renders no subscription between two awaits inside this loop. The
+ * issue chain runs across the whole seed, because `rank` orders the whole
+ * collection; restarting it per project would give every project's first issue
+ * the same key.
+ */
+export function seedTracker(app: IssueApp, storage: KeyValueStorage, count: () => number): Promise<void> {
+  const device = app.identity.deviceId;
+  const next = (previous: string | null): string => rankBetween(previous, null, device);
+
+  return seedScopeOnce({
+    storage,
+    key: `weftdb-demo/${DEMO}/${String(app.identity.scopeId)}/seeded`,
+    database: app.database,
+    count,
+    write: async () => {
+      let projectRank: string | null = null;
+      let issueRank: string | null = null;
+      for (const project of SEED) {
+        const projectId = newId("project");
+        projectRank = next(projectRank);
+        await createProjects(app.db, { id: projectId, name: project.name, rank: projectRank });
+
+        for (const issue of project.issues) {
+          const issueId = newId("issue");
+          issueRank = next(issueRank);
+          await createIssues(app.db, {
+            id: issueId,
+            project_id: projectId,
+            title: issue.title,
+            body: issue.body,
+            status: issue.status,
+            rank: issueRank,
+          });
+
+          // Ranked in the order they are written, so the thread reads the way
+          // the seed reads. The chain is per issue, which is what a thread is
+          // narrowed to.
+          let commentRank: string | null = null;
+          for (const comment of issue.comments ?? []) {
+            commentRank = next(commentRank);
+            await createComments(app.db, {
+              id: newId("comment"),
+              issue_id: issueId,
+              body: comment.body,
+              rank: commentRank,
+              created: Date.now(),
+              author_label: comment.label,
+              author_device: comment.device,
+            });
+          }
+        }
+      }
+    },
+  });
+}

@@ -20,5 +20,5 @@ export async function runDemoDev(options: DemoDevOptions): Promise<void> {
 
   await page.listen();
   page.printUrls();
-  process.stdout.write(`\n${options.name}: open the printed URL in two tabs — each one is a device.\n\n`);
+  process.stdout.write(`\n${options.name}: open the printed URL in two tabs, because each one is a device.\n\n`);
 }

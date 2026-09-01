@@ -1,156 +1,186 @@
 ---
 title: Handling conflicts
-description: The rejection taxonomy, quarantine, and the questions an interface must ask when a write cannot be applied.
+description: Refusals thrown at the call, following one write to its outcome, reading quarantine, and the decision an entry needs.
 sidebar:
   order: 10
 ---
 
-A push can fail one transaction at a time, without the sync call itself throwing. The relay
-accepts what it can and returns a rejection for the first transaction it cannot apply, together
-with acknowledgements for whatever transactions succeeded before it. [Writing
-data](/guides/writing-data/) covers how a write reaches the outbox.
+A local write is durable and visible when its promise resolves, and its outcome at the relay
+arrives later. Most writes the relay will not take are repaired and resent without an application
+seeing them. What survives that lands in quarantine, kept with the reason it was set aside and
+waiting on a person.
 
-## Rejecting a write
+## Refusing a write outright
 
-A rejection names its reason, carried on the operation the relay would not apply. Some reasons are
-retried automatically. Every other rejection, and a retry that does not converge, moves the
-operation into quarantine instead: dirty work the relay would not accept, kept aside for a person
-to act on rather than dropped or retried without asking:
+A mutation that produces no durable intent throws `MutationError` instead of returning. The
+`refusal` property names which case it was:
 
-| Reason                   | The relay produces it when                                                                           | Automatic retry                                          |
-| ------------------------ | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `clock_skew`             | An operation's clock reading is more than 5 minutes ahead of the relay's own clock                   | Restamped against the relay's clock, up to 3 times       |
-| `merge_required`         | A [`diff3`](/concepts/merge-model/) field's write no longer matches the value the relay holds        | Rebased against the relay's current value, up to 3 times |
-| `row_absent`             | A delete, restore, or set operation targets a row the relay has no record of                         | None                                                     |
-| `row_exists`             | A create or append operation targets a row id the relay already holds                                | None                                                     |
-| `scope_mismatch`         | An operation's [scope](/concepts/scopes/) does not match the scope the push was sent under           | None                                                     |
-| `base_field_violation`   | A set operation targets `id`, `scope_id`, or `created` on a row the relay already holds              | None                                                     |
-| `append_class_violation` | An operation other than the row's opening transaction targets an append-only row                     | None                                                     |
-| `rebase_exhausted`       | A `diff3` rebase found nothing local to rebase against, or `merge_required` recurred past 3 attempts | None                                                     |
-| `malformed_op`           | An operation's clock reading is not a stamp this protocol writes                                     | None                                                     |
-| `schema_mismatch`        | The device's schema does not match the one the relay has accepted for the scope                      | Sync stops before any operation is pushed                |
+| `refusal.kind`        | Meaning                                                                    |
+| --------------------- | -------------------------------------------------------------------------- |
+| `schema_violation`    | A write against an event log, an `immutable` field, or an undeclared field |
+| `resync_required`     | This device's cursor is below the relay's tombstone floor                  |
+| `not_authorable`      | The core neither authored nor accepted the mutation                        |
+| `transaction_open`    | `transact` called while this database already has one open                 |
+| `transaction_expired` | A client transaction ran past `maxDurationMs`                              |
 
-`schema_mismatch` is decided during the handshake that opens a sync, before anything is pushed. It
-stops the sync outright, so it never reaches quarantine.
-
-A `merge_required` rejection that survives 3 rebase attempts, and a rebase that finds no local
-base to work from, both reach quarantine recorded as `rebase_exhausted`. `merge_required` itself
-is never the reason a device records there.
-
-`row_absent` and `row_exists` both mean a device's view of whether a row exists has diverged from
-the relay's. Each can arise two ways: as a rejection returned by the relay on push, or as
-something a device notices on its own while applying a pull or a snapshot. In the second case, the
-device finds a row missing from what the relay sent, or reported as deleted by the relay, while it
-still holds unsent edits to that row. It quarantines that row's outbox entries the same way a
-rejection would.
-
-## Reading quarantine
-
-`WeftClient.listQuarantine()` returns every quarantined operation, each carrying the reason it was
-set aside for, the table and row it targets, and the value the relay held if the rejection
-reported one.
-
-A row counts as dirty if it has an unsent operation in the outbox, an entry in quarantine, or
-both. `WeftClient.isRowDirty(tableName, rowId)` answers that question directly, and the generated
-row type exposes the same answer as `_weft_dirty`, so a list of rows can mark each one without a
-lookup per render:
+`schema_violation` is decided locally, before anything reaches the relay, because the relay never
+sees the declaration. `detail` carries the collection and field it refers to:
 
 ```ts
-import { rowId, tableName } from "weftdb/core";
+import { MutationError } from "weftdb/client";
+import { updateTodos } from "./generated/mutators.ts";
 
-const dirty = client.isRowDirty(tableName("tasks"), rowId("task-1"));
-const reasons = client.listQuarantine().map((op) => op.reason);
-```
-
-Once whatever caused a rejection is believed fixed, `WeftClient.retryQuarantinedTxn(txnId)`
-returns that transaction's operations to the outbox for the next sync to try again, and resolves
-once the move has been stored. A field the device has written again since the rejection keeps the
-later value, and the retried write for it is dropped. The outbox holds one write per field, and a
-row shows the value that write carries. Nothing in quarantine retries on its own.
-
-A write reaches only the row it was made to. Deleting a row and purging its tombstone frees the id,
-and a later `create` under it makes a different row. The call resolves with the operations it did
-not send and leaves them in quarantine. Ask the person about those again rather than reporting the
-repair as complete.
-
-```ts
-const undeliverable = await client.retryQuarantinedTxn(txnId("edit-task-1"));
-```
-
-## Deciding a deleted row
-
-The clearest case a person has to resolve is a `row_exists` rejection caused by a pull: a row was
-deleted on another device while this one held unsent edits to it. A strict delete-wins rule would
-drop those edits without asking, which on a device that opens rarely can mean months of unsynced
-work disappearing the moment it reconnects. weftdb moves those edits to quarantine rather than
-dropping them, and takes the deletion locally: the row is tombstoned and stops appearing in
-queries, because the scope says it is gone and a row left visible would be visible on this device
-alone. The edits remain in quarantine for the interface to act on. The question to ask is direct:
-this entry was deleted on another device, and unsent edits to it are still here; keep them, or
-take the deletion?
-
-Keeping the edits calls `WeftClient.restore()`, which stamps a fresh `restore` operation with the
-device's current [clock](/concepts/clocks/) reading. That reading is later than the deletion's,
-because the device folded the deletion's clock reading into its own clock on the pull that
-quarantined the row. A later reading wins a row's [delete-or-live
-state](/concepts/row-lifecycle/) on the relay. Taking the deletion calls
-`WeftClient.discardQuarantinedTxn()` for each quarantined transaction against the row, which drops
-the outbox entries and requires a snapshot on the next sync, where the row will be absent:
-
-```ts title="src/resolve-deletion.ts"
-import { fieldName, rowId, tableName } from "weftdb/core";
-import type { WeftClient } from "weftdb/client";
-
-// keepEdits is the answer to the question the interface asked the person.
-async function resolveDeletedWhileEditing(client: WeftClient, keepEdits: boolean): Promise<void> {
-  const task = tableName("tasks");
-  const id = rowId("task-1");
-  if (keepEdits) {
-    await client.restore(task, id, {
-      [fieldName("title")]: "Write the quick start",
-      [fieldName("notes")]: "",
-      [fieldName("rank")]: "a0",
-    });
-    return;
-  }
-  for (const op of client.listQuarantine()) {
-    if (op.rowId === id) await client.discardQuarantinedTxn(op.txnId);
+try {
+  await updateTodos(db, rowUid, { title: "Write the quick start" });
+} catch (error) {
+  if (error instanceof MutationError && error.refusal.kind === "schema_violation") {
+    report(error.refusal.detail);
   }
 }
 ```
 
-## Rendering merge markers
+A write that is accepted but not yet authored is not a refusal. Authoring pauses while a device is
+learning its epoch, repairing its clock, or migrating its writer, and a write made then is held:
+durable, visible, and counted in `pendingIntentCount`.
 
-A `diff3` field's `merge_required` rejection resolves through the automatic rebase described
-above: the device merges its edit with the value the relay held and resends it. Edits to different
-lines merge cleanly, and reach the relay with nothing for an interface to show. Edits that touched
-the same lines merge into marker syntax inside the text itself: `<<<<<<< WEFT_LOCAL`, a
-`=======` separator, and `>>>>>>> WEFT_REMOTE` around the two versions. There is no stored record
-of which rows are in that state. `hasConflictMarkers(value)` finds one by scanning a field's
-current value. A device checks for markers when it opens a row rather than reading them from a
-table of pending conflicts, because the text is already the one place the conflict is recorded.
+## Following one write
 
-An interface showing a marked field should display the text as it stands, both halves of the
-marker included, rather than hiding one side or resolving it automatically. A person resolves a
-marker by editing it out of the text, the same way as any other change to the field, and there is
-nothing left to update once the markers are gone:
+Every mutator hands back a handle. `statusOf(handle)` reads the write's current state, and
+`observeIntent(handle, listener)` fires on every transition:
 
-```ts
-import { fieldName, hasConflictMarkers, rowId, tableName } from "weftdb/core";
+| `IntentStatus.kind`   | The write is                                                          |
+| --------------------- | --------------------------------------------------------------------- |
+| `held`                | accepted and visible, with no protocol attempt for it yet             |
+| `pending`             | authored, awaiting the relay's answer                                 |
+| `repairing`           | rebased or re-stamped after a retryable answer                        |
+| `classifying`         | being placed after a writer change, rather than resent                |
+| `awaiting_visibility` | decided, with the outcome not yet reconciled into the columns         |
+| `settled`             | decided and reconciled                                                |
+| `quarantined`         | set aside, carrying the entry that describes it                       |
+| `unknown`             | not retained, because receipts are bounded metadata and are collected |
 
-const row = client.getRow(tableName("tasks"), rowId("task-1"));
-const notes = row?.fields.get(fieldName("notes"));
-const conflicted = typeof notes === "string" && hasConflictMarkers(notes);
+`unknown` is what an old handle answers once its receipt has been collected, and it is not a
+failure. A view that renders "saved" from a settled outcome is reporting a receipt rather than the
+current value of the row.
+
+## Repairing a write automatically
+
+A `diff3` write the relay answers with a newer value is rebased: the device merges its edit against
+what the relay now holds and resends. A stamp the relay reads as too far ahead of its own clock is
+re-stamped and resent. Both count against a durable budget, and `repairing` carries
+`rebaseAttempts`, `skewAttempts`, and the `retryLimit` those are measured against.
+
+The limit defaults to 5 and is set with `clientRetryLimit` on `buildSchemaDescriptor`. Exhausting
+it aborts the write into quarantine as `retry_exhausted`, so a rising attempt count is the warning
+that an edit is about to need a person.
+
+The abort waits where a later unsettled write of this device edited the same field and named this
+write's value as the one it started from. Such a write stays `repairing` past its budget until the
+one that names it settles. [The sync protocol](/concepts/sync-protocol/) covers the reference and
+why nothing can be withdrawn while it stands.
+
+## Reading quarantine
+
+`db.quarantine` is the conflict inbox. `count()` reads off the status, so a badge costs nothing.
+`list()` builds the entries, and `subscribe(listener)` fires when the set gains or loses one.
+
+```tsx title="src/quarantine.tsx"
+import { useEffect, useState, type ReactNode } from "react";
+import { useWeftDatabase, useWeftStatus } from "weftdb-react";
+import type { QuarantineEntry } from "weftdb/client";
+import type { AppSchema } from "./generated/client.ts";
+
+export function Quarantine(): ReactNode {
+  const db = useWeftDatabase<AppSchema>();
+  const { quarantinedCount } = useWeftStatus();
+  const [entries, setEntries] = useState<readonly QuarantineEntry[]>([]);
+
+  useEffect(() => {
+    const subscription = db.quarantine.subscribe(setEntries);
+    void db.quarantine.list().then(setEntries);
+    return () => subscription.unsubscribe();
+  }, [db]);
+
+  if (quarantinedCount === 0) return null;
+  return (
+    <ul>
+      {entries.map((entry) => (
+        <li key={entry.id}>
+          <code>{entry.intent.reason}</code>
+          {entry.recoverable ? (
+            <button onClick={() => void db.quarantine.recover(entry.id)}>Try it again</button>
+          ) : null}
+          <button onClick={() => void db.quarantine.discard(entry.id)}>Discard it</button>
+        </li>
+      ))}
+    </ul>
+  );
+}
 ```
 
-## Handling clock skew
+`entry.intent.reason` says why the write was set aside.
 
-A `clock_skew` rejection means an operation's clock reading is more than 5 minutes ahead of the
-relay's own clock. That gap is a property of the device's system clock. A device retries
-automatically, re-stamping the operation against the relay's clock up to 3 times, so a brief,
-small skew resolves before it reaches an interface at all.
+| Reason              | What happened                                              |
+| ------------------- | ---------------------------------------------------------- |
+| `missing_row`       | The row the write edits is not on this device              |
+| `inbox`             | The device changed writer while the write was unresolved   |
+| `retry_exhausted`   | Rebasing or re-stamping ran out of budget                  |
+| `lineage_uncertain` | The device cannot prove which writer the write belonged to |
+| `writer_diverged`   | Two copies of this database wrote under one writer         |
+| `other`             | Anything else the protocol set aside                       |
 
-A `clock_skew` entry that still reaches quarantine means those 3 retries did not converge, which
-means the device's clock is not close to correct. There is nothing for the application to correct
-in software: the interface can report which rows are affected and tell the person to check the
-device's system clock, then call `retryQuarantinedTxn` once it is.
+`entry.ops` carries each operation twice over: `localValue` is what the person wrote, decoded
+through the field's codec, and `authoritativeField` and `authoritativeRow` are what this device
+last admitted the relay holds. Either authoritative value may be null, for a field the row never
+carried or a row that has since left the device, and those two render differently.
+
+## Deciding what to do with an entry
+
+`recover(id)` resubmits the work as a new transaction with fresh clock readings, and for a create a
+fresh row uid. `discard(id)` abandons it. `resolve(id, decision)` is the same call under one name.
+Both are idempotent, and an id that has left the inbox is a no-op.
+
+Offer `recover` only where `entry.recoverable` is true. It is false for `writer_diverged` and
+`other`, and false where a write targets a row this device does not hold, and the call is refused
+rather than silently doing nothing.
+
+`entry.undecidable` marks an entry the protocol cannot settle on its own.
+`entry.risk.recoverRisk` and `entry.risk.discardRisk` are that entry's two costs in the language a
+person can read, and the surface reports both without recommending one. Show them together with
+both buttons, and let the person choose.
+
+:::caution
+There is no resolve-everything call and no policy parameter.
+[Writers and recovery](/concepts/writers-and-recovery/) covers why one rule cannot be right for a
+set of entries.
+:::
+
+## Showing a conflict marker
+
+Two devices editing different lines of a `diff3` field merge cleanly and reach the relay with
+nothing for an interface to show, as long as neither changed how many lines the field holds. Two
+editing the same line, and a version whose line count differs from the ancestor's, merge into marker
+syntax inside the text: `<<<<<<< WEFT_LOCAL`, a `=======` separator, and `>>>>>>> WEFT_REMOTE`
+around the two versions.
+
+Nothing else records that a row is in that state, so `hasConflictMarkers(value)` finds one by
+reading the field's current value. Show the text as it stands, both halves included. A person
+resolves it by editing the markers out, which is an ordinary write to the field, and there is
+nothing left to update once they are gone. [Using React](/guides/react/) covers editing such a
+field without moving text under the caret.
+
+## Handling a status that needs a person
+
+Three fields of `SyncStatus` are durable, survive a restart, and cannot be cleared by waiting
+alone. `health()` reports them together as `attention`, with the reasons that applied:
+
+- `quarantinedCount` above zero means the inbox above has work in it.
+- `resyncRequired` means this device's cursor fell below the tombstone floor. The sync loop
+  requests a snapshot on its own; mutations throw `resync_required` until it lands.
+- `blockedClock` means every stamp this device would author is one the relay would reject, so
+  authoring is suppressed. It clears itself once relay time moves past the device's own.
+
+`schemaRefusal` is the fourth thing to render. It names why the relay refused this build's schema,
+and [Changing the schema](/guides/schema-changes/) covers each value. A refused device pushes
+nothing and goes on accepting writes, so an interface that does not show it looks like an
+application whose edits quietly stopped syncing.

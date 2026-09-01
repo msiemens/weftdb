@@ -1,332 +1,329 @@
-// The issues demo, driven through its own controls. What this covers that `demo.test.ts` does
-// not is the part of the schema the todo list has no use for: relationships resolved against
-// rows the client already holds, an append-only collection, a nested mapper, a status the list is
-// narrowed by in SQL, and the seed a first visit opens on.
-import assert from "node:assert/strict";
-import { beforeAll, test } from "vitest";
-import { JSDOM } from "jsdom";
-import { createElement, type ReactNode } from "react";
-import { rowId } from "weftdb/core";
-import { schema } from "weftdb-demo-issues/schema";
-import { DEMO } from "weftdb-demo-issues/scope";
-import { commentsTable } from "weftdb-demo-issues/bindings";
-import { IssueStore } from "weftdb-demo-issues";
-import { DemoBrowser, drain, type TabOptions } from "./demo-fixtures.ts";
-
-function browser(): DemoBrowser {
-  return new DemoBrowser({ schema, demo: DEMO });
-}
-
 /**
- * Opens a tab. Local storage is shared between the tabs of one browser and session storage is not,
- * which is what makes each tab a device of its own under one visitor's scope, and, through the
- * namespace derived from it, a database of its own.
+ * The issues demo: three collections, three relationships, two devices.
+ *
+ * What the relationships resolve against is rows this device already holds
+ * (§1.2 keeps the relay blind to them), so these assert that a join answers
+ * from a synced set rather than that the relay performed one.
  */
-async function openTab(browser: DemoBrowser, name: string, options: TabOptions = {}): Promise<IssueStore> {
-  const { identity, database } = await browser.tab(name, options);
-  const store = new IssueStore({ identity, database });
-  await store.seed(browser.local);
-  await settle(store);
-  return store;
+
+import { afterEach, expect, test } from "vitest";
+import { RANK_CORE_LIMIT } from "weftdb-demo-shared/rank";
+import {
+  addComment,
+  addIssue,
+  addProject,
+  commentsStore,
+  issuesStore,
+  issues_projectRelation,
+  moveIssue,
+  nextStatus,
+  openIssueApp,
+  projectsStore,
+  projects_issuesRelation,
+  removeIssue,
+  setIssueBody,
+  setIssueStatus,
+  type CommentsRow,
+  type IssueApp,
+  type IssuesRow,
+  type ProjectsRow,
+} from "weftdb-demo-issues";
+import { schema } from "weftdb-demo-issues/schema";
+import { DemoBrowser, eventually, ready } from "./demo-fixtures.ts";
+
+let browser: DemoBrowser | undefined;
+
+afterEach(async () => {
+  await browser?.close();
+  browser = undefined;
+});
+
+function open(name: string): Promise<IssueApp> {
+  if (browser === undefined) browser = new DemoBrowser({ schema, demo: "issues" });
+  return openIssueApp(browser.window(name), browser.overrides());
 }
 
-/** Lets what the seed wrote cross the port and come back, which is when the store can be read. */
-async function settle(store: IssueStore): Promise<void> {
-  await drain(store, "this tab never drained what it wrote");
+function watchProjects(app: IssueApp) {
+  const store = projectsStore(app.db);
+  const stop = store.subscribe(() => undefined);
+  return { rows: () => store.getSnapshot(), stop };
 }
 
-test("a first visit is seeded, and only the first", async (t) => {
-  const world = browser();
-  t.onTestFinished(() => world.close());
-  const first = await openTab(world, "one");
+function watchIssues(app: IssueApp) {
+  const store = issuesStore(app.db);
+  const stop = store.subscribe(() => undefined);
+  return { rows: () => store.getSnapshot(), stop };
+}
 
-  assert.equal(first.projectRows().length, 2, "expected two seeded projects");
-  assert.equal(first.issueRows().length, 5, "expected five seeded issues");
-  assert.deepEqual(
-    [...new Set(first.issueRows().map((row) => row.status))].sort(),
-    ["closed", "open", "started"],
-    "the seed should cover every status",
-  );
+function watchThread(app: IssueApp, issueId: string) {
+  const store = commentsStore(app.db, issueId);
+  const stop = store.subscribe(() => undefined);
+  return { rows: () => store.getSnapshot(), stop };
+}
 
-  const second = await openTab(world, "two");
-  assert.equal(first.identity.scopeId, second.identity.scopeId, "both tabs are one visitor");
-  assert.notEqual(first.deviceId, second.deviceId, "each tab is its own device");
-  assert.equal(world.storage.serving.length, 2, "the second tab was given the first tab's database");
+test("an issue filed on one device reaches the other and keeps its project", async () => {
+  const a = await open("tab-a");
+  const b = await open("tab-b");
+  const projectsA = watchProjects(a);
+  const issuesA = watchIssues(a);
+  const projectsB = watchProjects(b);
+  const issuesB = watchIssues(b);
 
-  // A key beside the scope, read by every tab of one browser, guards against seeding twice, so the
-  // second tab receives the seed only by syncing.
-  await settle(first);
-  await settle(second);
-  assert.equal(second.projectRows().length, 2, "the second tab should receive the seed by sync");
-  assert.equal(first.projectRows().length, 2, "the scope was seeded twice");
+  await addProject(a.db, a.identity, "Loom firmware", projectsA.rows());
+  await eventually(() => projectsA.rows().length === 1, "the project was never written");
+  const project = projectsA.rows()[0];
+
+  await addIssue(a.db, a.identity, { projectId: project.id, title: "Shuttle stalls" }, issuesA.rows());
+
+  await eventually(() => issuesB.rows().length === 1, "the issue never reached the second device");
+  await eventually(() => projectsB.rows().length === 1, "the project never reached the second device");
+
+  // The `hasOne` resolves on the receiving device against rows it now holds.
+  const owner = issues_projectRelation(projectsB.rows())(issuesB.rows()[0]);
+  expect(owner?.name).toBe("Loom firmware");
+
+  projectsA.stop();
+  issuesA.stop();
+  projectsB.stop();
+  issuesB.stop();
 });
 
-test("two tabs opened together seed the tracker once between them", async (t) => {
-  const world = browser();
-  t.onTestFinished(() => world.close());
-  const first = new IssueStore(await world.tab("one"));
-  const second = new IssueStore(await world.tab("two"));
+test("a project counts the issues its hasMany resolves to", async () => {
+  const a = await open("tab-a");
+  const projects = watchProjects(a);
+  const issues = watchIssues(a);
 
-  // Both seeds asked for in one turn, which is what two tabs opened at once are. Each reads the
-  // mark before the other has written it.
-  await Promise.all([first.seed(world.local), second.seed(world.local)]);
-  for (const pass of [0, 1]) for (const store of [first, second]) await drain(store, `pass ${pass} never drained`);
+  await addProject(a.db, a.identity, "Weaving room", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the project was never written");
+  const project = projects.rows()[0];
 
-  assert.equal(first.projectRows().length, 2, "the scope was seeded more than once");
-  assert.equal(second.projectRows().length, 2, "the scope was seeded more than once");
-});
-
-test("emptying the scope does not bring the seed back", async (t) => {
-  const world = browser();
-  t.onTestFinished(() => world.close());
-  const first = await openTab(world, "one");
-  for (const project of first.projectRows()) await first.projects.delete(project.id);
-  for (const issue of first.issueRows()) await first.issues.delete(issue.id);
-  await settle(first);
-
-  const second = await openTab(world, "two");
-  await settle(second);
-  assert.equal(second.projectRows().length, 0, "reopening re-seeded a scope the visitor emptied");
-});
-
-test("comments are append-only, and an edit to one is refused rather than ignored", async (t) => {
-  const world = browser();
-  t.onTestFinished(() => world.close());
-  const store = await openTab(world, "one");
-  const surface = store.comments as unknown as Readonly<Record<string, unknown>>;
-  assert.equal(typeof surface["create"], "function");
-  assert.equal(surface["update"], undefined, "an event log must not generate update");
-  assert.equal(surface["delete"], undefined, "an event log must not generate delete");
-
-  // The schema enforces this. Reaching past the generated mutators to post the edit directly still
-  // gets refused by the client in the storage worker, and that refusal reaches the caller as the
-  // mutator's own promise rejecting.
-  const comment = store.source.listRows(commentsTable)[0];
-  assert.ok(comment !== undefined, "the seed should have written comments");
-  await assert.rejects(
-    () => store.source.update(commentsTable, rowId(comment.id), { body: "edited" }),
-    /append-class/u,
-    "an edit to an append-class row was accepted in silence",
-  );
-  await assert.rejects(
-    () => store.source.delete(commentsTable, rowId(comment.id)),
-    /append-class/u,
-    "a delete of an append-class row was accepted in silence",
-  );
-});
-
-test("deleting a project leaves its issues and does not quarantine anything", async (t) => {
-  const world = browser();
-  t.onTestFinished(() => world.close());
-  const store = await openTab(world, "one");
-
-  const project = store.projectRows()[0];
-  assert.ok(project !== undefined);
-  const orphaned = store.issueRows().filter((row) => row.project_id === project.id).length;
-  assert.ok(orphaned > 0, "the seeded project should have issues");
-
-  await store.projects.delete(project.id);
-  await settle(store);
-  await settle(store);
-
-  assert.equal(
-    store.issueRows().filter((row) => row.project_id === project.id).length,
-    orphaned,
-    "deleting a project took its issues",
-  );
-  assert.equal(store.status().quarantined, 0, "deleting a project quarantined a change");
-});
-
-let page: () => Promise<void>;
-
-beforeAll(async () => {
-  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://weft.test" });
-  // jsdom implements no Web Locks and every browser these demos run in does, which is what one
-  // tab's seed holds the other tabs out of. The runtime's own is the same interface over one
-  // process, which is the reach an origin's locks have in a browser.
-  Object.defineProperty(dom.window.navigator, "locks", {
-    value: (globalThis.navigator as unknown as { locks: unknown }).locks,
-    configurable: true,
-  });
-  for (const [name, value] of [
-    ["window", dom.window],
-    ["document", dom.window.document],
-    ["navigator", dom.window.navigator],
-    // Used to build the selector that checks `aria-labelledby` resolves to the dialog's heading.
-    ["CSS", dom.window["CSS"]],
-    ["IS_REACT_ACT_ENVIRONMENT", true],
-  ] as const) {
-    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  for (const title of ["one", "two", "three"]) {
+    await addIssue(a.db, a.identity, { projectId: project.id, title }, issues.rows());
+    await eventually(() => issues.rows().some((row) => row.title === title), `${title} was never written`);
   }
 
-  // jsdom parses `<dialog>` but implements none of its behaviour. There is no top layer, so
-  // `showModal` and `close` are simply absent. The two are stood in for here, tracking the `open`
-  // attribute the way the specification says they do, to check the component's use of the element.
-  // The focus trap, the inert backdrop and the real Escape path belong to the browser and are not
-  // exercised.
-  // jsdom also has no media queries at all. Reporting no match here means every check for
-  // `prefers-reduced-motion` sees it unset, exercising the animated path over the reduced-motion
-  // shortcut around it.
-  const win = dom.window as unknown as Record<string, unknown>;
-  win["matchMedia"] ??= (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addEventListener: () => undefined,
-    removeEventListener: () => undefined,
-    addListener: () => undefined,
-    removeListener: () => undefined,
-    dispatchEvent: () => false,
-  });
+  const owned = projects_issuesRelation(issues.rows())(project);
+  expect(owned).toHaveLength(3);
 
-  const dialogs = dom.window.HTMLDialogElement.prototype as unknown as Record<string, () => void>;
-  dialogs["showModal"] ??= function showModal(this: Element): void {
-    this.setAttribute("open", "");
-  };
-  dialogs["close"] ??= function close(this: Element): void {
-    this.removeAttribute("open");
-    this.dispatchEvent(new dom.window.Event("close"));
-  };
+  // A second project's issues do not leak into the first's count.
+  await addProject(a.db, a.identity, "Other", projects.rows());
+  await eventually(() => projects.rows().length === 2, "the second project was never written");
+  const other = projects.rows().find((row) => row.name === "Other")!;
+  await addIssue(a.db, a.identity, { projectId: other.id, title: "elsewhere" }, issues.rows());
+  await eventually(() => issues.rows().length === 4, "the fourth issue was never written");
 
-  const { createRoot } = await import("react-dom/client");
-  const { act } = await import("react");
-  const { App } = await import("weftdb-demo-issues/app");
+  expect(projects_issuesRelation(issues.rows())(project)).toHaveLength(3);
+  expect(projects_issuesRelation(issues.rows())(other)).toHaveLength(1);
 
-  page = async () => {
-    const world = browser();
-    const store = await openTab(world, "ui");
-    const container = dom.window.document.createElement("div");
-    dom.window.document.body.append(container);
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(createElement(App, { store }) as ReactNode);
-    });
-
-    // Every read crosses the port. The rows come back as a push, and the list's statement is not
-    // registered with the worker until the effect that mounts it has run.
-    const flush = async (): Promise<void> => {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 2));
-      });
-    };
-    const until = async (condition: () => boolean, message: string): Promise<void> => {
-      for (let attempt = 0; attempt < 500; attempt += 1) {
-        if (condition()) return;
-        await flush();
-      }
-      throw new Error(message);
-    };
-    const issues = (): readonly Element[] => [...container.querySelectorAll("li.issue")];
-
-    const button = (label: string): HTMLButtonElement => {
-      const found = [...container.querySelectorAll("button")].find(
-        (candidate) => (candidate.textContent ?? "").trim() === label || candidate.getAttribute("aria-label") === label,
-      );
-      if (found === undefined) throw new Error(`no button "${label}" on the page`);
-      return found;
-    };
-    const click = async (label: string): Promise<void> => {
-      const target = button(label);
-      // A browser focuses a button on mousedown; jsdom moves focus for nothing but an explicit
-      // `focus()`. Without this the page is driven with focus parked on `<body>` throughout,
-      // which is not a state a person can put it in, and the modal, which records whatever was
-      // focused as the element to hand focus back to, would be recording the body.
-      target.focus();
-      await act(async () => {
-        target.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
-      });
-      await flush();
-    };
-
-    await until(() => issues().length === 5, "the seeded issues never reached the list");
-
-    // On the row, the project name comes from the `hasOne` and the count from the `hasMany`; the
-    // rail's count is the `hasMany` from the other side.
-    assert.equal(container.querySelector(".project-tag")?.textContent, "Loom firmware");
-    assert.match(container.querySelector(".comment-count")?.textContent ?? "", /^3/u);
-    assert.equal(container.querySelectorAll(".rail .count")[0]?.textContent, "3");
-
-    // The status filter is a compiled statement with a `where` and an `orderBy`, run against SQLite
-    // in the storage worker. The list shows exactly what that statement answered. The rail's
-    // counts are the join over the whole collection and do not move.
-    await click("started");
-    await until(() => issues().length === 2, "narrowing to a status did not narrow the list");
-    assert.deepEqual(
-      [...container.querySelectorAll("li.issue .status")].map((chip) => chip.textContent),
-      ["started", "started"],
-      "the statement's where let another status through",
-    );
-    assert.equal(container.querySelectorAll(".rail .count")[0]?.textContent, "3", "a rail count followed the filter");
-    await click("closed");
-    await until(() => issues().length === 1, "the second status was not a second answer");
-    assert.equal(container.querySelector("li.issue .status")?.textContent, "closed");
-    await click("Any status");
-    await until(() => issues().length === 5, "clearing the filter did not bring the rest back");
-
-    // The row's control opens a modal, leaving the list mounted behind it.
-    const opener = button("Open Shuttle stalls at row 12");
-    await click("Open Shuttle stalls at row 12");
-    const dialog = container.querySelector("dialog.detail");
-    assert.ok(dialog instanceof dom.window.HTMLDialogElement, "the detail is not a dialog");
-    assert.equal(dialog.open, true, "the detail dialog did not open");
-    assert.ok(container.querySelector(".issues") !== null, "the list went away behind the modal");
-
-    // The dialog's accessible name comes from its own heading, via `aria-labelledby`.
-    const labelledBy = dialog.getAttribute("aria-labelledby");
-    assert.ok(labelledBy !== null, "the dialog has no aria-labelledby");
-    assert.match(
-      dialog.querySelector(`#${CSS.escape(labelledBy)}`)?.textContent ?? "",
-      /Shuttle stalls at row 12/u,
-      "aria-labelledby does not point at the dialog's heading",
-    );
-
-    // The thread, through the nested mapper, in the order it was written. Ordering by `created`
-    // put these in a different order per run, because the seed writes them inside one millisecond
-    // and the tie fell through to a random row id.
-    assert.equal(dialog.querySelectorAll(".comment").length, 3);
-    assert.deepEqual(
-      [...dialog.querySelectorAll(".byline .who")].map((who) => who.textContent),
-      ["ada", "gerd", "ada"],
-      "the thread is not in the order it was written",
-    );
-    assert.deepEqual(
-      [...dialog.querySelectorAll(".comment-body")].map((body) => (body.textContent ?? "").slice(0, 12)),
-      ["Happens on t", "That matches", "Patch holds "],
-      "the comment bodies are not in the order they were written",
-    );
-    assert.equal(dialog.querySelectorAll(".comment textarea").length, 0, "a comment was editable");
-    assert.equal(
-      [...dialog.querySelectorAll("button")].filter((candidate) =>
-        (candidate.getAttribute("aria-label") ?? "").startsWith("Delete comment"),
-      ).length,
-      0,
-      "a comment was deletable",
-    );
-
-    // Closing returns focus to the control that opened it.
-    await click("Close");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    });
-    // Both are asked as booleans, because a failed `assert.equal` between two DOM nodes builds its
-    // diff by inspecting them, and inspecting a live jsdom tree exhausts memory before the runner
-    // can report which assertion it was.
-    const active = dom.window.document.activeElement;
-    assert.equal(container.querySelector("dialog.detail") === null, true, "the detail stayed mounted");
-    assert.equal(
-      active === opener,
-      true,
-      `focus did not return to the opener; it is on ${active?.tagName ?? "nothing"}`,
-    );
-
-    await act(async () => {
-      root.unmount();
-    });
-    await store.dispose();
-    await world.close();
-  };
+  projects.stop();
+  issues.stop();
 });
 
-test("the page renders the joins, narrows by status in SQL, and opens an issue in a modal", async () => {
-  await page();
+test("a comment thread is narrowed to its issue and reaches the other device", async () => {
+  const a = await open("tab-a");
+  const b = await open("tab-b");
+  const projects = watchProjects(a);
+  const issues = watchIssues(a);
+
+  await addProject(a.db, a.identity, "Loom firmware", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the project was never written");
+  const project = projects.rows()[0];
+
+  for (const title of ["first issue", "second issue"]) {
+    await addIssue(a.db, a.identity, { projectId: project.id, title }, issues.rows());
+    await eventually(() => issues.rows().some((row) => row.title === title), `${title} was never written`);
+  }
+  const first = issues.rows().find((row) => row.title === "first issue")!;
+  const second = issues.rows().find((row) => row.title === "second issue")!;
+
+  const threadA = watchThread(a, first.id);
+  await addComment(a.db, a.identity, first.id, "on the first", threadA.rows());
+  await addComment(a.db, a.identity, second.id, "on the second", []);
+
+  await eventually(() => threadA.rows().length === 1, "the comment never landed on its issue");
+  expect(threadA.rows()[0]?.body).toBe("on the first");
+  expect(threadA.rows()[0]?.author_label).toBe(a.identity.label);
+
+  const threadB = watchThread(b, first.id);
+  await eventually(
+    () => threadB.rows().some((row) => row.body === "on the first"),
+    "the comment never reached the second device",
+  );
+  // The other issue's comment stays out of this thread.
+  expect(threadB.rows().map((row: CommentsRow) => row.body)).not.toContain("on the second");
+
+  projects.stop();
+  issues.stop();
+  threadA.stop();
+  threadB.stop();
+});
+
+test("status cycles through the values the schema declares", async () => {
+  const a = await open("tab-a");
+  const b = await open("tab-b");
+  const projects = watchProjects(a);
+  const issues = watchIssues(a);
+  const issuesB = watchIssues(b);
+
+  await addProject(a.db, a.identity, "Loom firmware", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the project was never written");
+  await addIssue(a.db, a.identity, { projectId: projects.rows()[0].id, title: "Cycle me" }, issues.rows());
+  await eventually(() => issues.rows().length === 1, "the issue was never written");
+
+  expect(issues.rows()[0]?.status).toBe("open");
+  await setIssueStatus(a.db, issues.rows()[0].rowUid, nextStatus("open"));
+  await eventually(() => issues.rows()[0]?.status === "started", "the status never moved");
+  await eventually(() => issuesB.rows()[0]?.status === "started", "the status never reached the other device");
+
+  projects.stop();
+  issues.stop();
+  issuesB.stop();
+});
+
+test("two devices editing different lines of one body both keep their work", async () => {
+  const a = await open("tab-a");
+  const b = await open("tab-b");
+  const projects = watchProjects(a);
+  const issuesA = watchIssues(a);
+  const issuesB = watchIssues(b);
+
+  await addProject(a.db, a.identity, "Loom firmware", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the project was never written");
+  await addIssue(
+    a.db,
+    a.identity,
+    { projectId: projects.rows()[0].id, title: "Body merge", body: "one\ntwo\nthree" },
+    issuesA.rows(),
+  );
+  await eventually(() => issuesB.rows()[0]?.body === "one\ntwo\nthree", "the body never reached the second device");
+
+  await ready(a);
+  await ready(b);
+  await a.db.setOnline(false);
+  await b.db.setOnline(false);
+  await eventually(() => !a.db.status().online && !b.db.status().online, "a device never went offline");
+
+  await setIssueBody(a.db, issuesA.rows()[0].rowUid, "ONE\ntwo\nthree");
+  await setIssueBody(b.db, issuesB.rows()[0].rowUid, "one\ntwo\nTHREE");
+
+  await a.db.setOnline(true);
+  await b.db.setOnline(true);
+
+  await eventually(
+    () => issuesA.rows()[0]?.body === "ONE\ntwo\nTHREE" && issuesB.rows()[0]?.body === "ONE\ntwo\nTHREE",
+    `the body did not merge: A=${JSON.stringify(issuesA.rows()[0]?.body)} B=${JSON.stringify(issuesB.rows()[0]?.body)}`,
+    20_000,
+  );
+
+  projects.stop();
+  issuesA.stop();
+  issuesB.stop();
+});
+
+test("reordering moves one issue within the list it is shown in", async () => {
+  const a = await open("tab-a");
+  const projects = watchProjects(a);
+  const issues = watchIssues(a);
+
+  await addProject(a.db, a.identity, "Loom firmware", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the project was never written");
+  const project = projects.rows()[0];
+  for (const title of ["alpha", "beta", "gamma"]) {
+    await addIssue(a.db, a.identity, { projectId: project.id, title }, issues.rows());
+    await eventually(() => issues.rows().some((row) => row.title === title), `${title} was never written`);
+  }
+  expect(issues.rows().map((row: IssuesRow) => row.title)).toEqual(["alpha", "beta", "gamma"]);
+
+  await moveIssue(a.db, a.identity, issues.rows(), issues.rows(), 0, "down");
+
+  await eventually(
+    () => issues.rows()[0]?.title === "beta",
+    `the move did not reorder: ${issues
+      .rows()
+      .map((row: IssuesRow) => row.title)
+      .join(",")}`,
+  );
+
+  projects.stop();
+  issues.stop();
+});
+
+/**
+ * `rank` orders every issue, and the rail and the status filter narrow what the
+ * arrows move within. A respacing spread over the rows on screen alone holds
+ * their order and the order of the rows filtered out of them, and lets the two
+ * interleave differently, so the move is given both lists.
+ *
+ * Growing a key past the limit takes about sixteen hundred rows or a few
+ * hundred moves at one spot, so the grown keys are handed to the move instead.
+ */
+test("a move inside a filtered list respaces around the issues the filter hides", async () => {
+  const a = await open("tab-a");
+  const projects = watchProjects(a);
+  const issues = watchIssues(a);
+
+  await addProject(a.db, a.identity, "Loom firmware", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the first project was never written");
+  await addProject(a.db, a.identity, "Weaving room", projects.rows());
+  await eventually(() => projects.rows().length === 2, "the second project was never written");
+  const loom = projects.rows().find((row: ProjectsRow) => row.name === "Loom firmware")!;
+  const room = projects.rows().find((row: ProjectsRow) => row.name === "Weaving room")!;
+
+  // Filed alternately, so the two projects interleave in rank order and a
+  // respacing of one of them has the other's rows to cross.
+  const filings = [
+    { project: loom, title: "loom one" },
+    { project: room, title: "room one" },
+    { project: loom, title: "loom two" },
+    { project: room, title: "room two" },
+  ];
+  for (const filing of filings) {
+    await addIssue(a.db, a.identity, { projectId: filing.project.id, title: filing.title }, issues.rows());
+    await eventually(() => issues.rows().some((row) => row.title === filing.title), `${filing.title} was never filed`);
+  }
+  expect(issues.rows().map((row: IssuesRow) => row.title)).toEqual(["loom one", "room one", "loom two", "room two"]);
+
+  const grown = issues.rows().map((row, index) => ({
+    ...row,
+    rank: `${"z".repeat(RANK_CORE_LIMIT)}${String.fromCharCode(0x41 + index * 2)}:${a.identity.deviceId}`,
+  }));
+  const shown = grown.filter((row) => row.project_id === loom.id);
+
+  await moveIssue(a.db, a.identity, grown, shown, 0, "down");
+
+  await eventually(
+    () => issues.rows().filter((row) => row.project_id === loom.id)[0]?.title === "loom two",
+    () =>
+      `the move did not reorder the list on screen: ${issues
+        .rows()
+        .map((row) => row.title)
+        .join(",")}`,
+  );
+  expect(issues.rows().map((row: IssuesRow) => row.title)).toEqual(["room one", "loom two", "loom one", "room two"]);
+
+  projects.stop();
+  issues.stop();
+});
+
+test("a deleted issue leaves both devices and its project's count", async () => {
+  const a = await open("tab-a");
+  const b = await open("tab-b");
+  const projects = watchProjects(a);
+  const issuesA = watchIssues(a);
+  const issuesB = watchIssues(b);
+
+  await addProject(a.db, a.identity, "Loom firmware", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the project was never written");
+  const project: ProjectsRow = projects.rows()[0];
+  await addIssue(a.db, a.identity, { projectId: project.id, title: "Doomed" }, issuesA.rows());
+  await eventually(() => issuesB.rows().length === 1, "the issue never reached the second device");
+
+  await removeIssue(a.db, issuesA.rows()[0].rowUid);
+
+  await eventually(() => issuesB.rows().length === 0, "the delete never reached the second device");
+  expect(projects_issuesRelation(issuesA.rows())(project)).toHaveLength(0);
+
+  projects.stop();
+  issuesA.stop();
+  issuesB.stop();
 });

@@ -1,59 +1,94 @@
-export { isMissingRowError, WeftClient, WeftMissingRowError } from "./weft-client.ts";
-export type { LocalRow, LocalRowInternals, MaterializedRow, RelayRow } from "./row.ts";
-export type { OutboxOp, QuarantinedOp } from "./outbox.ts";
-export type { ClientPersistence } from "./persistence.ts";
-export { httpTransport, inProcessTransport, RelayError } from "./transport.ts";
-export type { AsyncSyncTransport, FetchLike, HttpTransportOptions, PushResult } from "./transport.ts";
+/**
+ * Application-facing exports. Connector, storage, and transport internals stay
+ * importable from their own modules but are not part of this surface.
+ *
+ * Named exports only: `export *` would make today's internals tomorrow's
+ * public API without anyone choosing that.
+ */
+
+export { configureClient, WeftOpenError, type ClientConfig, type OpenOptions, type WeftClient } from "./database.ts";
+
+// `nodeSqlite` is omitted: re-exporting it would pull `node:sqlite` into every
+// browser bundle. Import it from `client/storage/node`.
+export { sqlite, type SqliteConnectorOptions } from "./connectors/sqlite.ts";
+export { inProcess, type InProcessOptions } from "./connectors/in-process.ts";
+// wa-sqlite loads dynamically on first open, so unused server bundles pull no WASM.
+export { browserSqlite, type BrowserSqliteOptions } from "./connectors/browser.ts";
+
+// Tab connector and worker entry belong here: a browser app needs both,
+// and a deep import for either is a gap in this surface.
 export {
-  connectSocketTransport,
-  SocketClosedError,
-  SocketRequestError,
-  TOKEN_PROTOCOL_PREFIX,
-} from "./socket-transport.ts";
-export type { ScopeAdvanced, SocketTransport, SocketTransportOptions, WebSocketFactory } from "./socket-transport.ts";
-export { WeftSession } from "./session.ts";
-export type { SessionStatus, SocketHandlers } from "./session.ts";
-export {
-  executorRowSelect,
-  queryKey,
-  reactiveSqlQuery,
-  RowIdentityCache,
-  SubscriptionEngine,
-} from "./subscriptions.ts";
-export type { QueryLifecycleSource, WeftSource } from "./source.ts";
+  sharedWorker,
+  workerEndpoint,
+  type SharedWorkerConnectorOptions,
+  type WorkerEndpoint,
+  type WorkerEndpointConnectorOptions,
+} from "./connectors/shared-worker.ts";
+export { startWeftWorker, type StartWeftWorkerOptions, type WeftWorker, type WeftWorkerScope } from "./worker/index.ts";
+
+export { websocket, http, type RelayTransport } from "./transport/relay.ts";
+
+// §4.10 can leave conflict markers in application-visible text.
+export { hasConflictMarkers, diff3MergeResolver } from "./diff3.ts";
+
+// A text editor over a synchronized field needs somewhere to hold an arriving
+// value while the caret is in the box. Application-facing for the same reason
+// `hasConflictMarkers` is.
+export { Diff3EditorBuffer, type BufferedRemoteEdit } from "./editor.ts";
+
 export type {
-  QueryDelta,
-  QueryKey,
-  QuerySnapshot,
-  ReactiveSqlQuery,
-  RowSelect,
-  TypedQueryKey,
-} from "./subscriptions.ts";
-export { queryCacheKey } from "./query.ts";
-export type { CompiledQuery, QueryBuilderLike } from "./query.ts";
-export type { MutationTarget } from "./mutation-target.ts";
-export { applyRetentionDeletes, planRetentionDeletes, visibleChildren } from "./retention.ts";
-export type { RetentionCandidate, RetentionPolicy } from "./retention.ts";
-export { compileOnlyKysely } from "./kysely.ts";
-export type { ScopedRowQuery } from "./kysely.ts";
-export { isDeltaPush, WorkerPortTransport } from "./worker.ts";
+  ChangeCause,
+  ChangeObserver,
+  ChangeSet,
+  ChangedRow,
+  ClientTransaction,
+  CreateCommit,
+  DecisionRisk,
+  IntentHandle,
+  IntentStatus,
+  MutationCommit,
+  MutationRefusal,
+  QuarantineEntry,
+  QuarantineView,
+  QuarantinedOpView,
+  Subscription,
+  SyncHealth,
+  SyncStatus,
+  TransactionResult,
+  TransactOptions,
+  WeftDatabase,
+} from "./api.ts";
+export { DEFAULT_CLIENT_TRANSACTION_MS, MutationError } from "./api.ts";
+
 export type {
-  WireRow,
-  WorkerDelta,
-  WorkerDeltaPush,
-  WorkerLike,
-  WorkerMessage,
-  WorkerPush,
-  WorkerRequest,
-  WorkerResponse,
-  WorkerStatusPush,
-} from "./worker.ts";
-export { serveWeftWorker, WeftWorkerHost } from "./worker-host.ts";
-export type { WorkerHostPortLike } from "./worker-host.ts";
-export { WeftClientMirror } from "./worker-mirror.ts";
-export { weftDatabaseKey } from "./database-key.ts";
-export type { WeftDatabaseIdentity } from "./database-key.ts";
-export { Diff3EditorBuffer } from "./editor.ts";
-export type { BufferedRemoteEdit } from "./editor.ts";
-export { deviceIdForScope, openWeftDatabase, WeftOpenError } from "./open.ts";
-export type { StorageLike, WeftDatabase } from "./open.ts";
+  DebugCarrier,
+  DebugClock,
+  DebugCursor,
+  DebugFieldDiff,
+  DebugHeldIntent,
+  DebugIdentity,
+  DebugPendingTxn,
+  DebugQuarantine,
+  DebugRowLiveness,
+  DebugSession,
+  DebugSnapshot,
+  DebugWireDirection,
+  DebugWireEvent,
+  DebugWireRecord,
+  WeftDebug,
+} from "./debug.ts";
+export { DEFAULT_WIRE_LOG_LIMIT } from "./debug.ts";
+
+export type { FieldCodec, FieldMergeMode, FieldOf, RowOf, SchemaDescriptor, SchemaShape, TableOf } from "./schema.ts";
+
+export type {
+  FieldRecord,
+  Hlc,
+  LivenessState,
+  MutationOp,
+  RowRecord,
+  RowUid,
+  ScopeId,
+} from "../core/protocol/index.ts";
+
+export type { QuarantineDecision, QuarantinedIntent, RecoveryClassification } from "../core/client/index.ts";

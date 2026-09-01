@@ -1,186 +1,113 @@
 ---
-title: Retention and deletion
-description: Delete-wins, restore, tombstone pruning, and how a device computes and pushes its own retention deletes.
+title: Deleting rows and pruning tombstones
+description: Deleting and restoring a row, what a delete leaves behind, the relay's tombstone sweep, and what a device below the floor does.
 sidebar:
   order: 12
 ---
 
-A delete stamps a marker on a row rather than removing anything from it. The marker sits on a
-register separate from the row's fields, so a delete never has to be compared against a field
-edit, and a field edit never has to be compared against a delete. `client.delete(tableName, rowId)`
-queues the marker and resolves once it is stored; the row's stored field values stay where they
-are until the row is later pruned.
+Deleting a row writes a liveness register rather than removing anything from it. The register sits
+beside the row's fields, so a delete is never compared against a field edit and a field edit is
+never compared against a delete. Both devices' work survives the comparison, and only the liveness
+register has a winner.
 
 ## Deleting a row
 
-On the relay, a delete only sets the row's `deleted_hlc` column and moves the row's sequence
-number forward. It never touches the field values stored for that row. This is what makes restore
-complete: if a delete purged fields immediately, a device that reconnects and pushes one changed
-field would bring the row back holding only that field.
-
-A device deletes the same way, by setting `_weft_deleted_hlc` on the row in its typed table and
-leaving the field values in place. The row stops appearing in reads, because every query filters on
-that column, and a restore brings it back holding what it held.
-
-When a device pulls a row that was deleted elsewhere, delete wins outright if the device has no
-unsent edits to that row. The local copy is tombstoned, which records that the row was deleted
-rather than merely absent. If the device does have unsent edits to that row,
-they are moved to [quarantine](/guides/handling-conflicts/) instead of being discarded; that guide
-covers what the interface offers for a quarantined edit.
-
-## Hiding the children of a deleted row
-
-Deleting a row does nothing to rows that reference it. `client.listRows()` returns every row of a
-collection, whether or not the row it points at still exists, so a child of a deleted parent keeps
-appearing in reads until something removes it.
-
-`visibleChildren(liveParents, children, foreignField)`, exported from `weftdb/client`, filters a
-list of child rows down to those whose foreign field names a row in the parent list. An application
-calls it where it reads:
+`delete(table, rowUid)` writes that register as deleted, stamped with this device's clock reading.
+It takes no precondition and reads no expected value, so it is one last-writer-wins write:
 
 ```ts
-import { visibleChildren } from "weftdb/client";
+import { deleteTodos } from "./generated/mutators.ts";
 
-const entries = client.listRows(tableName("entries"));
-const foods = visibleChildren(entries, client.listRows(tableName("foods")), fieldName("entry_id"));
+await deleteTodos(db, rowUid);
 ```
 
-Nothing calls it for you, and no query path applies it implicitly.
+The row stops appearing in reads as soon as the promise resolves. Every statement the query layer
+compiles constrains `_weft_liveness_state` to `live` on each table it reads, so a deleted row
+leaves a result without the statement mentioning deletion. A statement cannot ask for deleted rows;
+the filter is appended whatever the statement says.
+
+The row's field values stay where they are, on the device and on the relay. That is what makes a
+restore complete rather than handing back a row holding one field.
 
 ## Restoring a row
 
-`client.restore(tableName, rowId, values)` clears the marker and re-creates the row locally from
-the field values passed to it, which the caller supplies because the device already dropped its
-own copy of them when it deleted the row. The generated per-collection helpers expose `create`,
-`update`, and `delete`; restoring a row means calling `client.restore()` directly.
-
-A page whose database is in the storage worker calls `WeftClientMirror.restore(tableName, rowId)`
-instead, which takes no values. The worker un-deletes a row the scope still holds, and the row's
-fields come back on the next pull. [Storage on the device](/guides/device-storage/) covers the
-mirror.
-
-On the relay, a restore clears `deleted_hlc` and re-stamps the sequence number of every field the
-row still holds. That re-stamp is what lets a different device, one that dropped the row's fields
-locally when the delete first arrived, receive the row whole the next time it pulls, rather than
-empty.
-
-## Pruning tombstones
-
-`relay.pruneTombstones(scopeId, olderThanMs?)` permanently deletes every row whose
-`deleted_hlc` is older than the cutoff, along with its field rows, and advances the tombstone
-floor for that [scope](/concepts/scopes/) to cover them. The sweep then takes every remaining
-tombstone whose sequence number the new floor covers, so no tombstone is left at or below the
-floor. `olderThanMs` defaults to 30 days and accepts a different value:
+`restore(table, rowUid)` writes the same register as live, stamped with the device's clock reading.
+Two devices disagreeing about a row are resolved by comparing those two readings alone.
 
 ```ts
-import type { ScopeId } from "weftdb/core";
-import type { SqliteWeftServer } from "weftdb/server/sqlite";
+import { restoreTodos } from "./generated/mutators.ts";
 
-function pruneOldTombstones(relay: SqliteWeftServer, scopeId: ScopeId): void {
-  relay.pruneTombstones(scopeId);
+await restoreTodos(db, rowUid);
+```
+
+A device that pulls a delete folds the deletion's clock reading into its own clock, so a restore it
+issues afterwards carries the later reading and wins. A device holding unsent edits to a row
+deleted elsewhere does not lose them: the edits reach quarantine with the row recorded as
+`missing_row`, and [Handling conflicts](/guides/handling-conflicts/) covers the decision that
+follows.
+
+## Excluding event logs
+
+A row created through `S.eventLog()` cannot be deleted or restored. Both calls throw a
+`MutationError` carrying `schema_violation` before any intent is written, and `weft generate`
+writes neither mutator for such a collection.
+
+The device is what enforces this. The relay stores no record of which collection is an event log,
+so a device that sends a delete anyway has it applied.
+
+## Sweeping tombstones on the relay
+
+A tombstone is kept so a device that was away can be told the row is gone rather than left to read
+its absence as a row it never had. Keeping every tombstone for ever means storage that only grows,
+so the relay sweeps them.
+
+A sweep considers one scope. It takes every deleted row whose tombstone is older than the retention
+window, purges those rows and their fields, and advances the scope's tombstone floor to cover them.
+The window is 30 days. Where a scope's relay clock has moved implausibly far forward, the sweep
+declines rather than treating tombstones as prematurely eligible.
+
+A relay started by `weft serve` offers every scope it knows a sweep on a timer, once a day.
+`--gc-interval-ms` (`WEFT_GC_INTERVAL_MS`) changes the interval, and `0` turns the timer off. A
+relay composed by hand passes `gcIntervalMs` to `startRelay`, or drives the sweep itself:
+
+```ts title="src/sweep.ts"
+import type { ScopeId } from "weftdb/core/protocol";
+import type { RelayRuntime } from "weftdb/relay";
+
+export function sweep(runtime: RelayRuntime<string>, scopes: readonly string[]): Promise<void[]> {
+  return Promise.all(scopes.map((scope) => runtime.gc(scope as ScopeId)));
 }
 ```
 
-`startRelay`, from `weftdb/server/serve`, runs this on a schedule. Each tick sweeps every scope the
-server knows about, passing `pruneOlderThanMs` to each call, and closing the relay stops the
-schedule along with everything else it runs. The interval defaults to a day, and the protocol
-depends on the sweep happening: a scope's tombstone floor advances nowhere else, and a device below
-that floor is what makes a snapshot resync necessary.
+`gc` decides nothing about eligibility; it offers the sweep and the protocol decides. A sweep that
+purges nothing still advances the floor where a generation has become eligible, and a repeat call
+against a caught-up scope changes no state.
 
-```ts
-import type { ServeOptions } from "weftdb/server/serve";
+:::danger
+A relay that never sweeps keeps every tombstone it has written and leaves its floor at zero.
+Storage grows without bound, and no device is ever told to take a snapshot, so a scope's deleted
+rows are carried for the life of the deployment.
+:::
 
-const options: ServeOptions = {
-  host: "0.0.0.0",
-  port: 8787,
-  tokens: new Map(),
-  pruneIntervalMs: 6 * 60 * 60 * 1000,
-  pruneOlderThanMs: 7 * 24 * 60 * 60 * 1000,
-};
-```
+## Handling a floor a device fell below
 
-Setting `pruneIntervalMs` to `0` turns the sweep off. A relay that never prunes keeps every
-tombstone it has ever written and leaves its floor at zero, so storage grows without bound and no
-device is ever told to resync.
+A device whose cursor sits below a scope's tombstone floor cannot be brought forward incrementally,
+because the rows it missed have been purged and nothing is left to describe them. The relay refuses
+its pull, the device sets `resyncRequired`, and the sync loop requests a snapshot instead.
 
-A deployment that wants a different schedule than `startRelay` runs, or that embeds `WeftServer`
-directly rather than through `startRelay`, calls `pruneTombstones` itself instead, for example on
-its own timer.
+Mutations throw `resync_required` until that snapshot lands, because authoring against state known
+to be wrong would emit values derived from it. `resyncRequired` is durable, so it survives a
+restart and has to render after a cold start.
 
-A device whose last pull cursor sits below the tombstone floor cannot be brought forward with an
-incremental pull, because the rows it missed no longer exist to describe. Its next sync response
-tells it to fall back to a snapshot resync instead. A device that has been away longer than the
-pruning window meets this the next time it connects.
+A device that is up to date processes a floor advance rather than resyncing. Rows below the new
+floor leave the device, and the change reaches an observer as a row marked purged. A view holding
+one on screen is told, rather than left showing a row nothing can answer for.
 
-## Excluding event-log rows
+## Removing a row's data
 
-A row created with `S.eventLog()` cannot be deleted or restored. Calling either method on one
-rejects before any operation is queued, matching the relay's own refusal to accept a write against
-such a row from any transaction other than the one that created it. Retention treats them the same
-way: the function described below skips event-log collections entirely.
+A delete does not remove data. It marks the row, and the values stay until a sweep purges them,
+which is at least the retention window later and only once the relay has run one. A deployment that
+must remove a value sooner overwrites it first and deletes the row afterwards.
 
-## Computing retention deletes
-
-Retention is computed on the device, not on the relay. The relay holds one generic table per field
-and never learns which field on a collection means a timestamp, so it has no basis for deciding
-which rows have expired. The `retentionAnchor` option marks the field an expiry date is measured
-from; see [Defining a schema](/guides/defining-a-schema/) for the annotation itself. The option is
-not read by `weft generate` and adds nothing to the generated types or SQL: it exists only for the
-function below to read off the schema at runtime.
-
-`planRetentionDeletes(client, schema, policy, nowMs?)` returns the rows past their expiry date. It
-does not delete anything on its own:
-
-```ts
-import { planRetentionDeletes, type WeftClient } from "weftdb/client";
-import type { SchemaDefinition } from "weftdb/schema";
-
-function expiredRowCount(client: WeftClient, schema: SchemaDefinition): number {
-  return planRetentionDeletes(client, schema, { defaultAutoDeleteDays: 30 }).length;
-}
-```
-
-For each collection that has a `retentionAnchor` field, the function computes an expiry date from
-the later of the anchor field's value and `_weft_first_synced_at`, and compares it against
-`nowMs`. Taking the later of the two is what stops a months-old, not-yet-synced row from expiring
-within one cycle of finally reaching the device: its expiry moves to the day the relay first
-acknowledged the row, rather than the day the anchor field says it happened. A row whose
-`_weft_first_synced_at` is still `null`, because the device created it and it has not yet been
-acknowledged, is skipped.
-
-The number of days is read from a field named `auto_delete_days` by default, which is an ordinary
-nullable number field with no special schema annotation, the way the demo's `todos` collection
-declares it. A different field name can be supplied as `autoDeleteDaysField`, and a
-`defaultAutoDeleteDays` in the policy covers rows whose field holds no usable value. Because that
-field merges like any other, by last-write-wins, every device that has synced converges on the
-same number and therefore the same expiry date. `applyRetentionDeletes`, described below, plans
-and issues these deletes in one call.
-
-## Issuing retention deletes
-
-`applyRetentionDeletes(client, schema, policy, nowMs?)` runs `planRetentionDeletes` and then calls
-`client.delete()` for every row it returns. The deletes land in the outbox the same way any other
-edit does and reach the relay on the next sync. It resolves with the candidates it acted on, once
-every one of those deletes has committed:
-
-```ts
-import { applyRetentionDeletes, type RetentionCandidate, type WeftClient } from "weftdb/client";
-import type { SchemaDefinition } from "weftdb/schema";
-
-async function expireOldRows(client: WeftClient, schema: SchemaDefinition): Promise<number> {
-  const expired: readonly RetentionCandidate[] = await applyRetentionDeletes(client, schema, {
-    defaultAutoDeleteDays: 30,
-  });
-  return expired.length;
-}
-```
-
-The deletes are issued one after another rather than all at once. A sweep can name thousands of
-rows, and one connection serialises its transactions, so opening them together would leave nothing
-else able to reach the database until the last of them had committed.
-
-Each deleted row gets its own transaction id, the same one an unqualified `client.delete()` call
-would give it. The rows in one sweep expire for unrelated reasons and are not steps of a single
-logical change, so there is nothing for a shared transaction id to mean here. Calling
-`applyRetentionDeletes`, and how often, is left to the application; nothing in the library
-schedules that call.
+Nothing removes a row's data from a device that is offline. It arrives when that device next syncs,
+as the purge above, and a device that never reconnects keeps what it holds.

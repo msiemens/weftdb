@@ -1,137 +1,127 @@
-// The relay, running in the visitor's own browser. One `WeftServer` in a `SharedWorker`, serving a
-// port to each tab of the origin.
-//
-// It stands in for a deployment rather than for a transport. Every tab still runs the real client
-// and the real sync session, this end still runs the real `WeftServer`, and the four calls between
-// them are the four calls the specification is about. What is gone is the network and the machine
-// at the other end of it, which is what a demo on a static docs page cannot have.
-//
-// Nothing here needs storage. `WeftServer` imports only from `weftdb/core`, takes no executor and
-// keeps its records in maps, so there is no SQLite, no WebAssembly and no persistence. The scope's
-// history therefore lasts exactly as long as the worker. Close every tab of the origin and the
-// relay's copy is gone, while each tab keeps its own rows in its own storage. For two tabs open
-// beside each other, which is the whole of what these demos demonstrate, that is the entire
-// lifetime that matters.
-//
-// There is no authorisation here, and there must not be. A deployed relay derives the scope and the
-// device from a token, and that is what keeps one visitor's rows away from another's. This relay
-// has nobody to keep apart. Every "device" it serves is a tab of one person's browser, opened by
-// that person, reading data that never leaves their machine. So a tab names its own scope and its
-// own device in every call, and is believed. Anything modelled on this file needs the scope taken
-// out of the caller's hands before it is put in front of a second person.
-//
-// Split from the module that binds it to `onconnect` because `SharedWorker` does not exist under
-// Node, and a relay reachable only by constructing one would be a relay no test ever ran. `connect`
-// takes a port, so the tests connect ordinary `MessageChannel` ends to the real thing and what they
-// exercise is what ships.
-import { WeftServer } from "weftdb/server";
-import { contentAddressSnapshot } from "weftdb/server/snapshot";
-import { isRelayRequest, type RelayPortLike, type RelayRequest, type RelayResults } from "./port-transport.ts";
+/**
+ * The relay, running in the visitor's own browser.
+ *
+ * One `RelayRuntime` over the in-memory `LinearizableStore` production uses
+ * when no external store is configured, serving a port to each tab of the
+ * origin. Only the network is gone. The envelopes, the fencing, the receipts
+ * and the refusals are the ones a deployed relay would produce, which is what
+ * a demo on a static page cannot otherwise have.
+ *
+ * Nothing here reaches storage, so a scope's history lasts as long as the
+ * worker. Close every tab of the origin and the relay's copy is gone, while
+ * each tab keeps its own rows in its own database.
+ *
+ * Split from the module that binds it to `onconnect` because `SharedWorker`
+ * does not exist under Node, and a relay reachable only by constructing one
+ * would be a relay no test could drive.
+ */
 
-/** The relay as it runs inside the `SharedWorker`. */
-export interface WeftDemoRelay {
-  /** Serves one connected tab. Called once per `onconnect`. */
-  connect(port: RelayPortLike): void;
-  /** The state every connected tab is syncing against. */
-  readonly server: WeftServer;
-  /** How many tabs are being served, for a test to read. */
+import type { ClientId, Epoch, ScopeId, SessionId } from "weftdb/core/protocol";
+import {
+  createRelayProtocol,
+  digestCanonicalBytes,
+  emptyRelayState,
+  parseRowUid,
+  DEFAULT_RELAY_LIMITS,
+  InMemoryLinearizableStore,
+  RelayRuntime,
+  type Authenticator,
+  type RelayResponseSink,
+} from "weftdb/relay";
+import { demoAuthenticator } from "./auth.ts";
+import { RELAY_WIRE, isRelayWireMessage, type RelayEndpoint, type RelayWireMessage } from "./relay-port.ts";
+
+export interface DemoRelayOptions {
+  readonly authenticator?: Authenticator<string>;
+  /** A refused token and a store failure both land here. Defaults to the console. */
+  readonly onError?: (error: unknown) => void;
+  nowMs?(): number;
+}
+
+export interface DemoRelay {
+  connect(port: RelayEndpoint): void;
+  readonly runtime: RelayRuntime<string>;
   readonly connections: number;
   stop(): void;
 }
 
-/**
- * Starts a relay over one server, which is made here unless a caller has one to hand.
- *
- * Every port is served alike, because this holds the state itself. A tab that goes takes its port
- * with it and leaves nothing behind that another tab depends on.
- */
-export function serveDemoRelay(server: WeftServer = new WeftServer()): WeftDemoRelay {
-  const connections = new Map<RelayPortLike, (event: MessageEvent<unknown>) => void>();
-  /**
-   * The port whose call is being carried out, so the wake that call causes is not sent back to it.
-   * A tab that heard its own push would sync again on the strength of work it already has, and two
-   * tabs pushing in turn would keep each other syncing for as long as the page was open.
-   */
-  let calling: RelayPortLike | undefined;
-  let serving = true;
-
-  // Watching the server rather than the push that moved it is what makes a change nobody pushed
-  // reach the tabs, because a prune raising the tombstone floor advances the scope and no call
-  // carries it.
-  const unwatch = server.watch((scopeId, serverSeq) => {
-    // To every other connection rather than to the ones known to care, because the relay keeps no
-    // register of which tab is on which scope. The notice names the scope it is about, and a tab
-    // drops whatever is not its own. The alternative would be a second register, built from the
-    // same calls, and liable to go wrong.
-    for (const port of connections.keys()) {
-      if (port === calling) continue;
-      port.postMessage({ weft: "relay", type: "advanced", scopeId, serverSeq });
-    }
+export function serveDemoRelay(options: DemoRelayOptions = {}): DemoRelay {
+  const store = new InMemoryLinearizableStore(emptyRelayState());
+  const onError = options.onError ?? ((error: unknown) => console.error("weft demo relay", error));
+  const runtime = new RelayRuntime<string>({
+    core: createRelayProtocol({
+      limits: DEFAULT_RELAY_LIMITS,
+      digest: digestCanonicalBytes,
+      parseRowUid,
+      // Random per scope. This relay keeps nothing, so closing every tab of
+      // the origin retires its history, and §5.16 makes an epoch the claim
+      // that nothing before it is comparable. Deriving one from the scope id
+      // would hand a recreated scope the epoch a client still holds shadow
+      // for, and that client would treat a dead cursor as meaningful.
+      mintEpoch: () => crypto.randomUUID() as Epoch,
+    }),
+    store,
+    authenticator: options.authenticator ?? demoAuthenticator,
+    sessions: { mint: () => crypto.randomUUID() as SessionId },
+    nowMs: () => (options.nowMs === undefined ? Date.now() : options.nowMs()),
+    onAdvance: (scopeId, mover) => announce(scopeId, mover),
   });
 
-  const onMessage = (port: RelayPortLike, event: MessageEvent<unknown>): void => {
-    if (!serving) return;
-    const request = event.data;
-    if (!isRelayRequest(request)) return;
-    calling = port;
-    try {
-      port.postMessage({ weft: "relay", id: request.id, ok: true, result: perform(server, request) });
-    } catch (error) {
-      // A throw is the relay failing to answer, and it goes back as a failure so the caller's
-      // promise rejects. A push the server *refuses* never arrives here. A rejection is part of a
-      // `PushResult`, returned rather than thrown, and travels as an ordinary answer.
+  const connections = new Map<
+    RelayEndpoint,
+    { readonly clientId: ClientId; readonly listener: (event: MessageEvent<unknown>) => void }
+  >();
+  let serving = true;
+
+  /**
+   * §5.22 to every connection but the one that moved the scope. The notice is
+   * a `RelayEnvelope`, so it reaches the client core through the path a
+   * response takes.
+   */
+  const announce = (scopeId: ScopeId, mover: ClientId): void => {
+    for (const [port, connection] of connections) {
+      if (connection.clientId === mover) continue;
       port.postMessage({
-        weft: "relay",
-        id: request.id,
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      calling = undefined;
+        weft: RELAY_WIRE,
+        kind: "response",
+        envelope: { kind: "advance_envelope", scopeId },
+      } satisfies RelayWireMessage);
     }
   };
 
+  const serve = async (port: RelayEndpoint, clientId: ClientId, message: RelayWireMessage): Promise<void> => {
+    if (message.kind !== "request") return;
+    const sink: RelayResponseSink = {
+      send: async (addressed, envelope) => {
+        if (addressed !== clientId) return;
+        port.postMessage({ weft: RELAY_WIRE, kind: "response", envelope } satisfies RelayWireMessage);
+      },
+    };
+    await runtime.handle({ clientId, credential: message.token, envelope: message.envelope }, sink);
+  };
+
   return {
-    server,
+    runtime,
     get connections() {
       return connections.size;
     },
     connect: (port) => {
       if (!serving) return;
+      const clientId = crypto.randomUUID() as ClientId;
       const listener = (event: MessageEvent<unknown>): void => {
-        onMessage(port, event);
+        if (!serving) return;
+        const message = event.data;
+        if (!isRelayWireMessage(message)) return;
+        void serve(port, clientId, message).catch(onError);
       };
-      connections.set(port, listener);
+      connections.set(port, { clientId, listener });
       port.addEventListener("message", listener);
-      // A browser's `MessagePort` delivers nothing until it is started, and `addEventListener` does
-      // not start one; Node's start themselves on the first listener, so a tab left unstarted here
-      // would be a tab whose every call was answered into a queue nobody reads.
       port.start?.();
     },
     stop: () => {
       serving = false;
-      unwatch();
-      for (const [port, listener] of connections) port.removeEventListener("message", listener);
+      for (const [port, { listener }] of connections) port.removeEventListener("message", listener);
       connections.clear();
     },
   };
-}
-
-/** One call, carried out. The whole of what this relay does with what a tab sends it. */
-function perform(server: WeftServer, request: RelayRequest): RelayResults[keyof RelayResults] {
-  switch (request.op) {
-    case "handshake":
-      return server.handshake(request.argument);
-    case "push":
-      return server.push(request.argument.scopeId, [...request.argument.ops]);
-    case "pull":
-      return server.pull(request.argument.scopeId, request.argument.lastServerSeq);
-    case "snapshot": {
-      // The envelope only. The records are already in the body, and sending both would double the
-      // largest message this relay produces. The digest is what the receiving tab checks the body
-      // against, which is the one thing worth carrying twice.
-      const { snapshot: _snapshot, ...envelope } = contentAddressSnapshot(server.snapshot(request.argument.scopeId));
-      return envelope;
-    }
-  }
 }

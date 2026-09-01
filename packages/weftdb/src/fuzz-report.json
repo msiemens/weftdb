@@ -1,0 +1,91 @@
+{
+  "seed": 1,
+  "seconds": 300,
+  "kind": "exhausted",
+  "reason": "time",
+  "stats": {
+    "steps": 780984,
+    "elapsedMs": 300010,
+    "stepsPerSecond": 2603,
+    "cells": 16384,
+    "edges": 273693,
+    "corpus": 16384,
+    "evictions": 46805,
+    "maxRetryable": 3
+  },
+  "diagnostics": {
+    "picks": {
+      "bestBin": 21070,
+      "otherBin": 6600,
+      "inverse": 4871
+    },
+    "retryableBins": [
+      {
+        "retryable": 0,
+        "cells": 4095,
+        "minDepth": 0,
+        "p50Depth": 24,
+        "maxDepth": 115,
+        "meanExpands": 0.6
+      },
+      {
+        "retryable": 1,
+        "cells": 4096,
+        "minDepth": 25,
+        "p50Depth": 66,
+        "maxDepth": 243,
+        "meanExpands": 1.4
+      },
+      {
+        "retryable": 2,
+        "cells": 4096,
+        "minDepth": 53,
+        "p50Depth": 106,
+        "maxDepth": 172,
+        "meanExpands": 0.5
+      },
+      {
+        "retryable": 3,
+        "cells": 4097,
+        "minDepth": 81,
+        "p50Depth": 106,
+        "maxDepth": 176,
+        "meanExpands": 3.5
+      }
+    ],
+    "expands": {
+      "min": 0,
+      "p50": 1,
+      "p90": 4,
+      "max": 134,
+      "zero": 7392
+    },
+    "evictReasons": {
+      "overcrowded": 46805,
+      "fallback": 0,
+      "refused": 0
+    },
+    "depths": {
+      "min": 0,
+      "p50": 75,
+      "p90": 114,
+      "max": 243
+    },
+    "frontierCells": {
+      "retryable": 4097,
+      "stalled": 10,
+      "ungrounded": 19,
+      "quarantined": 2,
+      "held": 2,
+      "restartInFlight": 13889
+    },
+    "peaks": {
+      "retryable": 3,
+      "stalled": 5,
+      "ungrounded": 4,
+      "quarantined": 19,
+      "held": 11,
+      "restartInFlight": 1
+    }
+  }
+}

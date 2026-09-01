@@ -11,11 +11,10 @@
 // Every tab of the origin is told, because one scope serves all of them. A tab left on the old
 // scope goes on syncing it with any other tab that has not reset, and a demo about two tabs
 // agreeing then shows two that do not.
-import type { StorageLike } from "weftdb/client";
-import { demoKeyPrefix } from "./identity.ts";
+import { demoKeyPrefix, type KeyValueStorage } from "./identity.ts";
 
 /** The part of `Storage` a reset needs. What is in it, and taking things out of it. */
-export interface EnumerableStorage extends StorageLike {
+export interface EnumerableStorage extends KeyValueStorage {
   readonly length: number;
   key(index: number): string | null;
 }

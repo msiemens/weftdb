@@ -1,138 +1,162 @@
 ---
-title: Schema changes
-description: The schema hash handshake, and deploying a schema change without a server migration.
+title: Changing the schema
+description: What enters the schema hash, how the relay resolves a handshake, which changes are additive, and how to roll a scope back.
 sidebar:
   order: 11
 ---
 
-weftdb never runs a migration against the relay, the server devices sync through. The relay
-stores field values in one generic table and never learns an application's table shapes, so adding
-a field to a schema is a change deployed to devices, never to the relay.
-[Architecture](/concepts/architecture/) covers why the relay's own table never has to change.
+A schema change is deployed to devices. The relay stores field values as opaque bytes and never
+learns a collection's shape, so adding a field runs no migration against it.
+[Architecture](/concepts/architecture/) covers why its own tables never change.
+
+What the relay does hold is a version and a hash per scope, as fencing metadata. A device presents
+its build's pair at every handshake, and the relay decides from that pair alone whether the device
+may sync.
 
 ## Hashing the schema
 
-`schemaHash()`, from `weftdb/schema`, hashes the whole schema: `schemaVersion`, and for every
-collection its kind and, for every field, its name, `type`, `merge` annotation, `nullable` flag,
-allowed `values`, and `retentionAnchor` flag, plus every relationship's target table and its two
-field names. Fields are read as an object keyed by name, so a rename changes the hash exactly as a
-changed `type` does.
+`schemaHash(schema)` from `weftdb/schema` hashes the schema version, each collection's kind, each
+field's `type`, `merge` annotation, `nullable` flag, and allowed `values`, and each relationship's
+target table, both field names, and arity. Fields are read as an object keyed by name, so renaming
+one changes the hash exactly as changing its type does.
 
-The relay never reads the hash. It stores whatever the first device sends as an opaque string on
-the scope, the unit of data one person's devices share (see [Scopes](/concepts/scopes/)), and
-compares later hashes to it for exact equality. Catching a device on a different schema than the
-rest of its scope is the hash's only job.
+`index`, a `json` field's declared type, and a field's read-time `default` are excluded. They
+change what codegen writes and leave the hash where it was, so changing one is a change to devices
+that needs no version bump and no agreement from the relay.
 
-## Handling handshake outcomes
+## Resolving a handshake
 
-`handshakeRequest()` sends the current hash, `schema.schemaVersion`, and the device's last known
-server sequence. The relay's response reduces to one of three outcomes:
+The relay keeps a registry binding each version it has seen to the hash it first saw for that
+version, alongside the version selected for the scope. A handshake resolves against both:
 
-| Outcome    | Relay response                             | What `sync` and `syncWith` do                          |
-| ---------- | ------------------------------------------ | ------------------------------------------------------ |
-| `continue` | `{ ok: true }`                             | Push queued writes, then pull                          |
-| `resync`   | `{ ok: false, reason: "resync_required" }` | Pull a full copy of the scope before applying anything |
-| `abort`    | `{ ok: false, reason: "schema_mismatch" }` | Return immediately                                     |
+| The presented pair                               | Outcome                                             |
+| ------------------------------------------------ | --------------------------------------------------- |
+| A version in the registry, with a different hash | Refused as `schema_hash_mismatch`                   |
+| Any pair, on a scope with no schema yet          | Adopted and registered                              |
+| The selected version, with its bound hash        | Accepted                                            |
+| A version below the selected one                 | Refused as `schema_mismatch`                        |
+| A version above the selected one, while pinned   | Refused as `schema_upgrade_blocked`                 |
+| A version above the selected one                 | Adopted, and the scope's schema generation advances |
 
-:::caution
-An `abort` outcome throws nothing and logs nothing. `sync` and `syncWith` return before pushing or
-pulling, leaving unsent writes exactly where they were. A device stuck here looks like it syncs
-normally on every open, and nothing moves until its code changes.
-:::
+A refusal reaches the device as `SyncStatus.schemaRefusal`, carrying one of those three values. A
+refused device pushes nothing until it runs a build the relay accepts. It still takes a writer fence
+where it needs one to settle work authored before the refusal, which
+[Writers and recovery](/concepts/writers-and-recovery/) covers. Writes keep succeeding throughout,
+and they accumulate. Render the refusal, or the application looks like one whose edits stopped
+reaching anybody.
 
-## Reconciling the database on open
+A device the relay has never told a schema generation holds its writes instead of authoring them:
+accepted, durable, and visible, with no protocol attempt for them.
+[Writing data](/guides/writing-data/) covers what a held write is and how it reads off `SyncStatus`.
 
-Before a device's first sync after an upgrade, its local SQLite database only has the columns an
-earlier schema created. `SqliteClientStore.installSchema()` creates any table the current schema
-adds, and adds whatever column that schema expects and an existing table lacks. That covers the
-field itself, its `_weft_hlc_<field>` stamp column, and the `_weft_relay_<field>` and
-`_weft_relay_hlc_<field>` columns holding the value the relay last reported. This runs on
-every open, so a device that skipped several schema versions while offline catches up in one pass.
+Once a version has been accepted for a scope, that association is protocol history. Re-releasing
+one version number with a second contract is what `schema_hash_mismatch` refuses, whatever version
+is selected at the time.
 
-Reconciliation only ever adds a column. It does not compare an existing column's stored type
-against the field's current one, and it never drops or renames a column.
+## Reconciling the local database
+
+A device that upgrades finds a local database holding the columns an earlier schema created.
+Opening it creates every table the current schema adds, and adds every column an existing table
+lacks: the domain column, and the `_weft_relay_<field>` and `_weft_relay_hlc_<field>` columns
+holding what the relay last reported for it.
+
+This runs on every open, so a device that skipped several versions while offline catches up in one
+pass. It only ever adds. It does not compare an existing column's declared type against the
+field's, and it drops and renames nothing.
+
+A column a schema edit adds is empty for every row written before it. That is absence rather than
+null, so a non-nullable field added later needs a read-time `default` for those rows to decode.
+
+## Choosing an additive change
+
+`lintAdditiveEvolution` from `weftdb/codegen` compares two schema definitions and reports what is
+not additive. `weft generate` runs it against `weft.lock.json` and writes nothing where it reports
+anything; `weft doctor` runs it and exits non-zero:
+
+| Change                                  | Reported as                      |
+| --------------------------------------- | -------------------------------- |
+| Removing a collection                   | `removed_collection`             |
+| Removing a field                        | `removed_field`                  |
+| Changing a field's type                 | `changed_field_type`             |
+| Changing a field's merge annotation     | `changed_field_merge`            |
+| Making a nullable field required        | `field_became_required`          |
+| Adding a required field with no default | `required_field_without_default` |
+| Changing an enum's allowed values       | `changed_enum_values`            |
+
+Adding a collection, adding a nullable field, and adding a field with a `default` pass. Renaming a
+field reads as a removal and an addition, so carry the value over in application code and keep the
+old field until every device has been through the change.
+
+A build step that has its own opinion about when to check calls the function directly:
+
+```ts title="scripts/lint-schema.ts"
+import { readFile } from "node:fs/promises";
+import { lintAdditiveEvolution } from "weftdb/codegen";
+import type { SchemaDefinition } from "weftdb/schema";
+import { schema } from "../src/schema.ts";
+
+const previous = JSON.parse(await readFile("src/generated/weft.lock.json", "utf8")) as SchemaDefinition;
+const issues = lintAdditiveEvolution(previous, schema);
+for (const issue of issues) {
+  process.stderr.write(`${issue.path}: ${issue.message} [${issue.code}]\n`);
+}
+process.exitCode = issues.length === 0 ? 0 : 1;
+```
 
 ## Deploying a schema change
 
-1. Edit the schema and raise `schemaVersion`, the second argument to `defineSchema()`. The relay
-   adopts a new hash only when the version rises; an equal version with a changed hash mismatches
-   permanently.
-2. Run `weft generate` to refresh the artifacts. [Generating artifacts](/guides/generating-artifacts/)
-   lists what it writes.
-3. Ship the new build however the application is normally deployed. weftdb has no separate deploy
-   step of its own.
-4. The first device to sync on the new build rolls the scope forward: the relay adopts the higher
-   `schemaVersion` and its hash the moment it sees them.
-5. Every other device gets `schema_mismatch` until it runs the new build too. A device offline
-   throughout the change is in the same position once it reconnects: its handshake depends only on
-   which build it is running, not on how long it was gone.
+1. Edit the schema, and raise the version, the second argument to `defineSchema`. A hash change
+   under an unchanged version is refused permanently.
+2. Run `weft generate` to refresh the artifacts, and commit them with the schema edit.
+3. Ship the new build the way the application is normally deployed. There is no separate step.
+4. The first device to hand the relay the new pair rolls the scope forward, and the scope's schema
+   generation advances with it.
+5. Every other device is refused with `schema_mismatch` until it runs the new build. A device that
+   was offline throughout the change is in the same position when it returns, because the handshake
+   reads which build it runs and not how long it was away.
 
 ```ts title="src/schema.ts"
-import { defineSchema, S, type DatabaseOf } from "weftdb/schema";
+import { defineSchema, S } from "weftdb/schema";
 
 export const schema = defineSchema(
   {
-    tasks: S.collection({
+    todos: S.collection({
       title: S.string(),
-      notes: S.string({ merge: "diff3" }),
-      rank: S.string({ merge: "fracIndex" }),
-      done: S.boolean(), // the new field
+      notes: S.string({ merge: "diff3", default: "" }),
+      done: S.boolean(),
+      rank: S.string({ index: true }),
+      // Added in version 2, so existing rows carry no value for it.
+      assignee: S.string({ nullable: true }),
     }),
   },
-  2, // was 1
+  2,
 );
-
-export type Database = DatabaseOf<typeof schema>;
 ```
-
-## Sequencing updates before the handshake
-
-A rarely opened device is the one most likely to still be running an old build: whatever bundle a
-service worker served at startup is the code computing the handshake's hash, regardless of what
-has already shipped. Calling `sync` or `syncWith` before a background update check has finished
-runs the handshake against that stale build, on every open, even after a newer one has been
-fetched.
 
 :::caution
-Because the abort is silent, this reads as a device that fails to sync on every single open. Wait
-for the update to finish applying, so the code sending the handshake is the code that matches the
-deployed hash, before the first `sync` or `syncWith` call of a session.
+A device running a stale bundle computes the handshake from that bundle. Wait for a service worker
+update to finish applying before opening the database, or the device presents the old pair on every
+start after the new build has shipped.
 :::
 
-## Recovering a scope with `weft set-schema-hash`
+## Rolling a scope back
 
-The handshake has no path to move a scope's schema version backward: a lower version always
-mismatches, whatever the hash. Rolling code back after a bad deploy therefore needs an operator to
-move the scope directly. `weft set-schema-hash --scope <id> --hash <hash> --version <version>`
-prints the SQL that does it, or writes it with `--out`, to run against the relay's own SQLite
-file, the one passed to `weft serve --db`.
+The handshake has no path to move a scope's version backwards; a lower version always mismatches.
+Moving one back is an operator action against the relay's runtime.
 
-```sh
-$ npx weft set-schema-hash --scope user-1 --hash 3f2a9c1b8e --version 3
+```ts title="src/rollback.ts"
+import type { SchemaHash, SchemaVersion, ScopeId } from "weftdb/core/protocol";
+import type { RelayRuntime } from "weftdb/relay";
 
-INSERT INTO scope_state (scope_id, server_seq, tombstone_floor_seq, schema_hash, schema_version)
-VALUES ('user-1', 0, 0, '3f2a9c1b8e', 3)
-ON CONFLICT(scope_id) DO UPDATE SET
-  schema_hash = excluded.schema_hash,
-  schema_version = excluded.schema_version;
+export function rollback(runtime: RelayRuntime<string>, scope: string, version: number, hash: string): Promise<void> {
+  return runtime.rollbackSchema(scope as ScopeId, version as SchemaVersion, hash as SchemaHash);
+}
 ```
 
-## Choosing what is safe to change
+`rollbackSchema` accepts a pair already in the scope's registry and refuses anything else, so it
+cannot be a second route to changing what a released version means. It advances the schema
+generation and pins the selection.
 
-| Change                      | What the client does locally                                  | Position                                                                                                                                                                    |
-| --------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Adding a field              | Adds the missing column on next open                          | Safe: the supported path                                                                                                                                                    |
-| Removing a field            | Leaves the old column and its data in place                   | Safe: nothing is dropped, though the evolution check below flags it                                                                                                         |
-| Renaming a field            | Leaves the old column, starts the new one empty               | Not safe as a plain rename: treat it as a remove and an add, migrating the value in application code if it must carry over                                                  |
-| Changing a merge annotation | Adds no column: every field already carries the same sidecars | Safe at the storage layer                                                                                                                                                   |
-| Changing a field's type     | Leaves the existing column's declared type as it was          | Not safe once a device has already stored the field under the old type                                                                                                      |
-| Changing an enum's values   | Leaves the existing column's `CHECK` constraint as it was     | Not safe: the old column refuses a value the new build writes. The allowed values are part of the schema hash, so the version gate below is what keeps the two builds apart |
-
-`lintAdditiveEvolution()`, from `weftdb/codegen`, compares two schema definitions and reports every
-non-additive change: a removed collection or field, a changed `type` or `merge`, a changed set of
-enum values, and a field that went from nullable to required. No `weft` command runs it
-automatically; an application wires it into its own build to enforce it.
-
-The version gate is what makes any of this safe to roll out. Once a newer version has landed on a
-scope, a device on the previous one cannot push or pull until it updates, so no two schema
-versions ever write to the same scope at once.
+While a scope is pinned, a handshake presenting a higher version is refused with
+`schema_upgrade_blocked` rather than rolling the scope forward again. Nothing lifts the pin. A
+further `rollbackSchema` call moves the selection to another registered pair, and pins that one.

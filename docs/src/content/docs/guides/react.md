@@ -1,169 +1,195 @@
 ---
-title: React
-description: Generated query hooks, row identity, notification coalescing, writing from a handler, and the editing cases that need care.
+title: Using React
+description: Mounting the provider, binding a generated store, writing from a handler, rendering sync status, and editing a diff3 field.
 sidebar:
   order: 5
 ---
 
-`weft generate` writes one hook per collection into the generated bindings, next to the row type
-and the decoder it reads with. The todo list demo reads its list with the generated `useTodos`:
+`weftdb-react` holds the open database for a subtree and binds the framework-free stores
+`weft generate` writes. It exports `WeftProvider`, `useWeft`, `useWeftDatabase`,
+`useWeftQueryContext`, `useWeftStatus`, and `conflictsIn`, and nothing else.
 
-```tsx
-const todos = useTodos(store.source, "rank").map((row) => store.view(row));
+There is no query hook and no mutation hook. A read is a store passed to `useWeft`, and a write is
+a generated mutator called with the database.
+
+## Mounting the provider
+
+Opening a database is asynchronous and application-shaped, so `WeftProvider` takes one that is
+already open. Await it before the first render and suspend or splash around that await with
+whatever the application already uses:
+
+```tsx title="src/main.tsx"
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { WeftProvider } from "weftdb-react";
+import { App } from "./app.tsx";
+// `openTodoApp` opens this tab's database; see "Storing data on the device".
+import { openTodoApp } from "./store.ts";
+
+const container = document.querySelector("#root");
+if (container === null) throw new Error("the page has no #root to mount into");
+
+const app = await openTodoApp(window);
+
+createRoot(container).render(
+  <StrictMode>
+    <WeftProvider database={app.db}>
+      <App />
+    </WeftProvider>
+  </StrictMode>,
+);
 ```
 
-`store.source` is a `WeftSource`, the shape every generated hook takes as its first argument.
-`useTodos` itself is a thin wrapper:
+`useWeftDatabase<AppSchema>()` reads that database back, typed on the application's schema. The
+context holds it as the general `SchemaShape`, so the type argument is what restores the row types
+a mutator checks against. `useWeftQueryContext()` returns `db.query` alone, for a component that
+reads and never writes.
 
-```ts
-export function useTodos(source: WeftSource, orderBy: TodosField = "id"): readonly TodosRow[] {
-  return useWeftRows(source, todosQuery(orderBy), decodeTodos);
+## Reading rows in a component
+
+`useWeft` subscribes to a store and returns its current value. Build the store from `db.query`
+through a generated `watch<Collection>`, as [Reading data](/guides/reading-data/) covers:
+
+```tsx title="src/todo-list.tsx"
+import { useMemo, type ReactNode } from "react";
+import { useWeft, useWeftDatabase } from "weftdb-react";
+import type { AppSchema } from "./generated/client.ts";
+import { todosStore } from "./store.ts";
+
+export function TodoList(): ReactNode {
+  const db = useWeftDatabase<AppSchema>();
+  const todos = useWeft(useMemo(() => todosStore(db), [db]));
+  return (
+    <ul>
+      {todos.map((todo) => (
+        <li key={String(todo.rowUid)}>{todo.title}</li>
+      ))}
+    </ul>
+  );
 }
 ```
 
-Hold the source rather than rebuilding it per read. `useSyncExternalStore` re-subscribes whenever
-the object it was given is a new one, so a getter returning a fresh literal every render tears down
-and reopens the subscription on every pass.
+Store identity is held by the query layer, keyed on the query context and the statement's compiled
+SQL and parameters. A narrowing callback that compiles a fresh statement on every render therefore
+still resolves to one store and one subscription, and two components reading the same list share
+both.
 
-`weftdb-react` also exports `useWeftQuery(source, key)` directly, for a value cached outside the
-row query engine: `source` is anything with a `getSnapshot(key)` and a `subscribe(key, listener)`,
-such as the package's own `QueryCache`. `useWeftSuspenseQuery` wraps the same pattern, throwing
-`source.load(key)` while `getSnapshot` answers `undefined`, so one call site opts into Suspense on
-its own. [Reading data](/guides/reading-data/) covers the query surface itself.
+A snapshot is stable between two reads that observed no change, so `useSyncExternalStore` under
+`useWeft` cannot tear, and an unchanged row is the same object it was on the previous render.
+`React.memo` on a row component then costs a reference comparison rather than a repaint.
 
-## Keeping re-renders cheap
-
-Running a query over a few thousand rows costs microseconds. What costs more is the round trip
-into the `SharedWorker` that holds the device's database
-([Storage on the device](/guides/device-storage/)). The other cost is a component re-rendering a
-row that has not changed.
-
-The engine keeps that cost proportional to what changed, not to the result size. It reports a
-query's change as `added`, `removed`, and `changed` row ids, so a result that gained one row costs
-one row. A write bumps the revision counter, `_weft_rev`, of the row it touches and of no other,
-which is what decides whether a row is handed back as the object it already was.
-
-An unchanged row keeps the same object reference across renders, a stronger guarantee than value
-equality. `React.memo` skips a row component's render when a prop is `===` to the one it rendered
-with last, so an unchanged row costs a reference comparison rather than a repaint.
-
-## Subscribing without tearing
-
-Every generated hook is `useSyncExternalStore` underneath, through `useWeftQuerySnapshot`, and
-`getSnapshot` always answers from a cache rather than recomputing.
-
-React can call a component's render function more than once for one update, including
-concurrently with another update in progress. `useSyncExternalStore` requires `getSnapshot` to
-answer identically each time it is asked about one store state. Answering from the cache is what
-makes that possible: two calls inside one render pass see the same object, tearing-free.
-
-## Coalescing notifications
-
-A write does not notify a query's subscribers directly. The storage worker applies the mutation,
-commits it, and pushes back the rows that moved; the mirror applies that push and wakes the
-subscriptions. An incoming batch over the sync socket arrives the same way, and a finished sync,
-incremental or a full snapshot resync alike, wakes them exactly once. The engine flushes at most
-once per microtask, however many wake-ups arrive before it runs.
-
-A burst of local writes inside one transaction, or a batch of remote rows, reaches a subscribed
-component as one re-render, not one per row.
+:::note
+Reads are synchronous once the database is open, so there is no per-query Suspense. Suspend once,
+around the await that opens the database.
+:::
 
 ## Writing from an event handler
 
-Every mutator returns a promise, and a DOM handler has nowhere to await one. Discard it with
-`void`, which is the form `@typescript-eslint/no-floating-promises` requires a call site to write:
+A generated mutator takes the database as its first argument, which is why no hook wraps it. Every
+mutator returns a promise, and a DOM handler has nowhere to await one, so discard it with `void`:
 
 ```tsx title="src/done-button.tsx"
-import { todos } from "./store.ts";
+import type { ReactNode } from "react";
+import { useWeftDatabase } from "weftdb-react";
+import type { RowUid } from "weftdb/client";
+import type { AppSchema } from "./generated/client.ts";
+import { updateTodos } from "./generated/mutators.ts";
 
-export function DoneButton({ id, done }: { id: string; done: boolean }) {
-  return <button onClick={() => void todos.update(id, { done: !done })}>{done ? "Undo" : "Done"}</button>;
+export function DoneButton(props: { readonly rowUid: RowUid; readonly done: boolean }): ReactNode {
+  const db = useWeftDatabase<AppSchema>();
+  const toggle = (): void => {
+    void updateTodos(db, props.rowUid, { done: !props.done });
+  };
+  return <button onClick={toggle}>{props.done ? "Undo" : "Done"}</button>;
 }
 ```
 
-Nothing above renders from the promise. The row this button shows arrives on the worker's next
-push, which the mirror applies once the write has committed. Await the promise where the handler
-has something left to do: a dialog that closes on success, or a message that reports a refusal.
-[Writing data](/guides/writing-data/) covers what resolving and rejecting each mean.
+Nothing above renders from that promise. The write is durable and visible when it resolves, and the
+row reaches the component through the store it is already subscribed to. Await it where the handler
+has something left to do, such as closing a dialog, or catching a `MutationError` to report a
+refusal.
 
-## Editing a field that merges three ways
+## Rendering sync status
 
-A field marked `merge: "diff3"` in its schema, such as the demo's `notes`
-([merge model](/concepts/merge-model/)), can receive a remote edit mid-sentence. Applying it
-straight to the input would move text under the caret, so the demo buffers it with
+`useWeftStatus()` returns the current `SyncStatus` and re-renders when a field of it moves. The
+projection allocates a fresh object on every read, so the store compares field by field and hands
+back the previous object where nothing changed.
+
+```tsx title="src/status-bar.tsx"
+import type { ReactNode } from "react";
+import { useWeftDatabase, useWeftStatus } from "weftdb-react";
+import type { AppSchema } from "./generated/client.ts";
+
+export function StatusBar(): ReactNode {
+  const db = useWeftDatabase<AppSchema>();
+  const status = useWeftStatus();
+  return (
+    <p>
+      <button onClick={() => void db.setOnline(!status.online)}>{status.online ? "online" : "offline"}</button>
+      {status.outstandingPhases.length > 0 ? <span>syncing</span> : <span>idle</span>}
+      {status.pendingIntentCount > 0 ? <span>{status.pendingIntentCount} unsent</span> : null}
+    </p>
+  );
+}
+```
+
+`quarantinedCount`, `resyncRequired`, and `blockedClock` are the fields a person cannot recover
+from unaided, and [Handling conflicts](/guides/handling-conflicts/) covers what to offer for each.
+
+## Editing a diff3 field
+
+A field annotated `merge: "diff3"` can receive another device's edit while the caret is inside it.
+Applying that value straight to the input moves text under the caret, so hold it with
 `Diff3EditorBuffer` instead:
 
-```tsx
-// from useBufferedField's returned handlers
-onFocus: () => buffer.current.focus(),
-onBlur: () => {
-  const edited = draft !== committed.current;
-  send(draft);
-  const held = buffer.current.blur();
-  const last = held.at(-1);
-  if (!edited && last !== undefined) {
-    committed.current = last.value;
-    setDraft(last.value);
-  }
-},
-```
+```tsx title="src/notes-field.tsx"
+import { useEffect, useRef, useState } from "react";
+import { Diff3EditorBuffer, type RowUid } from "weftdb/client";
+import type { FieldName, TableName } from "weftdb/client/query";
 
-While the field is focused, `receiveRemote` holds every arriving value rather than applying it.
-That includes the echo of the field's own write coming back through the query, which is how the
-subscription recognises its own write instead of overwriting the caret with it. `blur` returns
-whatever was held, applied only if nothing was typed locally since. Typing is debounced 600 ms past
-the last keystroke and always flushed on blur, so a word in progress is one write.
+const TODOS = "todos" as TableName;
+const NOTES = "notes" as FieldName;
 
-:::caution
-The demo flushes on blur only. An application also needs to flush on unmount and on
-`visibilitychange`, or an edit made right before a tab is backgrounded is lost with it.
-:::
+export function useNotesDraft(rowUid: RowUid, value: string): [string, (next: string) => void] {
+  const [draft, setDraft] = useState(value);
+  const buffer = useRef(new Diff3EditorBuffer());
 
-## Reordering a sorted list
+  useEffect(() => {
+    for (const edit of buffer.current.receiveRemote({ tableName: TODOS, rowUid, fieldName: NOTES, value })) {
+      setDraft(edit.value);
+    }
+  }, [rowUid, value]);
 
-`rank`, the field `todos` is ordered by, is written so a reorder changes one value between its new
-neighbours rather than renumbering the list. The demo's up and down buttons call `moveTodos`:
-
-```ts title="src/generated/bindings.ts"
-export async function moveTodos(
-  mutators: TodosMutators,
-  rows: readonly TodosRow[],
-  index: number,
-  direction: "up" | "down",
-  device: DeviceId,
-): Promise<void> {
-  const rankOf = (row: TodosRow | undefined) => (row === undefined ? null : rankString(String(row["rank"])));
-  const moving = rows[index];
-  const neighbour = rows[direction === "up" ? index - 1 : index + 1];
-  if (moving === undefined || neighbour === undefined) return;
-  const beyond = rows[direction === "up" ? index - 2 : index + 2];
-  const [before, after] = direction === "up" ? [beyond, neighbour] : [neighbour, beyond];
-  await mutators.update(String(moving["id"]), { rank: rankBetween(rankOf(before), rankOf(after), device) });
+  // The caller wires `focus` and `blur` on the input to the buffer, and debounces
+  // the write; see the todo list demo for the whole hook.
+  return [draft, setDraft];
 }
 ```
 
-`moveTodos` hands back the promise of the one write it makes, so a button discards it with `void`
-on the same terms as any other handler.
+`receiveRemote` returns the arriving values while the field is unfocused and holds them while it is
+focused. `blur()` returns whatever it held, for the caller to apply where nothing was typed
+locally in the meantime. Flush the pending write on unmount and on `visibilitychange` as well as on
+blur, or an edit made just before a tab is backgrounded goes with it.
 
-A pointer-drag version of the same list needs one thing this button pair does not. The query's
-rows have to stay frozen while the drag is in progress, with any update that arrives applied only
-on drop. Otherwise a remote reorder could resort the row out from under the pointer mid-drag.
-[Writing data](/guides/writing-data/) covers `moveTodos` and `nextTodosRank` in full.
+## Showing conflict markers
 
-## Running across multiple tabs
+Two devices editing the same lines of a `diff3` field leave marker syntax in the text itself, and
+nothing else records that the row is in that state. `hasConflictMarkers(value)` answers for one
+decoded field:
 
-One `SharedWorker` per origin holds the database, and every tab connects a port of its own to it.
-A component reads the same rows and writes through the same outbox in every tab, and a tab has no
-coordination of its own to do. [Multi-tab coordination](/concepts/multi-tab/) covers what one
-worker per origin settles.
+```ts
+import { hasConflictMarkers } from "weftdb/client";
 
-A browser may stop a `SharedWorker` under memory pressure, which closes every port to it at once.
-`openWeftDatabase` constructs one at the same URL again, and the mirror re-hydrates and registers
-every watched statement with whichever worker answers, so each `use<Collection>Query` re-renders
-with the rows that worker reports. A request in flight when the previous worker went away rejects
-rather than resolving, because the tab cannot know whether the write landed. That rejection reaches
-the mutator's own caller, and `onError` where nobody kept the promise.
+const conflicted = hasConflictMarkers(todo.notes);
+```
 
-The demo sidesteps this rather than exercising it: each tab opens its own database under a
-namespace of its own, so tabs sync as separate devices through the relay instead of sharing one
-on-device database.
+`conflictsIn(rows)` from `weftdb-react` answers for a list of `MaterializedRow`, returning the row,
+field, and value of every marked `diff3` field it finds. It is a plain function over rows the
+caller already holds, so it subscribes to nothing and works outside React.
+
+## Running in several tabs
+
+One `SharedWorker` per origin holds the database, and every tab reaches it over a port of its own.
+A component reads the same rows and writes through the same client in every tab, and a tab
+coordinates nothing itself. [Multi-tab coordination](/concepts/multi-tab/) covers what one worker
+per origin settles.

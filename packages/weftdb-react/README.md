@@ -2,65 +2,117 @@
 
 React bindings for WeftDB.
 
+`src/index.tsx` is the whole package: a provider holding one open database for a subtree, `useWeft`
+to subscribe to the framework-free stores `weft generate` writes, and the accessors around them.
+There is no query hook and no mutation hook. A read is a generated store passed to `useWeft`, and a
+write is a generated mutator called with the database.
+
 ## Install
 
 Use with `react` and `weftdb`.
 
-## Query Rows
+## Provider
+
+Opening a database is asynchronous and application-shaped, so `WeftProvider` takes one that is
+already open. Await it before the first render, behind whatever splash or Suspense boundary the
+application already has:
 
 ```tsx
-import { queryKey } from "weftdb/client";
-import { useWeftRows, type WeftSource } from "weftdb-react";
-import { decodeTasks } from "./generated/bindings.ts";
-import { schema } from "./schema.ts";
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { WeftProvider } from "weftdb-react";
+import { TaskList } from "./task-list.tsx";
+import { openApp } from "./store.ts";
 
-const tasksQuery = queryKey(schema, "tasks", ["id", "title", "notes"]);
+const container = document.querySelector("#root");
+if (container === null) throw new Error("the page has no #root to mount into");
 
-export function TaskList({ source }: { source: WeftSource }) {
-  const tasks = useWeftRows(source, tasksQuery, decodeTasks);
+const app = await openApp();
+
+createRoot(container).render(
+  <StrictMode>
+    <WeftProvider database={app.db}>
+      <TaskList />
+    </WeftProvider>
+  </StrictMode>,
+);
+```
+
+`useWeftDatabase<AppSchema>()` reads that database back under the application's schema. The context
+holds it as the general `SchemaShape`, so the type argument is what restores the row types a mutator
+checks against. `useWeftQueryContext()` returns `db.query` alone, for a component that reads and
+never writes.
+
+## Reading and Writing
+
+`useWeft` subscribes to a store and returns its current value. The stores are the generated
+`watch<Collection>` functions run against `db.query`, and the generated mutators take the database
+as their first argument, which is why no hook wraps them:
+
+```tsx
+import { useMemo, type ReactNode } from "react";
+import { useWeft, useWeftDatabase } from "weftdb-react";
+import type { AppSchema } from "./generated/client.ts";
+import { watchTasks } from "./generated/hooks.ts";
+import { updateTasks } from "./generated/mutators.ts";
+
+export function TaskList(): ReactNode {
+  const db = useWeftDatabase<AppSchema>();
+  const tasks = useWeft(useMemo(() => watchTasks(db.query, (statement) => statement.orderBy("title")), [db]));
 
   return (
     <ul>
       {tasks.map((task) => (
-        <li key={task.id}>{task.title}</li>
+        <li key={String(task.rowUid)}>
+          <button type="button" onClick={() => void updateTasks(db, task.rowUid, { done: !task.done })}>
+            {task.done ? "Undo" : "Done"}
+          </button>
+          {task.title}
+        </li>
       ))}
     </ul>
   );
 }
 ```
 
-## Generic Subscription
+Store identity is held by the query layer, keyed on the query context and the compiled statement's
+SQL and parameters, so a narrowing callback that compiles a fresh statement on every render still
+resolves to one store and one subscription. Two reads that saw no change return the same snapshot
+array, so `useWeft` cannot tear.
+
+Reads are synchronous once the database is open, so nothing suspends per query. Suspend once, around
+the await that opens the database.
+
+## Status
+
+`useWeftStatus()` returns the current `SyncStatus` and re-renders when a field of it moves. The
+projection allocates a fresh object on every read, so the store compares field by field and hands
+back the previous object where nothing changed:
 
 ```tsx
-import { useWeftQuery, type SubscriptionSource } from "weftdb-react";
+import type { ReactNode } from "react";
+import { useWeftDatabase, useWeftStatus } from "weftdb-react";
+import type { AppSchema } from "./generated/client.ts";
 
-export function Counter({ source }: { source: SubscriptionSource<number, "count"> }) {
-  const count = useWeftQuery(source, "count");
-  return <span>{count}</span>;
+export function StatusBar(): ReactNode {
+  const db = useWeftDatabase<AppSchema>();
+  const status = useWeftStatus();
+
+  return (
+    <p>
+      <button type="button" onClick={() => void db.setOnline(!status.online)}>
+        {status.online ? "online" : "offline"}
+      </button>
+      {status.pendingIntentCount > 0 ? <span>{status.pendingIntentCount} unsent</span> : null}
+    </p>
+  );
 }
-```
-
-## Suspense
-
-```tsx
-import { useWeftSuspenseQuery } from "weftdb-react";
-
-const value = useWeftSuspenseQuery(source, key);
 ```
 
 ## Conflicts
 
-```tsx
-import { useWeftConflicts } from "weftdb-react";
-
-const conflicts = useWeftConflicts(rows);
-```
-
-## Cache
-
-```ts
-import { QueryCache } from "weftdb-react";
-
-const cache = new QueryCache<string>();
-cache.set("status", "ready");
-```
+Two devices editing the same lines of a `merge: "diff3"` field leave marker syntax in the text
+itself, and nothing else records that the row is in that state. `conflictsIn(rows)` walks a list of
+`MaterializedRow` and returns the row, field and value of every field that still holds markers. It
+is a plain function over rows the caller already has, so it subscribes to nothing and works outside
+React; `hasConflictMarkers` from `weftdb/client` answers the same question for one decoded field.

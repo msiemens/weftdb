@@ -1,0 +1,35 @@
+/**
+ * Query-layer exports. Named exports only, matching `client/index.ts`: a
+ * generated or hand-written hook imports a fixed list, not whatever these
+ * files happen to export today.
+ */
+
+export type { RowSource, QueryContext, ExternalStore } from "./source.ts";
+export { useWeftQuerySnapshot, mapExternalStore, combineExternalStores, observedStore } from "./source.ts";
+
+// Branded `FieldName`/`TableName` key `MaterializedRow` and `QueryKey`;
+// anything reading those shapes needs them beside the row types.
+export type { FieldName, TableName } from "../../core/protocol/index.ts";
+
+export type {
+  LocalRow,
+  MaterializedRow,
+  QueryDelta,
+  QueryKey,
+  QuerySnapshot,
+  ReactiveSqlQuery,
+  RowSelect,
+} from "./subscriptions.ts";
+export {
+  queryKey,
+  reactiveSqlQuery,
+  RowIdentityCache,
+  SubscriptionEngine,
+  executorRowSelect,
+} from "./subscriptions.ts";
+
+export type { RowUidQuery } from "./kysely.ts";
+export { LIVENESS_STATE_COLUMN, compileOnlyKysely } from "./kysely.ts";
+
+export type { CompiledQuery } from "./compiled.ts";
+export { queryCacheKey } from "./compiled.ts";
