@@ -45,9 +45,10 @@ where it needs one to settle work authored before the refusal, which
 and they accumulate. Render the refusal, or the application looks like one whose edits stopped
 reaching anybody.
 
-A device the relay has never told a schema generation holds its writes instead of authoring them:
-accepted, durable, and visible, with no protocol attempt for them.
-[Writing data](/guides/writing-data/) covers what a held write is and how it reads off `SyncStatus`.
+A device holds its writes instead of authoring them when the relay has never told it a schema
+generation, and for as long as a refusal stands. A held write is accepted, durable, and visible,
+with no protocol attempt for it. [Writing data](/guides/writing-data/) covers what a held
+write is and how it reads off `SyncStatus`.
 
 Once a version has been accepted for a scope, that association is protocol history. Re-releasing
 one version number with a second contract is what `schema_hash_mismatch` refuses, whatever version

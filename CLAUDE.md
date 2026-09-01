@@ -28,7 +28,9 @@ directions.
 
 ## Code comments
 
-You are most strictly prohibited from writing ANY comments in source code.
+You are most strictly prohibited from writing ANY comments in source code OTHER THAN brief comments that
+refer to a specific spec section. You MAY NOT narrate your reasoning behind a function's design or
+implementation.
 
 ## Briefing subagents
 
