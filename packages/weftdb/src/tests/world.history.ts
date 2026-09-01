@@ -25,7 +25,7 @@ import type { ClientEnvelope, RelayEnvelope, SnapshotResponse } from "../core/pr
 import { carrierOf } from "../core/client/index.ts";
 import type { RelayState, ScopeState } from "../core/relay/index.ts";
 import { compareHlc, fieldKey, findWriter, hlcEqual, rowKey, type WorldCommand, type WorldState } from "./world.ts";
-import { bytesEqual, DEFAULT_WORLD_CONFIG, SCOPE_ID, valueDigest } from "./world.fixtures.ts";
+import { DEFAULT_WORLD_CONFIG, SCOPE_ID, valueDigest } from "./world.fixtures.ts";
 
 export interface WorldHistoryFailure {
   readonly name: string;
@@ -1146,11 +1146,6 @@ export function stepHistory<LocalMutation>(
                       "hist_exact_base_ancestry [§4.7, §8.22]",
                       `${attemptId} op ${index} was applied over ${fieldAddress} with base hlc=${hlcMatches ? "match" : "MISMATCH"} hash=${hashMatches ? "match" : "MISMATCH"}${hashMatches && !hlcMatches ? ": value ABA impersonating an older version" : ""}`,
                     );
-                  }
-                  if (hlcMatches && hashMatches && !bytesEqual(record.value, record.value)) {
-                    // Unreachable; keeps the byte comparison honest if the
-                    // digest is ever weakened to a non-injective function.
-                    add("hist_exact_base_ancestry [§4.7, §8.22]", "digest collision");
                   }
                 }
               }
