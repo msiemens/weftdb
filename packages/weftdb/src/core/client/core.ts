@@ -36,6 +36,7 @@ import {
   hasPendingDependents,
   prepareRewindAbort,
   reconcileRetryables,
+  retryStaleSchemaGeneration,
   ABORT_REASON_DOOMED,
   ABORT_REASON_RETRY_EXHAUSTED,
   ABORT_REASON_REWIND,
@@ -1020,7 +1021,7 @@ function receiveEnvelope(state: ClientState, envelope: RelayEnvelope, ctx: Autho
     body.kind === "attempt_identity_conflict" ||
     body.kind === "push_protocol_error"
   ) {
-    return admitPushResponse(state, body);
+    return admitPushResponse(state, carrier, body, ctx);
   }
 
   if (body.kind === "txn_status") return admitTxnStatus(state, carrier, body);
@@ -1216,7 +1217,9 @@ function slotStateFor(receipt: AttemptReceipt): SlotState {
 
 function admitPushResponse(
   state: ClientState,
+  carrier: ActiveCarrier,
   body: Extract<SessionRelayBody, { kind: `push_${string}` } | { kind: "attempt_identity_conflict" }>,
+  ctx: AuthoringContext,
 ): ClientTransition {
   const closed = closeCarrier(state, "push");
   const untouched: ClientTransition = {
@@ -1250,6 +1253,23 @@ function admitPushResponse(
       effects: [],
       durableChanged: true,
     };
+  }
+  // §7.6 / §7.5 / §7.7: the carrier names the slot this response is about,
+  // since `push_protocol_error` itself carries no writer/slot identity.
+  // `retryStaleSchemaGeneration` re-stamps it once a later handshake has
+  // granted a newer generation than the one this attempt was authored with.
+  if (body.kind === "push_protocol_error" && body.code === "schema_generation_changed") {
+    const generation = closed.durable.schemaGeneration;
+    const config = ctx.authoring;
+    if (generation === null || config === undefined || carrier.kind !== "push") return untouched;
+    const found = findSlotRecord(closed.durable, carrier.writerId, carrier.deviceTxnSeq);
+    if (found === null) return untouched;
+    const [id, txn] = found;
+    const attempt = currentAttempt(txn);
+    if (attempt === null || attempt.attemptNo !== carrier.attemptNo || !slotAcceptsOutcome(txn)) return untouched;
+    const repaired = retryStaleSchemaGeneration(closed.durable, id, txn, generation, config);
+    if (repaired === null) return untouched;
+    return notifying({ durable: repaired, ephemeral: closed.ephemeral });
   }
   if (body.kind !== "push_receipt") return untouched;
 
