@@ -345,6 +345,7 @@ export function buildCreateRowOps(table: TableName, fields: readonly OpeningFiel
 class Database<S extends SchemaShape> implements WeftDatabase<S> {
   private closed = false;
   private ambient: AmbientTxn | null = null;
+  private guardedQuery: QueryContext | null = null;
 
   constructor(
     readonly schema: SchemaDescriptor,
@@ -354,7 +355,27 @@ class Database<S extends SchemaShape> implements WeftDatabase<S> {
   ) {}
 
   get query(): QueryContext {
-    return this.conn.query;
+    const inner = this.conn.query;
+    this.guardedQuery ??= {
+      get engine() {
+        return inner.engine;
+      },
+      get rows() {
+        return inner.rows;
+      },
+      get select() {
+        return inner.select;
+      },
+      watch: (query) => inner.watch(query),
+      unwatch: (query) => inner.unwatch(query),
+      once: async (query) => {
+        // A client transaction owns the write connection, so this read would
+        // wait on a lock the caller itself holds.
+        if (this.ambient !== null) throw new MutationError({ kind: "transaction_open" });
+        return inner.once(query);
+      },
+    };
+    return this.guardedQuery;
   }
 
   get debug(): WeftDebug | undefined {

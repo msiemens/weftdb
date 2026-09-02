@@ -3,12 +3,11 @@
  * end to end against real SQLite (`nodeSqlite`-style wiring, in-memory).
  *
  * A client transaction owns the single SQLite connection for its whole
- * duration, so a read on that same connection from outside the transaction
- * queues behind it rather than running concurrently (see
- * `client/persistence/sqlite.ts`'s `SqliteClientStore.domainTransaction`).
- * These tests assert the documented contract with before/after reads around
- * `db.transact`, not a concurrent probe during it, which would deadlock the
- * one connection both paths share.
+ * duration (see `client/persistence/sqlite.ts`'s
+ * `SqliteClientStore.domainTransaction`), so `db.query.once` refuses with
+ * `transaction_open` while one is open rather than waiting on a lock its own
+ * caller holds. `ClientTransaction.once` is the read that runs on that
+ * connection and sees the transaction's own ops.
  *
  * No relay ever answers here, so every write is §2.12 held rather than
  * authored; held creates still materialize domain columns, which is all
@@ -16,7 +15,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { configureClient, sqlite, type RelayTransport, type WeftDatabase } from "../client/index.ts";
+import { configureClient, MutationError, sqlite, type RelayTransport, type WeftDatabase } from "../client/index.ts";
 import type { TransactionResult } from "../client/api.ts";
 import { openSqliteExecutor } from "../relay/storage/node-sqlite.ts";
 import { asyncSqlExecutor } from "../shared/sql/executor.ts";
@@ -71,6 +70,31 @@ function itemsWhere(sql: string): ReactiveSqlQuery {
 const liveItems = reactiveSqlQuery({
   tableName: ITEMS,
   query: { sql: `SELECT _weft_row_uid FROM "items" WHERE ${LIVENESS_STATE_COLUMN} = 'live'`, parameters: [] },
+});
+
+describe("db.query.once during a transaction", () => {
+  it("refuses rather than waiting on the connection the caller holds", async () => {
+    const db = await openDatabase();
+
+    let refusal: unknown;
+    await db.transact(async (tx) => {
+      await tx.create("items", { title: "draft", projectId: "p1" });
+      refusal = await db.query.once(liveItems).then(
+        () => null,
+        (error: unknown) => error,
+      );
+    });
+
+    expect(refusal).toBeInstanceOf(MutationError);
+    expect((refusal as MutationError).refusal.kind).toBe("transaction_open");
+  });
+
+  it("reads again once the transaction has committed", async () => {
+    const db = await openDatabase();
+    resultValue(await db.transact(async (tx) => tx.create("items", { title: "kept", projectId: "p1" })));
+
+    expect((await db.query.once(liveItems)).length).toBe(1);
+  });
 });
 
 describe("ClientTransaction.once", () => {
