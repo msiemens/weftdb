@@ -4106,18 +4106,6 @@ W * (R + 1) + R
 
 detailed attempt receipts.
 
-### 8.40 Fence-grant liveness theorem
-
-Every §8 obligation above this one is a safety property — something that must never happen. This one is a liveness property, and is labelled so that it is not mistaken for one.
-
-Every advance of a writer's fence is granted to a connection that could, at the instant of the grant, exercise the authority it revokes — or that is performing §3.13's bounded status scan.
-
-Equivalently: the number of times a client holding a writer's current fence can be revoked by a client that never transmits is bounded by that client's already-authored unresolved intent, not by how often it reconnects.
-
-The relay, not merely the conforming client, enforces both finite bounds. A client that stops acknowledging receipts eventually receives `receipt_window_full`; a client that keeps producing retryable revisions for one slot reaches the retryable-receipt ceiling, after which its next correctly chained attempt is the final permitted evaluation for that slot and necessarily terminalizes it — with `protocol_retry_cap_exceeded` if it would otherwise have been retryable again (§3.11).
-
-The relay ceiling is a resource invariant only. Retry policy is client-side and the relay is never told it (§3.20).
-
 ### 8.37 Required adversarial model traces
 
 The abstract protocol model must include at least:
@@ -4375,5 +4363,41 @@ t0 held H; backup; t1 H authored and commits; t2 restore t0
     → inbox; not authored in place
 
 ```
+
+### 8.38 Grounded-epoch stamp theorem
+
+No stored attempt names an epoch the relay never confirmed for its writer.
+
+Equivalently: a client whose confirmed epoch is absent holds no authored transaction. Its local writes are accepted and held under §2.12's genesis condition until a fenced handshake supplies the epoch, and are authored only then.
+
+§2.4 fixes an attempt's identity at authoring time, `authored_epoch` included, and nothing re-stamps it afterwards. A push whose `authored_epoch` disagrees with the fence's epoch is refused, so an attempt authored before its writer had an epoch could never be pushed, at any later time, by any repair. §2.3 then blocks every later transaction in that writer's sequence behind it.
+
+The distinction is between a stale fact and an ungrounded one. A client holding an epoch that has since been replaced recovers through §3.18. A client that stamped an attempt with no epoch at all has produced a record with no remedy, which is why the condition is stated over the stamp rather than over the client's current field.
+
+An absent epoch is distinct from a structurally valid one. A client that has never confirmed an epoch holds no authored incarnation of any kind, only held intent, and — after a clone or rollback — inbox material from those holds carrying no `txn_id`.
+
+### 8.39 Grounded-generation stamp theorem
+
+No stored attempt names a schema generation no relay ever issued, and a client held for want of one says so.
+
+Equivalently: a client whose negotiated schema generation is absent holds no authored transaction, and exposes the §7.5 refusal it is held behind.
+
+A push whose generation disagrees with the relay's is refused `schema_generation_changed`, and §3.8 fixes the stamp at authoring, so an attempt naming a generation no relay issued is unpushable for the life of the record and §2.3 blocks the writer's later sequence behind it.
+
+This does not follow from §8.38 and does not imply it. The two stamps are granted by different verdicts of the same handshake — the writer fence supplies the epoch, the schema verdict supplies the generation — and §2.12 requires them read separately, so either may be absent while the other is known. A client may therefore satisfy §8.38 and violate this, or the reverse.
+
+The obligations also differ in what they demand of the client while the hold lasts. An absent epoch is resolved by reaching any relay, so §2.12's rule that held writes are invisible to the application stands. An absent generation need not resolve at all: the remedy is an application upgrade, or an operator unpinning a §7.7 rollback, and the hold can persist for as long as that takes. A client held on schema grounds must therefore surface the refusal it is held behind — `schema_mismatch`, `schema_hash_mismatch`, `schema_upgrade_blocked` — together with the fact that intent is accumulating unsent. Accepting the writes is still required; concealing why they are not moving is not.
+
+### 8.40 Fence-grant liveness theorem
+
+Every §8 obligation above this one is a safety property — something that must never happen. This one is a liveness property, and is labelled so that it is not mistaken for one.
+
+Every advance of a writer's fence is granted to a connection that could, at the instant of the grant, exercise the authority it revokes — or that is performing §3.13's bounded status scan.
+
+Equivalently: the number of times a client holding a writer's current fence can be revoked by a client that never transmits is bounded by that client's already-authored unresolved intent, not by how often it reconnects.
+
+The relay, not merely the conforming client, enforces both finite bounds. A client that stops acknowledging receipts eventually receives `receipt_window_full`; a client that keeps producing retryable revisions for one slot reaches the retryable-receipt ceiling, after which its next correctly chained attempt is the final permitted evaluation for that slot and necessarily terminalizes it — with `protocol_retry_cap_exceeded` if it would otherwise have been retryable again (§3.11).
+
+The relay ceiling is a resource invariant only. Retry policy is client-side and the relay is never told it (§3.20).
 
 The SQLite, worker, transport, and React implementations are treated as refinements of this abstract state machine rather than as the source of its semantics.

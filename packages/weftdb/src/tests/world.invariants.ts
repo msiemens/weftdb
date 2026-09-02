@@ -1547,30 +1547,33 @@ const inv_converged = inv("inv_converged [§1.3, §2.3, §5.14, §8.33]", (w, na
  * structurally valid epoch and would reach the wire. Non-vacuous because
  * the world seeds a genesis client (`c3`).
  */
-const inv_no_ungrounded_epoch_stamp = inv("inv_no_ungrounded_epoch_stamp [§2.1, §2.12, §3.5, §3.8]", (w, name) => {
-  for (const [key, client] of entries(w.clients)) {
-    const d = client.durable;
-    if (d.writerEpoch !== null) continue;
-    for (const [txnKey, txn] of entries(d.pendingTransactions)) {
-      return fail(
-        name,
-        `client ${key} has never had an epoch confirmed yet holds authored transaction ${txnKey} (${txn.attempts.length} attempt(s), first authoredEpoch=${
-          txn.attempts.length === 0 ? "none" : String(txn.attempts[0].semanticBody.authoredEpoch)
-        }); §2.12 requires the intent to be HELD until a handshake grounds it`,
-      );
+const inv_no_ungrounded_epoch_stamp = inv(
+  "inv_no_ungrounded_epoch_stamp [§2.1, §2.12, §3.5, §3.8, §8.38]",
+  (w, name) => {
+    for (const [key, client] of entries(w.clients)) {
+      const d = client.durable;
+      if (d.writerEpoch !== null) continue;
+      for (const [txnKey, txn] of entries(d.pendingTransactions)) {
+        return fail(
+          name,
+          `client ${key} has never had an epoch confirmed yet holds authored transaction ${txnKey} (${txn.attempts.length} attempt(s), first authoredEpoch=${
+            txn.attempts.length === 0 ? "none" : String(txn.attempts[0].semanticBody.authoredEpoch)
+          }); §2.12 requires the intent to be HELD until a handshake grounds it`,
+        );
+      }
+      for (const [qKey, q] of entries(d.quarantine)) {
+        // Inbox of a never-authored hold after clone/rollback. Not a
+        // protocol incarnation; recover of empty ops is refused.
+        if (q.txnId === null) continue;
+        return fail(
+          name,
+          `client ${key} has never had an epoch confirmed yet holds quarantined incarnation ${qKey}; nothing could have been authored to quarantine`,
+        );
+      }
     }
-    for (const [qKey, q] of entries(d.quarantine)) {
-      // Inbox of a never-authored hold after clone/rollback. Not a
-      // protocol incarnation; recover of empty ops is refused.
-      if (q.txnId === null) continue;
-      return fail(
-        name,
-        `client ${key} has never had an epoch confirmed yet holds quarantined incarnation ${qKey}; nothing could have been authored to quarantine`,
-      );
-    }
-  }
-  return ok();
-});
+    return ok();
+  },
+);
 
 /**
  * §7.5's genesis condition for schema generation: the epoch invariant
@@ -1588,7 +1591,7 @@ const inv_no_ungrounded_epoch_stamp = inv("inv_no_ungrounded_epoch_stamp [§2.1,
  * independent of the epoch invariant.
  */
 const inv_no_ungrounded_schema_generation_stamp = inv(
-  "inv_no_ungrounded_schema_generation_stamp [§2.3, §7.5, §7.6]",
+  "inv_no_ungrounded_schema_generation_stamp [§2.3, §7.5, §7.6, §8.39]",
   (w, name) => {
     for (const [key, client] of entries(w.clients)) {
       if (client.durable.schemaGeneration !== null) continue;
