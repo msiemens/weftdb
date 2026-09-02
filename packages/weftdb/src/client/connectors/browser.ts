@@ -1,3 +1,5 @@
+/// <reference path="../storage/wa-sqlite-modules.d.ts" />
+
 /**
  * Browser SQLite connector: async wa-sqlite over an IndexedDB VFS, loaded
  * dynamically on first open. Separate from `./sqlite` so the binding is chosen
@@ -45,7 +47,7 @@ export function browserSqlite(options: BrowserSqliteOptions): Connector {
       import("wa-sqlite"),
       import("wa-sqlite/src/examples/IDBBatchAtomicVFS.js"),
     ]);
-    const module = (await factory()) as object;
+    const module = await factory();
     const sqlite3 = adoptWaSqlite(SQLite.Factory(module));
     return (name: string) =>
       openWebSqliteExecutor(

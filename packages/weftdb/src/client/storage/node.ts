@@ -7,7 +7,7 @@
 import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
 import { asyncSqlExecutor } from "../../shared/sql/executor.ts";
 import type { Connector } from "../database.ts";
-import { sqlite } from "../connectors/sqlite.ts";
+import { sqlite, type SqliteConnectorOptions } from "../connectors/sqlite.ts";
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
 import type { RelayTransport } from "../transport/relay.ts";
 import type { TimerScheduler } from "../runtime.ts";
@@ -19,6 +19,7 @@ export interface NodeSqliteOptions {
   readonly definition: SchemaDefinition;
   /** `websocket({ url })` or any `RelayTransport`. */
   readonly relay: RelayTransport;
+  readonly sync?: SqliteConnectorOptions["sync"];
   readonly timers?: TimerScheduler;
   readonly nowMs?: () => number;
 }
@@ -39,6 +40,7 @@ export function nodeSqlite(options: NodeSqliteOptions): Connector {
     executor,
     definition: options.definition,
     relay: options.relay,
+    ...(options.sync === undefined ? {} : { sync: options.sync }),
     ...(options.timers === undefined ? {} : { timers: options.timers }),
     ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
   });
