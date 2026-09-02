@@ -56,6 +56,20 @@ sentence that it belongs in the report and not in the tree.
 Give every agent `node scripts/comment-check.mjs <files>` as a required step, and run it against
 their output before accepting the work. The brief alone is not sufficient.
 
+Tell every agent to regenerate the demo artifacts before doing anything else:
+
+```
+pnpm --filter weftdb-demo-todo --filter weftdb-demo-chat --filter weftdb-demo-issues run generate
+```
+
+A worktree checks out tracked files only, so without this the demo suites fail and `typecheck` and
+`eslint` report errors an agent then has to reason around and explain in its report. Every one of
+those reports so far has spent paragraphs on it.
+
+Tell every agent to write temporary files (scripts, query files, intermediate output) to
+`$CLAUDE_JOB_DIR/tmp`, never to `/tmp`. Parallel jobs share `/tmp` and clobber each other's files.
+That directory already exists; nothing needs creating.
+
 Bound every test run an agent makes: `timeout 300 pnpm vitest run <file> --testTimeout=15000`. An
 unsettled promise hangs the runner instead of failing it, and an unbounded run costs minutes before
 producing any information.
@@ -101,7 +115,7 @@ harness would need to cover.
 ## Verification
 
 ```
-pnpm vitest run --exclude 'tests/bughunt-*.test.ts'
+pnpm vitest run
 pnpm typecheck
 pnpm exec eslint .
 npx prettier --check .
@@ -112,8 +126,10 @@ node scripts/comment-check.mjs --all
 `comment-check.mjs` exits non-zero on its `error` tier. It matches wording, so a clean report leaves
 the sentence that is grammatical, on topic, and carries nothing for a reader to find.
 
-Generated artifacts are committed, so a stale one is a failure. Regenerate the demos whenever schema
-or codegen output changes:
+Most generated artifacts are ignored by `.gitignore`'s `generated` rule; `client.sql` and
+`mutators.ts` are tracked only because they predate it. So a fresh checkout or worktree is missing
+`client.ts`, `database.ts`, `hooks.ts` and `weft.lock.json`, and the demo suites fail until they are
+built. Regenerate after a fresh checkout, and whenever schema or codegen output changes:
 
 ```
 pnpm --filter weftdb-demo-todo --filter weftdb-demo-chat --filter weftdb-demo-issues run generate
@@ -121,8 +137,7 @@ pnpm --filter weftdb-demo-todo --filter weftdb-demo-chat --filter weftdb-demo-is
 
 ## Files that are not yours
 
-`BUGHUNT-*.md` and `tests/bughunt-*.test.ts` belong to a separate effort. Never read, edit, or run
-them. The vitest exclusion above is not optional.
+`BUGHUNT-*.md` belongs to a separate effort. Never read or edit it.
 
 `TODO.md` and `notes/` are gitignored working documents, written against one commit and never
 updated. Nothing in them is authoritative about the current tree.
