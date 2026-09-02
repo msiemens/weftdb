@@ -20,8 +20,9 @@ export interface InProcessOptions {
 }
 
 /**
- * One `ClientRuntime` in this process. Multi-tab OPFS usage requires the
- * SharedWorker connector because only one connection may hold the write lock.
+ * One `ClientRuntime` over a caller-supplied store. The one-runtime-per-database
+ * enforcement in `sqlite()` does not reach here because this connector never
+ * owns a physical database and cannot tell one caller's store from another's.
  */
 export function inProcess(options: InProcessOptions): Connector {
   return async (_identity, schema, openOptions) => {

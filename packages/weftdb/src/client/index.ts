@@ -14,6 +14,7 @@ export { sqlite, type SqliteConnectorOptions } from "./connectors/sqlite.ts";
 export { inProcess, type InProcessOptions } from "./connectors/in-process.ts";
 // wa-sqlite loads dynamically on first open, so unused server bundles pull no WASM.
 export { browserSqlite, type BrowserSqliteOptions } from "./connectors/browser.ts";
+export { SecondRuntimeError, type RuntimeLock } from "./storage/runtime-lock.ts";
 
 // Tab connector and worker entry belong here: a browser app needs both,
 // and a deep import for either is a gap in this surface.

@@ -33,6 +33,7 @@ import { ClientRuntime, platformTimers, type TimerScheduler } from "../runtime.t
 import { createClientProtocol, type ClientSyncConfig } from "../../core/client/index.ts";
 import { diffChanges, localHost, type Connector } from "../database.ts";
 import { createLocalDebug, prepareDebugTransport } from "../debug.ts";
+import { acquireRuntimeLock } from "../storage/runtime-lock.ts";
 
 const REV_COLUMN = "_weft_rev";
 const ROW_UID_COLUMN = "_weft_row_uid";
@@ -63,85 +64,93 @@ export interface SqliteConnectorOptions {
 
 /**
  * Creates an in-process SQLite database.
- * Multi-tab OPFS usage requires the SharedWorker connector because only one
- * connection may hold the write lock.
+ * Multi-tab OPFS usage requires the SharedWorker connector, because a second
+ * runtime for one `(namespace, scopeId)` throws `SecondRuntimeError` instead
+ * of becoming a second writer against one `_weft_client_doc`.
  */
 export function sqlite(options: SqliteConnectorOptions): Connector {
   return async (identity, schema, openOptions) => {
-    // Install additive schema changes before the store can read them.
-    await installClientSchema(options.executor, options.definition);
+    const lock = await acquireRuntimeLock(identity);
+    try {
+      // Install additive schema changes before the store can read them.
+      await installClientSchema(options.executor, options.definition);
 
-    // Rebuild from the definition: the hook needs `storage`/`nullable` per
-    // field, which the narrower `SchemaDescriptor` from `Connector` omits.
-    const generated = buildSchemaDescriptor(options.definition, {
-      scopeId: identity.scopeId as ScopeId,
-    });
-    const store = new SqliteClientStore(options.executor);
-    // Idempotent seed: an existing database keeps the identity it already minted.
-    await store.bootstrap(initialDurableState(schema, { scopeId: identity.scopeId as ScopeId }));
+      // Rebuild from the definition: the hook needs `storage`/`nullable` per
+      // field, which the narrower `SchemaDescriptor` from `Connector` omits.
+      const generated = buildSchemaDescriptor(options.definition, {
+        scopeId: identity.scopeId as ScopeId,
+      });
+      const store = new SqliteClientStore(options.executor);
+      // Idempotent seed: an existing database keeps the identity it already minted.
+      await store.bootstrap(initialDurableState(schema, { scopeId: identity.scopeId as ScopeId }));
 
-    const nowMs = options.nowMs ?? (() => Date.now());
-    const dialed = options.relay({
-      credential: () => openOptions.credential?.() ?? null,
-    });
-    const prepared = prepareDebugTransport(dialed, openOptions, nowMs, schema);
-    const transport = prepared.transport;
-    // A dialable transport provides reconnect evidence. Do not dial during open;
-    // §1.4 permits remaining offline indefinitely.
-    const supervisor = asSupervisor(transport);
+      const nowMs = options.nowMs ?? (() => Date.now());
+      const dialed = options.relay({
+        credential: () => openOptions.credential?.() ?? null,
+      });
+      const prepared = prepareDebugTransport(dialed, openOptions, nowMs, schema);
+      const transport = prepared.transport;
+      // A dialable transport provides reconnect evidence. Do not dial during open;
+      // §1.4 permits remaining offline indefinitely.
+      const supervisor = asSupervisor(transport);
 
-    const runtime = new ClientRuntime({
-      // §§7.1, 7.2: the descriptor supplies authoring codecs, digest, and ID minting.
-      core: createClientProtocol({
-        authoring: schema,
-        ...(options.sync === undefined ? {} : { sync: options.sync }),
-      }),
-      store,
-      transport,
-      // §7.13: without this, protocol state commits and domain columns stay empty.
-      domain: {
-        transaction: store.domainTransaction(),
-        materialize: createMaterializationHook(generated),
-        // Connection isolation, not overlay: later `tx.get` on this write
-        // connection sees earlier ops. Other connections do not (§7.11).
-        clientTxn: {
-          apply: (tx, write) => applyDomainPreview(tx, generated, write),
-          revert: (tx, undos) => revertDomainPreview(tx, undos as readonly DomainPreviewUndo[]),
-          fetch: (tx, table, rowUid) => fetchDomainPreviewRow(tx, generated, table, rowUid),
-          selectIds: (tx, query) => selectPreviewRowUids(tx, query),
+      const runtime = new ClientRuntime({
+        // §§7.1, 7.2: the descriptor supplies authoring codecs, digest, and ID minting.
+        core: createClientProtocol({
+          authoring: schema,
+          ...(options.sync === undefined ? {} : { sync: options.sync }),
+        }),
+        store,
+        transport,
+        // §7.13: without this, protocol state commits and domain columns stay empty.
+        domain: {
+          transaction: store.domainTransaction(),
+          materialize: createMaterializationHook(generated),
+          // Connection isolation, not overlay: later `tx.get` on this write
+          // connection sees earlier ops. Other connections do not (§7.11).
+          clientTxn: {
+            apply: (tx, write) => applyDomainPreview(tx, generated, write),
+            revert: (tx, undos) => revertDomainPreview(tx, undos as readonly DomainPreviewUndo[]),
+            fetch: (tx, table, rowUid) => fetchDomainPreviewRow(tx, generated, table, rowUid),
+            selectIds: (tx, query) => selectPreviewRowUids(tx, query),
+          },
         },
-      },
-      encodeRowUid: schema.encodeRowUid,
-      ...(supervisor === null ? {} : { connection: supervisor }),
-      timers: options.timers ?? platformTimers(),
-      nowMs,
-      ...(openOptions.onError === undefined ? {} : { onError: openOptions.onError }),
-    });
+        encodeRowUid: schema.encodeRowUid,
+        ...(supervisor === null ? {} : { connection: supervisor }),
+        timers: options.timers ?? platformTimers(),
+        nowMs,
+        ...(openOptions.onError === undefined ? {} : { onError: openOptions.onError }),
+      });
 
-    const cache = new RowCache(options.executor, schema);
-    await cache.prime();
-    // §5.9 delivery is after the durable commit, so this cannot see unpersisted state.
-    const feed = runtime.observe((notice) => {
-      void cache.apply(diffChanges(notice.previous, notice.next, notice.event, notice.revision));
-    });
+      const cache = new RowCache(options.executor, schema);
+      await cache.prime();
+      // §5.9 delivery is after the durable commit, so this cannot see unpersisted state.
+      const feed = runtime.observe((notice) => {
+        void cache.apply(diffChanges(notice.previous, notice.next, notice.event, notice.revision));
+      });
 
-    return {
-      host: localHost(
-        runtime,
-        schema,
-        prepared.log === null ? undefined : { debug: createLocalDebug(runtime, schema, prepared.log, nowMs) },
-      ),
-      query: cache.context(),
-      // Same executor and schema as the local cache so worker and in-process
-      // queries decode rows identically.
-      rows: sqliteRowSource(options.executor, schema),
-      dispose: async () => {
-        feed.unsubscribe();
-        await runtime.stop();
-        await cache.dispose();
-        asClosable(dialed)?.close();
-      },
-    };
+      return {
+        host: localHost(
+          runtime,
+          schema,
+          prepared.log === null ? undefined : { debug: createLocalDebug(runtime, schema, prepared.log, nowMs) },
+        ),
+        query: cache.context(),
+        // Same executor and schema as the local cache so worker and in-process
+        // queries decode rows identically.
+        rows: sqliteRowSource(options.executor, schema),
+        dispose: async () => {
+          feed.unsubscribe();
+          await runtime.stop();
+          await cache.dispose();
+          asClosable(dialed)?.close();
+          lock.release();
+        },
+      };
+    } catch (error) {
+      lock.release();
+      throw error;
+    }
   };
 }
 

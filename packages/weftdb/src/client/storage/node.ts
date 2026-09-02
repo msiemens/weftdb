@@ -47,7 +47,15 @@ export function nodeSqlite(options: NodeSqliteOptions): Connector {
 
   let open = 0;
   return async (identity, schema, openOptions) => {
-    const connection = await connect(identity, schema, openOptions);
+    let connection: Awaited<ReturnType<typeof connect>>;
+    try {
+      connection = await connect(identity, schema, openOptions);
+    } catch (error) {
+      // A refused runtime (or any other open failure) must not strand the
+      // file handle when no other caller holds it.
+      if (open === 0) database.close();
+      throw error;
+    }
     open += 1;
     return {
       ...connection,

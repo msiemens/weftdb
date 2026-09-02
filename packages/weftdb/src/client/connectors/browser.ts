@@ -5,8 +5,9 @@
  * dynamically on first open. Separate from `./sqlite` so the binding is chosen
  * by which module is imported.
  *
- * Single-tab only. Multi-tab OPFS usage requires the SharedWorker connector
- * because only one connection may hold the write lock.
+ * Single-tab only. Multi-tab OPFS usage requires the SharedWorker connector:
+ * `sqlite()` throws `SecondRuntimeError` for a second runtime against one
+ * `(namespace, scopeId)`.
  */
 
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
@@ -68,6 +69,7 @@ export function browserSqlite(options: BrowserSqliteOptions): Connector {
     const openExecutor = await building;
     const key = options.name ?? weftDatabaseKey(identity.scopeId, identity.namespace);
 
+    const freshEntry = !shared.has(key);
     let entry = shared.get(key);
     if (entry === undefined) {
       entry = { executor: openExecutor(key), count: 0 };
@@ -82,7 +84,18 @@ export function browserSqlite(options: BrowserSqliteOptions): Connector {
       ...(options.timers === undefined ? {} : { timers: options.timers }),
       ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
     });
-    const connection = await connect(identity, schema, openOptions);
+    let connection: Awaited<ReturnType<typeof connect>>;
+    try {
+      connection = await connect(identity, schema, openOptions);
+    } catch (error) {
+      // A refused runtime (or any other open failure) must not strand a
+      // freshly opened executor nobody else holds.
+      if (freshEntry) {
+        shared.delete(key);
+        await executor.close();
+      }
+      throw error;
+    }
     entry.count += 1;
 
     // This connector owns the executor; `sqlite` must not close it. Release
