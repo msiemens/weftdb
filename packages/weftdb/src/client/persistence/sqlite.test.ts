@@ -112,6 +112,25 @@ describe("SqliteClientStore", () => {
     expect(loadedValue).toBeInstanceOf(Uint8Array);
   });
 
+  it("round-trips an empty value, which a diff3 field encodes as zero bytes", async () => {
+    const { store } = await setUp();
+    const rowUid = encodeRowUid("w-1" as WriterId, 1 as CreatorRowSeq);
+    const key = fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] });
+
+    await store.bootstrap({
+      ...initialDurableState(CLIENT_IDS[0]),
+      overlay: {
+        fields: { [key]: { table: TABLE, rowUid, field: ALL_FIELDS[0], value: new Uint8Array(0) } },
+        rows: {},
+      },
+    });
+
+    const loaded = await store.load();
+    const value = loaded.overlay.fields[key]?.value;
+    expect(value).toBeInstanceOf(Uint8Array);
+    expect(value?.byteLength).toBe(0);
+  });
+
   it("binds a map key as a blob, because a key holds NUL and SQLite text stops there", async () => {
     const { executor, store } = await setUp();
     const rowUid = encodeRowUid("w-1" as WriterId, 1 as CreatorRowSeq);

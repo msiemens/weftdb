@@ -40,6 +40,34 @@ const text =
     row[column] === null || row[column] === undefined ? null : String(row[column]);
 
 describe("waSqliteExecutor", () => {
+  it("stores an empty blob as a blob, not as NULL", async () => {
+    // A `diff3` field encodes its raw UTF-8, so an empty string is a
+    // zero-length value. Bound as NULL it violates `value BLOB NOT NULL`
+    // and no row carrying an empty prose field can be written at all.
+    const { executor } = await open();
+    await executor.run({ sql: "CREATE TABLE b (k TEXT PRIMARY KEY, v BLOB NOT NULL)", parameters: [] });
+    // `bind_blob` mallocs `byteLength` bytes; `sqlite3_malloc(0)` is a NULL
+    // pointer, and SQLite binds a NULL pointer as SQL NULL. `COALESCE`
+    // restores the empty blob the caller meant.
+    await executor.run({
+      sql: "INSERT INTO b (k, v) VALUES (?, COALESCE(?, x''))",
+      parameters: ["empty", new Uint8Array(0)],
+    });
+    await executor.run({
+      sql: "INSERT INTO b (k, v) VALUES (?, COALESCE(?, x''))",
+      parameters: ["full", new Uint8Array([1, 2, 3])],
+    });
+
+    const shape = async (k: string) =>
+      executor.get({
+        sql: "SELECT typeof(v) AS ty, length(v) AS len FROM b WHERE k = ?",
+        parameters: [k],
+        decode: (row: SqlRow) => ({ ty: String(row["ty"]), len: Number(row["len"]) }),
+      });
+    expect(await shape("empty")).toEqual({ ty: "blob", len: 0 });
+    expect(await shape("full")).toEqual({ ty: "blob", len: 3 });
+  });
+
   it("answers a repeated statement with the parameters of the current call", async () => {
     const { executor, handle } = await open();
     await executor.run({ sql: "CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", parameters: [] });

@@ -414,7 +414,7 @@ async function upsert<Value>(
   entries: readonly (readonly [string, Value])[],
 ): Promise<void> {
   const chunkSize = Math.max(1, Math.floor(PARAMETER_BUDGET / spec.columns.length));
-  const tuple = `(${spec.columns.map(() => "?").join(",")})`;
+  const tuple = `(${spec.columns.map(placeholderFor).join(",")})`;
   for (let start = 0; start < entries.length; start += chunkSize) {
     const chunk = entries.slice(start, start + chunkSize);
     const parameters: SqlValue[] = [];
@@ -424,6 +424,16 @@ async function upsert<Value>(
       parameters,
     });
   }
+}
+
+/**
+ * wa-sqlite's `bind_blob` mallocs the byte length, and `sqlite3_malloc(0)`
+ * returns a NULL pointer, which SQLite binds as SQL NULL. A `diff3` field
+ * encodes its raw UTF-8, so an empty prose field is zero bytes and would
+ * violate `NOT NULL`. `COALESCE` restores what the caller bound.
+ */
+function placeholderFor(column: string): string {
+  return column === "value" ? "COALESCE(?, x'')" : "?";
 }
 
 async function removeKeys(tx: AsyncSqlTransaction, table: string, keys: readonly string[]): Promise<void> {
