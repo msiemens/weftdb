@@ -144,6 +144,11 @@ The handler answers one status per refused request:
 These are resource ceilings against a client that misbehaves. A device stops at its own retry
 budget well below them; see the client retry limit under [Fixed limits](#fixed-limits).
 
+`RelayConfig`'s other fields are the primitives `startRelay` already supplies: `digest` and
+`parseRowUid`, exported from `weftdb/relay` as `digestCanonicalBytes` and `parseRowUid`, and
+`mintEpoch`, which mints a fresh epoch for a scope's first handshake. Pass different ones only when
+calling `createRelayProtocol` directly, for a host `startRelay` does not cover.
+
 ## Client options
 
 ### Client configuration
@@ -188,7 +193,7 @@ use.
 | ---------------- | ------------------------------------------------------------ | --------------------------------------------------------- |
 | `sqlite`         | `executor`, `definition`, `relay`, `sync`, `timers`, `nowMs` | takes an `AsyncSqlExecutor` the caller opened             |
 | `browserSqlite`  | `definition`, `relay`, `name`, `sync`, `timers`, `nowMs`     | loads wa-sqlite over an IndexedDB store on first open     |
-| `nodeSqlite`     | `file`, `definition`, `relay`, `timers`, `nowMs`             | opens `node:sqlite` on `file`; `:memory:` for a throwaway |
+| `nodeSqlite`     | `file`, `definition`, `relay`, `sync`, `timers`, `nowMs`     | opens `node:sqlite` on `file`; `:memory:` for a throwaway |
 | `inProcess`      | `store`, `transport`, `query`, `timers`, `nowMs`             | takes storage, transport, and query from the caller       |
 | `sharedWorker`   | `url`, `name`, `workerType`, `deadlineMs`                    | constructs the `SharedWorker` and joins it                |
 | `workerEndpoint` | `endpoint`, `deadlineMs`                                     | joins a worker through a port the caller already holds    |
@@ -277,6 +282,32 @@ authoring where it already holds a `schemaGeneration`, and holds its writes wher
 `db.health()` reduces the same values to `stopped`, `offline`, `syncing`, `idle`, or `attention`.
 `attention` is reported ahead of the rest and names its reasons: `resync_required`,
 `blocked_clock`, and `quarantined`.
+
+## Debug snapshot
+
+`db.debug`, present where `open` or `startWeftWorker` was given `debug: true`, exposes `inspect()`,
+`observeInspect(listener)`, `wireLog()`, and `observeWire(listener)`. The two `inspect` methods
+resolve to, and stream, a `DebugSnapshot`; the two `wire` methods resolve to, and stream, the
+envelope log.
+
+| Field         | Type                          | Meaning                                                                                     |
+| ------------- | ----------------------------- | ------------------------------------------------------------------------------------------- |
+| `atMs`        | `number`                      | when the snapshot was taken                                                                 |
+| `identity`    | `DebugIdentity`               | client, scope, installation, and writer identity, and the schema pair this device presents  |
+| `cursor`      | `DebugCursor`                 | the relay sequence this device has installed, the known relay head, and the tombstone floor |
+| `clock`       | `DebugClock`                  | whether this device's clock is blocked, and its observed floor and last emitted HLC         |
+| `session`     | `DebugSession`                | connection state, the requests in flight, and a status scan in progress                     |
+| `held`        | `readonly DebugHeldIntent[]`  | accepted intent this device has not yet authored a transaction for                          |
+| `pending`     | `readonly DebugPendingTxn[]`  | authored transactions awaiting a terminal outcome, one entry per writer slot                |
+| `quarantine`  | `readonly DebugQuarantine[]`  | quarantined intent, whether it is recoverable, and whether recovery is undecidable          |
+| `overlayDiff` | `readonly DebugFieldDiff[]`   | overlay field values that differ from the shadow, decoded through the field codec           |
+| `overlayRows` | `readonly DebugRowLiveness[]` | overlay row liveness that differs from the shadow                                           |
+
+A logged envelope is a `DebugWireEvent`: `direction` (`"out"` or `"in"`), `envelopeKind` and
+`bodyKind`, `requestId`, `sessionId`, and a `summary` of the fields that identify the request or
+outcome. Its `records` are the field and row changes a push, pull, or snapshot carries. Each names a
+`table`, `rowUid`, `field` where it has one, `hlc`, `relaySeq`, `liveness` where it writes one, and
+a JSON-rendered `value` decoded through the field codec.
 
 ## Fixed limits
 

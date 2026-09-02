@@ -1,6 +1,6 @@
 ---
 title: Storing data on the device
-description: Choosing a connector, opening a database, serving one from a shared worker, naming it, and running on Node.
+description: Choosing a connector, opening a database, serving one from a shared worker, bundling it for Vite, naming it, and running on Node.
 sidebar:
   order: 6
 ---
@@ -37,9 +37,10 @@ to one worker:
 ```ts title="src/store.ts"
 import { sharedWorker } from "weftdb/client";
 import { configureClient } from "./generated/client.ts";
+import storageWorkerUrl from "./storage-worker.ts?sharedworker&url";
 
 const client = configureClient({
-  storage: sharedWorker({ url: new URL("./storage-worker.ts", import.meta.url) }),
+  storage: sharedWorker({ url: storageWorkerUrl }),
   namespace: "todo",
 });
 
@@ -95,6 +96,42 @@ running in a second worker of the same browser.
 
 `startWeftWorker` returns a handle whose `stop()` closes every database it opened and detaches
 `onconnect`.
+
+## Bundling the worker for Vite
+
+`"./storage-worker.ts?sharedworker&url"` runs the worker module through Vite's worker pipeline and
+resolves to the URL of the built chunk. `new URL("./storage-worker.ts", import.meta.url)` resolves
+to the unbuilt TypeScript file, which a browser cannot execute, so a Vite build must not use it.
+
+A project declares the `?sharedworker&url` suffix, which TypeScript does not know as a source file.
+
+```ts title="src/workers.d.ts"
+declare module "*?sharedworker&url" {
+  const url: string;
+  export default url;
+}
+```
+
+The storage worker is a module `SharedWorker`, and `startWeftWorker` reaches its connector through
+dynamic imports, which Vite's default `iife` worker format cannot hold. A project sets:
+
+```ts title="vite.config.ts"
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  worker: { format: "es" },
+  optimizeDeps: { exclude: ["wa-sqlite"] },
+});
+```
+
+`worker: { format: "es" }` builds the worker as an ES module. `wa-sqlite` loads its `.wasm` file
+relative to its own module URL, and Vite's dependency prebundling would move that module elsewhere;
+excluding it keeps the relative load pointing at the file Vite serves.
+
+A project's `tsconfig.json` compiles `weftdb`'s sources along with its own, because the package's
+`exports` point at `.ts` files with no build step. `weftdb/client` is typed against browser globals
+such as `SharedWorker` and `MessageEvent` regardless of which file uses them, so `lib` needs `DOM`
+and `DOM.Iterable` even in a project whose own code touches neither.
 
 ## Naming a database
 
@@ -182,6 +219,14 @@ processed, not when the relay answers, so it is a request and not a round trip.
 Opening with `debug: true` puts a `debug` object on the database, holding the protocol's own view
 of this device and a log of the last `wireLogLimit` envelopes, 64 by default. The field is absent
 without the option, so the inspector is unreachable in a production build.
+
+`debug.inspect()` resolves to a `DebugSnapshot`: this device's identity, cursor, clock, and session
+state, its held and pending intent, its quarantine, and the fields and rows where its overlay
+differs from its shadow. `debug.observeInspect(listener)` calls the listener with a fresh snapshot
+on every status change. `debug.wireLog()` resolves to the envelopes held in the log, and
+`debug.observeWire(listener)` calls the listener with each envelope as it is sent or received.
+[Configuration](/reference/configuration/) lists every field a snapshot and a logged envelope
+carry.
 
 Enable it on the runtime that owns the session. A tab talking to a worker only proxies what that
 worker already records, so the option belongs in `startWeftWorker`'s `openOptions` as well as, or

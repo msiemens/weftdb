@@ -66,6 +66,11 @@ deployment supplies storage the command line cannot name.
 [Configuration](/reference/configuration/) lists every field `startRelay` reads, and the logger it
 takes is never handed a token, a credential, or a field value.
 
+A store backed by a SQLite binding other than `node:sqlite` keeps the same tables and the same
+diff-only writes by calling `installRelaySchema` and `SqliteRelayStore`, from
+`weftdb/relay/persistence/sqlite`, against an `SqlExecutor` of its own rather than
+`openSqliteExecutor`'s. [Packages](/reference/packages/) covers how the subpaths compose.
+
 ## Configuring the process
 
 Each flag sets the environment variable of the same name, so a container image fixes its command

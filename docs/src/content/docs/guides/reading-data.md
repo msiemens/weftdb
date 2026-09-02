@@ -103,6 +103,28 @@ which is what a row pointing at a row this device has not pulled yet reads as.
 function answering one source row, for a view that already holds both lists and wants to join them
 itself.
 
+A joined store built by hand narrows one side before joining, which the generated store does not
+do. `combineExternalStores`, from `weftdb/client/query`, is the function every generated joined
+store calls: it re-runs the combining function only when one of the two input snapshots has
+changed.
+
+```ts title="src/store.ts"
+import { combineExternalStores } from "weftdb/client/query";
+import { todos_eventsRelation } from "./generated/relationships.ts";
+import { watchTodos, watchTodoEvents } from "./generated/hooks.ts";
+
+export function todosWithRecentEventsStore(db: TodoDatabase) {
+  return combineExternalStores(
+    watchTodos(db.query),
+    watchTodoEvents(db.query, (statement) => statement.orderBy("created", "desc").limit(8)),
+    (todos, events) => {
+      const related = todos_eventsRelation(events);
+      return todos.map((todo) => ({ ...todo, events: related(todo) }));
+    },
+  );
+}
+```
+
 ## Compiling a statement by hand
 
 Some statements the generated stores do not cover, such as an aggregate or a join across three
