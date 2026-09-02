@@ -8,10 +8,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 
-import { MutationError } from "../../client/index.ts";
+import { MutationError } from "../../../packages/weftdb/src/client/index.ts";
 import { startTestRelay } from "../support/relay.ts";
 import { openClient, readDomainRows, tempDatabaseFile, waitForSteadyState } from "../support/client.ts";
-import type { ClientId } from "../../core/protocol/index.ts";
+import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 describe("domain-column CRUD", () => {
   const cleanups: (() => void)[] = [];

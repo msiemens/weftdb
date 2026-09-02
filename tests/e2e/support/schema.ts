@@ -5,7 +5,7 @@
  * create can leave it §2.10 absent. A NOT NULL column would fail that insert.
  * `done` is plain boolean LWW.
  */
-import { S, defineSchema } from "../../schema.ts";
+import { S, defineSchema } from "../../../packages/weftdb/src/schema.ts";
 
 export const testSchema = defineSchema({
   items: S.collection({

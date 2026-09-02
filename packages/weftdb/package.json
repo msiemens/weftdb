@@ -10,9 +10,7 @@
     "search": "tsx src/tests/world.search.ts",
     "example:generate": "tsx src/examples/browser/generate.ts",
     "example": "pnpm example:generate && vite --config src/examples/browser/vite.config.ts",
-    "example:relay": "WEFT_TOKENS=dev-token:dev-user:example-scope tsx src/relay/main.ts",
-    "test:e2e": "vitest run --config src/e2e/vitest.config.ts",
-    "test:e2e:browser": "playwright test --config src/e2e/playwright/playwright.config.ts"
+    "example:relay": "WEFT_TOKENS=dev-token:dev-user:example-scope tsx src/relay/main.ts"
   },
   "exports": {
     "./client": "./src/client/index.ts",

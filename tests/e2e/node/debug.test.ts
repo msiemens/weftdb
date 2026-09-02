@@ -18,7 +18,7 @@ import {
   waitForInspect,
   waitForSteadyState,
 } from "../support/client.ts";
-import type { ClientId } from "../../core/protocol/index.ts";
+import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 describe("debug inspect on the assembled client", () => {
   const cleanups: (() => void)[] = [];

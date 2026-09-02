@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { configureClient } from "./database.ts";
-import { nodeSqlite } from "./storage/node.ts";
-import { buildSchemaDescriptor } from "../codegen/runtime.ts";
-import { defineSchema, S } from "../codegen/dsl.ts";
-import type { ScopeId } from "../core/protocol/index.ts";
+import { configureClient } from "../packages/weftdb/src/client/database.ts";
+import { nodeSqlite } from "../packages/weftdb/src/client/storage/node.ts";
+import { buildSchemaDescriptor } from "../packages/weftdb/src/codegen/runtime.ts";
+import { defineSchema, S } from "../packages/weftdb/src/codegen/dsl.ts";
+import type { ScopeId } from "../packages/weftdb/src/core/protocol/index.ts";
 
 const schema = defineSchema({
   todos: S.collection({ title: S.string(), done: S.boolean() }),

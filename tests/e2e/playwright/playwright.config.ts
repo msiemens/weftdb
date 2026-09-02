@@ -16,7 +16,7 @@
 import { defineConfig, devices } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 
-const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const repoRoot = fileURLToPath(new URL("../../../packages/weftdb/src", import.meta.url));
 
 export const RELAY_PORT = 18_787;
 export const VITE_PORT = 15_173;

@@ -18,7 +18,7 @@ import {
   waitForInspect,
   waitForSteadyState,
 } from "../support/client.ts";
-import type { ClientId } from "../../core/protocol/index.ts";
+import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 describe("restart over the same storage", () => {
   const cleanups: (() => void)[] = [];

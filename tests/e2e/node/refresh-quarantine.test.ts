@@ -29,7 +29,7 @@ import {
   waitForInspect,
   type TestDatabase,
 } from "../support/client.ts";
-import type { ClientId } from "../../core/protocol/index.ts";
+import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 describe("refresh-quarantine: epoch on the wire (§3.13/§3.18)", () => {
   const cleanups: (() => void)[] = [];

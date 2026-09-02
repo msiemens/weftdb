@@ -2,7 +2,7 @@
  * Fixture schema, same shape as `examples/browser/schema.ts` so the demo
  * can change without breaking these specs.
  */
-import { S, defineSchema } from "../../../schema.ts";
+import { S, defineSchema } from "../../../../packages/weftdb/src/schema.ts";
 
 export const schema = defineSchema({
   notes: S.collection({

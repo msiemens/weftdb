@@ -41,7 +41,7 @@ import {
   type SqlExecutor,
   type SqlParameters,
 } from "../packages/weftdb/src/shared/sql/executor.ts";
-import { startTestRelay } from "../packages/weftdb/src/e2e/support/relay.ts";
+import { startTestRelay } from "./e2e/support/relay.ts";
 import type {
   ClientId,
   CreatorRowSeq,

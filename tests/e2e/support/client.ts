@@ -12,18 +12,18 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { configureClient, type OpenOptions } from "../../client/database.ts";
-import type { WeftDatabase } from "../../client/api.ts";
-import type { DebugSnapshot } from "../../client/debug.ts";
-import { nodeSqlite } from "../../client/storage/node.ts";
-import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
-import type { RelayTransport } from "../../client/transport/relay.ts";
-import type { TimerScheduler } from "../../client/runtime.ts";
-import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
-import { asyncSqlExecutor } from "../../shared/sql/executor.ts";
-import { installClientSchema, SqliteClientStore } from "../../client/persistence/sqlite.ts";
-import { initialDurableState } from "../../client/bootstrap.ts";
-import type { Epoch, ScopeId } from "../../core/protocol/index.ts";
+import { configureClient, type OpenOptions } from "../../../packages/weftdb/src/client/database.ts";
+import type { WeftDatabase } from "../../../packages/weftdb/src/client/api.ts";
+import type { DebugSnapshot } from "../../../packages/weftdb/src/client/debug.ts";
+import { nodeSqlite } from "../../../packages/weftdb/src/client/storage/node.ts";
+import { buildSchemaDescriptor } from "../../../packages/weftdb/src/codegen/runtime.ts";
+import type { RelayTransport } from "../../../packages/weftdb/src/client/transport/relay.ts";
+import type { TimerScheduler } from "../../../packages/weftdb/src/client/runtime.ts";
+import { openSqliteExecutor } from "../../../packages/weftdb/src/relay/storage/node-sqlite.ts";
+import { asyncSqlExecutor } from "../../../packages/weftdb/src/shared/sql/executor.ts";
+import { installClientSchema, SqliteClientStore } from "../../../packages/weftdb/src/client/persistence/sqlite.ts";
+import { initialDurableState } from "../../../packages/weftdb/src/client/bootstrap.ts";
+import type { Epoch, ScopeId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 import { testSchema } from "./schema.ts";
 
 /**

@@ -10,17 +10,25 @@
  * transports, never construct a second one.
  */
 import { randomUUID } from "node:crypto";
-import { createRelayProtocol, DEFAULT_RELAY_LIMITS, type RelayConfig } from "../../core/relay/index.ts";
+import {
+  createRelayProtocol,
+  DEFAULT_RELAY_LIMITS,
+  type RelayConfig,
+} from "../../../packages/weftdb/src/core/relay/index.ts";
 import { negotiatedEpochFor } from "./client.ts";
-import { digestCanonicalBytes } from "../../shared/codec/digest.ts";
-import { parseRowUid } from "../../shared/codec/row-uid.ts";
-import { InMemoryLinearizableStore } from "../../relay/persistence/in-memory.ts";
-import { emptyRelayState } from "../../relay/persistence/state.ts";
-import { RelayRuntime, type AuthenticatedInboundEnvelope, type RelayResponseSink } from "../../relay/index.ts";
-import { authContext, staticTokenAuthenticator } from "../../relay/http/handler.ts";
-import type { ClientId, RelayEnvelope, SessionId } from "../../core/protocol/index.ts";
-import type { MessageTransport } from "../../shared/transport.ts";
-import type { RelayTransport } from "../../client/index.ts";
+import { digestCanonicalBytes } from "../../../packages/weftdb/src/shared/codec/digest.ts";
+import { parseRowUid } from "../../../packages/weftdb/src/shared/codec/row-uid.ts";
+import { InMemoryLinearizableStore } from "../../../packages/weftdb/src/relay/persistence/in-memory.ts";
+import { emptyRelayState } from "../../../packages/weftdb/src/relay/persistence/state.ts";
+import {
+  RelayRuntime,
+  type AuthenticatedInboundEnvelope,
+  type RelayResponseSink,
+} from "../../../packages/weftdb/src/relay/index.ts";
+import { authContext, staticTokenAuthenticator } from "../../../packages/weftdb/src/relay/http/handler.ts";
+import type { ClientId, RelayEnvelope, SessionId } from "../../../packages/weftdb/src/core/protocol/index.ts";
+import type { MessageTransport } from "../../../packages/weftdb/src/shared/transport.ts";
+import type { RelayTransport } from "../../../packages/weftdb/src/client/index.ts";
 
 export interface TestRelay {
   readonly runtime: RelayRuntime<string>;

@@ -17,8 +17,8 @@ import {
   type ScopeId,
   type SyncHealth,
   type WeftDatabase,
-} from "../../../client/index.ts";
-import { buildSchemaDescriptor } from "../../../schema.ts";
+} from "../../../../packages/weftdb/src/client/index.ts";
+import { buildSchemaDescriptor } from "../../../../packages/weftdb/src/schema.ts";
 import { RELAY_URL, TOKEN, readConfig, workerUrl, type FixtureConfig } from "./config.ts";
 import type { AppSchema } from "./generated/client.ts";
 import { watchNotes } from "./generated/hooks.ts";

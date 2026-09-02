@@ -6,8 +6,13 @@
  * The retry limit arrives through this worker's own URL: the wire
  * protocol has no field for schema options (see `config.ts`'s `workerUrl`).
  */
-import { browserSqlite, startWeftWorker, websocket, type ScopeId } from "../../../client/index.ts";
-import { buildSchemaDescriptor } from "../../../schema.ts";
+import {
+  browserSqlite,
+  startWeftWorker,
+  websocket,
+  type ScopeId,
+} from "../../../../packages/weftdb/src/client/index.ts";
+import { buildSchemaDescriptor } from "../../../../packages/weftdb/src/schema.ts";
 import { RELAY_URL, TOKEN, readWorkerConfig } from "./config.ts";
 import { schema } from "./schema.ts";
 

@@ -29,7 +29,7 @@ import {
   waitForInspect,
   waitForSteadyState,
 } from "../support/client.ts";
-import type { ClientId } from "../../core/protocol/index.ts";
+import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 function pushRejection(
   events: readonly { readonly bodyKind: string; readonly summary: { readonly code?: unknown } }[],

@@ -22,7 +22,7 @@ import {
   waitFor,
   waitForSteadyState,
 } from "../support/client.ts";
-import type { ClientId } from "../../core/protocol/index.ts";
+import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 describe("two independent clients converging through one relay", () => {
   const cleanups: (() => void)[] = [];
