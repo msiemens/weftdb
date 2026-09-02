@@ -11,6 +11,7 @@
     "bench": "tsx bench/run.ts",
     "test": "vitest run",
     "build": "node scripts/check-package-exports.mjs",
+    "codegen": "pnpm --filter weftdb-demo-todo --filter weftdb-demo-chat --filter weftdb-demo-issues run generate && tsx packages/weftdb/src/codegen/fixtures/generate.ts && tsx packages/weftdb/src/examples/browser/generate.ts && tsx tests/e2e/playwright/fixture/generate.ts",
     "build:server": "vite build",
     "demo": "pnpm --filter weftdb-demo-todo dev",
     "demo:chat": "pnpm --filter weftdb-demo-chat dev",

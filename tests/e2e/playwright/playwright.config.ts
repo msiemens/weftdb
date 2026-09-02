@@ -1,7 +1,7 @@
 /**
  * Browser-only coverage: wa-sqlite/IndexedDB across a reload, live render
  * of mutations, SharedWorker, and refresh-quarantine under real timing.
- * Protocol-state and edge-case sync live in `e2e/node/`.
+ * Protocol-state and edge-case sync live in `tests/e2e/node/`.
  *
  * Drives `fixture/`. `examples/browser/` is a demo and has none of these
  * hooks. The fixture is a real Weft app with test affordances: required
@@ -16,7 +16,7 @@
 import { defineConfig, devices } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 
-const repoRoot = fileURLToPath(new URL("../../../packages/weftdb/src", import.meta.url));
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
 export const RELAY_PORT = 18_787;
 export const VITE_PORT = 15_173;
@@ -48,6 +48,7 @@ export const EDIT_TITLE_SCOPE = "edit-title";
 export const EDIT_ARCHIVE_SCOPE = "edit-archive";
 export const OFFLINE_ONLINE_SCOPE = "offline-online";
 export const QUARANTINE_SCOPE = "quarantine";
+export const QUARANTINE_RECOVER_SCOPE = "quarantine-recover";
 export const REFRESH_QUARANTINE_SCOPE = "refresh-quarantine";
 export const MULTI_CLIENT_SCOPE = "multi-client";
 export const MULTI_CLIENT_DELETE_SCOPE = "multi-client-delete";
@@ -63,6 +64,7 @@ const ALL_SCOPES = [
   EDIT_ARCHIVE_SCOPE,
   OFFLINE_ONLINE_SCOPE,
   QUARANTINE_SCOPE,
+  QUARANTINE_RECOVER_SCOPE,
   REFRESH_QUARANTINE_SCOPE,
   MULTI_CLIENT_SCOPE,
   MULTI_CLIENT_DELETE_SCOPE,
@@ -115,7 +117,7 @@ export default defineConfig({
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: [
     {
-      command: "npx tsx relay/main.ts",
+      command: "npx tsx packages/weftdb/src/relay/main.ts",
       cwd: repoRoot,
       env: {
         WEFT_PORT: String(RELAY_PORT),
@@ -134,8 +136,8 @@ export default defineConfig({
       // cannot reach. Without this, every `page.goto` is
       // `ERR_CONNECTION_REFUSED` even though the port shows ready.
       command:
-        `npx tsx e2e/playwright/fixture/generate.ts && ` +
-        `npx vite --config e2e/playwright/fixture/vite.config.ts --host 127.0.0.1 --port ${String(VITE_PORT)} --strictPort`,
+        `npx tsx tests/e2e/playwright/fixture/generate.ts && ` +
+        `npx vite --config tests/e2e/playwright/fixture/vite.config.ts --host 127.0.0.1 --port ${String(VITE_PORT)} --strictPort`,
       cwd: repoRoot,
       env: { VITE_RELAY_URL: RELAY_URL },
       port: VITE_PORT,
