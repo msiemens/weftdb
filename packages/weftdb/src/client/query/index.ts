@@ -29,6 +29,7 @@ export {
 
 export type { RowUidQuery } from "./kysely.ts";
 export { LIVENESS_STATE_COLUMN, compileOnlyKysely, compileOnlyKyselyWithDefaults } from "./kysely.ts";
+export { weftDecodeError, weftField, type WeftFieldKind } from "./decode.ts";
 
 export type { CompiledQuery } from "./compiled.ts";
 export { queryCacheKey } from "./compiled.ts";

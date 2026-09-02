@@ -61,15 +61,9 @@ describe("generateHooks", () => {
     expect(output).toContain('weftField(row, "todos", "title", "string", false, null, undefined)');
     expect(output).not.toMatch(/row\.fields\.get\([^)]*\) as /u);
     expect(output).toContain('weftField(row, "items", "label", "string", false, null, undefined)');
-    // §2.10 absence: read-time default, then undefined if nullable, else
-    // error (the row type would otherwise lie about that row).
-    expect(output).toContain("row.fields.has(field as FieldName)");
-    expect(output).toContain("if (fallback !== undefined) return fallback;");
-    expect(output).toContain("if (nullable) return undefined;");
-    // A stored null is a distinct, present value: no default, and only null
-    // (not undefined) when nullable.
-    expect(output).toContain("if (nullable) return null;");
-    expect(output).toContain("throw new TypeError(");
+    // The decoder is imported, not emitted; `hooks-runtime.test.ts` runs it.
+    expect(output).toContain("weftField");
+    expect(output).not.toContain("function weftField(");
   });
 
   it("passes caller narrowing to the builder, typed against Database", () => {

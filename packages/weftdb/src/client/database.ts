@@ -53,13 +53,6 @@ import {
 import type { WeftDebug } from "./debug.ts";
 
 /**
- * One database's runtime, as the deployment provides it.
- *
- * The worker layer returns a proxy over the tab's port; a test returns an
- * in-process bundle. `dispose` is called once, when the last handle opened
- * against this identity closes.
- */
-/**
  * Everything `WeftDatabase` needs from whoever owns protocol state.
  *
  * Stated in projections rather than `ClientState`: a local `ClientRuntime`
@@ -110,6 +103,13 @@ export interface DatabaseHost {
   readonly debug?: WeftDebug;
 }
 
+/**
+ * One database's runtime, as the deployment provides it.
+ *
+ * The worker layer returns a proxy over the tab's port; a test returns an
+ * in-process bundle. `dispose` is called once, when the last handle opened
+ * against this identity closes.
+ */
 interface Connection {
   readonly host: DatabaseHost;
   readonly query: QueryContext;

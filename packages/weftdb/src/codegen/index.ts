@@ -479,10 +479,10 @@ function generateOneRelationshipHelper(
   if (!relationship.many) {
     noteMany(false);
     return [
-      `/** The \`${relationship.table}\` row \`${tableName}.${relationshipName}\` joins to, or none this device holds. */`,
+      `/** The \`${relationship.table}\` row \`${tableName}.${relationshipName}\` joins to. */`,
       `export type ${result}<Target = ${row}> = Target | undefined;`,
       "",
-      `/** Lookup function for the \`${tableName}.${relationshipName}\` relation, indexed once from \`targets\`. */`,
+      `/** Build the lookup for the \`${tableName}.${relationshipName}\` relation. */`,
       ...signature,
       "  const index = new Map<string, Target>();",
       "  for (const target of targets) {",
@@ -498,7 +498,7 @@ function generateOneRelationshipHelper(
     `/** The \`${relationship.table}\` rows \`${tableName}.${relationshipName}\` joins to. */`,
     `export type ${result}<Target = ${row}> = readonly Target[];`,
     "",
-    `/** Lookup function for the \`${tableName}.${relationshipName}\` relation, indexed once from \`targets\`. */`,
+    `/** Build the lookup for the \`${tableName}.${relationshipName}\` relation. */`,
     ...signature,
     "  const index = new Map<string, Target[]>();",
     "  for (const target of targets) {",

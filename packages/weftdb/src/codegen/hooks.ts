@@ -55,7 +55,7 @@ export function generateHooks(schema: SchemaDefinition, options: HookOptions): s
   const header = [
     `import type { RowUid } from ${JSON.stringify(options.clientModule)};`,
     `import type { Database } from ${JSON.stringify(options.databaseModule)};`,
-    `import type { ExternalStore, FieldName, MaterializedRow, QueryContext, ReactiveSqlQuery, RowUidQuery, TableName } from ${query};`,
+    `import type { ExternalStore, MaterializedRow, QueryContext, ReactiveSqlQuery, RowUidQuery, TableName } from ${query};`,
     // `combineExternalStores` is only used by joined hooks. Importing it for
     // a schema with no relationships is unused, which `noUnusedLocals`
     // rejects in a file the application cannot edit.
@@ -65,9 +65,9 @@ export function generateHooks(schema: SchemaDefinition, options: HookOptions): s
       "mapExternalStore",
       "reactiveSqlQuery",
       "useWeftQuerySnapshot",
+      "weftField",
     ].join(", ")} } from ${query};`,
     "",
-    ...decoderRuntime(),
     ...(relationshipImports.size === 0
       ? []
       : [
@@ -79,79 +79,15 @@ export function generateHooks(schema: SchemaDefinition, options: HookOptions): s
   return `${header}\n\n${[...perTable, ...joins].join("\n\n")}\n`;
 }
 
-/**
- * Shared decoder. `MaterializedRow.fields` is `ReadonlyMap<FieldName, unknown>`;
- * casting those entries to the generated `Row` type would assert what nothing
- * checked. The schema knows the declared type, so generated code checks it
- * and names table, field, and value on failure.
- */
-function decoderRuntime(): readonly string[] {
-  return [
-    "function weftDecodeError(table: string, field: string, expected: string, value: unknown): never {",
-    "  const got = value === null ? `null` : typeof value;",
-    "  throw new TypeError(",
-    "    `${table}.${field}: schema declares ${expected}, stored value is ${got} (${String(value)})`,",
-    "  );",
-    "}",
-    "",
-    "/**",
-    " * Stored column value to declared type. SQLite has no boolean (stored",
-    " * 0/1) and stores `json` as text; casting would hand back a number for a",
-    " * boolean and a string for a parsed object.",
-    " */",
-    "function weftField(",
-    "  row: MaterializedRow,",
-    "  table: string,",
-    "  field: string,",
-    '  kind: "string" | "number" | "boolean" | "json" | "date" | "enum",',
-    "  nullable: boolean,",
-    "  allowed: readonly unknown[] | null,",
-    "  fallback: unknown,",
-    "): unknown {",
-    "  const present = row.fields.has(field as FieldName);",
-    "  const value = row.fields.get(field as FieldName) ?? null;",
-    "  if (!present) {",
-    "    // §2.10 absence: the read-time default, else undefined when nullable.",
-    "    // Neither is written back; the shadow stays authoritative and the",
-    "    // overlay is untouched.",
-    "    if (fallback !== undefined) return fallback;",
-    "    if (nullable) return undefined;",
-    "    weftDecodeError(table, field, kind, value);",
-    "  }",
-    "  if (value === null) {",
-    "    // §2.10 a stored null is a value rather than absence, so the",
-    "    // read-time default does not apply to it.",
-    "    if (nullable) return null;",
-    "    weftDecodeError(table, field, kind, value);",
-    "  }",
-    '  if (kind === "boolean") {',
-    "    // Stored INTEGER 0/1; a driver that already hands back a boolean is fine.",
-    '    if (typeof value === "boolean") return value;',
-    "    if (value === 0 || value === 1) return value === 1;",
-    '    weftDecodeError(table, field, "boolean (0/1)", value);',
-    "  }",
-    '  if (kind === "json") {',
-    '    if (typeof value !== "string") weftDecodeError(table, field, "json text", value);',
-    "    try {",
-    "      return JSON.parse(value);",
-    "    } catch {",
-    '      weftDecodeError(table, field, "parseable json text", value);',
-    "    }",
-    "  }",
-    '  const expected = kind === "number" ? "number" : "string";',
-    "  if (typeof value !== expected) weftDecodeError(table, field, expected, value);",
-    "  if (allowed !== null && !allowed.includes(value)) {",
-    "    weftDecodeError(table, field, `one of ${JSON.stringify(allowed)}`, value);",
-    "  }",
-    "  return value;",
-    "}",
-    "",
-  ];
-}
-
 /** Declared type for the decoder. Not the storage kind it translates from. */
 function runtimeType(field: CollectionDefinition["fields"][string]): string {
   return field.values !== undefined ? "enum" : field.type;
+}
+
+/** An empty map on one line; a populated one with an entry per line. */
+function defaultsMap(name: string, entries: readonly string[]): readonly string[] {
+  if (entries.length === 0) return [`const ${name} = new Map<string, unknown>([]);`];
+  return [`const ${name} = new Map<string, unknown>([`, ...entries.map((entry) => `  ${entry},`), `]);`];
 }
 
 /**
@@ -196,7 +132,7 @@ function generateTableHook(tableName: string, collection: CollectionDefinition):
   const defaultsName = `${queryName}Defaults`;
 
   return [
-    `/** One live \`${tableName}\` row, decoded from \`MaterializedRow\`. */`,
+    `/** A \`${tableName}\` row. */`,
     `export interface ${rowType} {`,
     `  readonly rowUid: RowUid;`,
     ...rowFields,
@@ -209,23 +145,11 @@ function generateTableHook(tableName: string, collection: CollectionDefinition):
     `  };`,
     `}`,
     "",
-    `/**`,
-    ` * Every \`${tableName}\` row uid, stable order across runs and storage.`,
-    ` * Liveness is omitted: \`LivenessTransformer\` injects it into every`,
-    ` * selected table, so a hand-written filter would drift.`,
-    ` *`,
-    ` * The row uid orders last, after whatever the caller asked for, so it`,
-    ` * breaks ties without deciding the order.`,
-    ` */`,
-    `/**`,
-    ` * §2.10 read-time defaults, so a \`WHERE\` on a defaulted column matches the`,
-    ` * rows \`${decodeFn}\` reports it for. Both key forms: a predicate may or may`,
-    ` * not carry a table reference.`,
-    ` */`,
-    `const ${defaultsName} = new Map<string, unknown>([`,
-    ...predicateDefaults(tableName, fields).map((entry) => `  ${entry},`),
-    `]);`,
+    `// Read-time defaults, so a WHERE on a defaulted column matches the rows`,
+    `// the decoder reports it for.`,
+    ...defaultsMap(defaultsName, predicateDefaults(tableName, fields)),
     "",
+    `// Every \`${tableName}\` row uid in a stable order.`,
     `function ${buildFn}(narrow?: ${refineType}): ReactiveSqlQuery {`,
     `  const base = compileOnlyKyselyWithDefaults<Database>(${defaultsName})`,
     `    .selectFrom(${JSON.stringify(tableName)})`,
@@ -237,17 +161,14 @@ function generateTableHook(tableName: string, collection: CollectionDefinition):
     `  });`,
     `}`,
     "",
-    `/** Shared by every unfiltered consumer of \`${watchFn}\`, so they watch one statement. */`,
+    `// One statement shared by every unfiltered consumer of \`${watchFn}\`.`,
     `const ${queryName} = ${buildFn}();`,
     "",
     `/**`,
-    ` * Every live \`${tableName}\` row, optionally narrowed.`,
+    ` * Subscribe to live \`${tableName}\` rows.`,
     ` *`,
-    ` * \`context\` is the row source (\`db.query\`); \`query\` narrows. Narrowing`,
-    ` * is the Kysely builder typed against generated \`Database\`, so`,
-    ` * \`.where("field", "=", value)\` is checked against the column type. It`,
-    ` * must keep \`_weft_row_uid\` selected: the row cache is keyed on it, and`,
-    ` * the return type enforces that.`,
+    ` * \`context\` is \`db.query\`. \`query\` narrows the result with a builder`,
+    ` * typed against the schema.`,
     ` */`,
     `export function ${watchFn}(`,
     `  context: QueryContext,`,
@@ -270,7 +191,7 @@ function generateJoinedHook(tableName: string, relationshipName: string, relatio
   const joinedRow = `${sourceRow} & { readonly ${propertyName(relationshipName)}: ${propertyType} }`;
 
   return [
-    `/** Every live \`${tableName}\` row, joined to its \`${relationshipName}\` (\`${relationship.table}\`) relation. */`,
+    `/** Subscribe to live \`${tableName}\` rows with their \`${relationshipName}\` (\`${relationship.table}\`). */`,
     `export function ${joinedFn}(context: QueryContext): ExternalStore<readonly (${joinedRow})[]> {`,
     `  return combineExternalStores(${sourceWatch}(context), ${targetWatch}(context), (sources, targets) => {`,
     `    const related = ${relationHelper}(targets);`,
