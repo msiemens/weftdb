@@ -455,7 +455,14 @@ async function readState(tx: AsyncSqlTransaction): Promise<ClientDurableState> {
   if (json === undefined) {
     throw new Error(`${DOC_TABLE} has no row yet; call bootstrap() with an initial ClientDurableState before load()`);
   }
-  const document = decodeClientDurableState(json);
+  let document: ClientDurableState;
+  try {
+    document = decodeClientDurableState(json);
+  } catch (error) {
+    throw new Error(`${DOC_TABLE}.doc_json for id 1 is not valid JSON (${String(json.length)} bytes)`, {
+      cause: error,
+    });
+  }
   const shadowFields = await tx.all({
     sql: `SELECT * FROM ${SHADOW_FIELD_TABLE}`,
     parameters: [],

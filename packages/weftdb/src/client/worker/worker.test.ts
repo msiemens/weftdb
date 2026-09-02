@@ -11,7 +11,7 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../../core/client/index.ts";
-import type { RowUid, TableName } from "../../core/protocol/index.ts";
+import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import {
   MutationError,
   type ChangeSet,
@@ -20,7 +20,7 @@ import {
   type QuarantineEntry,
   type SyncStatus,
 } from "../api.ts";
-import type { DatabaseHost } from "../database.ts";
+import { WeftOpenError, type DatabaseHost } from "../database.ts";
 import type { DebugSnapshot, DebugWireEvent, WeftDebug } from "../debug.ts";
 import type {
   ClientTxnApplyResult,
@@ -263,6 +263,8 @@ const QUERY: CompiledQuery = {
   sql: `select _weft_row_uid from todos where _weft_liveness_state = 'live'`,
   parameters: [],
 };
+const SCHEMA_HASH = "schema-hash-1" as SchemaHash;
+const OTHER_SCHEMA_HASH = "schema-hash-2" as SchemaHash;
 
 interface Fixture {
   readonly router: DatabaseRouter;
@@ -284,6 +286,7 @@ function buildRouter(options: { readonly setCredential?: (token: string | null) 
       return Promise.resolve({
         host,
         rows: rowSource,
+        schemaHash: SCHEMA_HASH,
         close: () => {
           closeCalls.push(1);
           return Promise.resolve();
@@ -305,10 +308,10 @@ function buildRouter(options: { readonly setCredential?: (token: string | null) 
 }
 
 /** One tab: `WorkerMirror` over a real `MessageChannel`. */
-function connectTab(router: DatabaseRouter, scopeId = "scope-1"): WorkerMirror {
+function connectTab(router: DatabaseRouter, scopeId = "scope-1", schemaHash: SchemaHash = SCHEMA_HASH): WorkerMirror {
   const { port1, port2 } = new MessageChannel();
   router.connect(port1);
-  return new WorkerMirror({ endpoint: port2, namespace: "weft", scopeId });
+  return new WorkerMirror({ endpoint: port2, namespace: "weft", scopeId, schemaHash });
 }
 
 // ===========================================================================
@@ -321,6 +324,14 @@ describe("router, database, and mirror", () => {
     const tab = connectTab(router);
     await tab.hydrate();
     expect(tab.status()).toMatchObject({ started: true, online: true, pendingIntentCount: 0 });
+    tab.dispose();
+  });
+
+  it("refuses hydrate with a WeftOpenError when the tab's schema does not match the worker's", async () => {
+    const { router } = buildRouter();
+    const tab = connectTab(router, "scope-1", OTHER_SCHEMA_HASH);
+    await expect(tab.hydrate()).rejects.toThrow(WeftOpenError);
+    await expect(tab.hydrate()).rejects.toMatchObject({ reason: "schema_mismatch" });
     tab.dispose();
   });
 

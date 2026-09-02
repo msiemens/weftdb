@@ -203,8 +203,8 @@ export class CommitAbandonedError extends Error {
 }
 
 export class RuntimeStoppedError extends Error {
-  constructor(message = "client runtime is not running") {
-    super(message);
+  constructor(message = "client runtime is not running", cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
     this.name = "RuntimeStoppedError";
   }
 }
@@ -370,6 +370,7 @@ interface OpenClientTxn<DomainTx> {
 export class ClientRuntime<DomainTx = unknown> {
   private current: ClientState | null = null;
   private running = false;
+  private faultReason: Error | undefined;
 
   /**
    * Step serialization is a FIFO queue. A mutex would allow the later
@@ -455,6 +456,7 @@ export class ClientRuntime<DomainTx = unknown> {
     this.current = this.deps.core.hydrate(durable);
     this.generation += 1;
     this.running = true;
+    this.faultReason = undefined;
     this.reconnectAttempt = 0;
 
     this.unsubscribe = this.deps.transport.subscribe((envelope: RelayEnvelope) => {
@@ -540,13 +542,13 @@ export class ClientRuntime<DomainTx = unknown> {
    * PENDING and the returned handle name the record commit will insert (§2.12).
    */
   async beginClientTransaction(): Promise<ClientTxnBeginResult> {
-    if (!this.running) throw new RuntimeStoppedError();
+    if (!this.running) throw new RuntimeStoppedError(undefined, this.faultReason);
     const domain = this.deps.domain;
     if (domain === undefined) {
       throw new Error("client transactions require a domain transaction");
     }
     await this.waitWhile(() => this.clientTxn !== null || this.durableCommitDepth > 0);
-    if (!this.running) throw new RuntimeStoppedError();
+    if (!this.running) throw new RuntimeStoppedError(undefined, this.faultReason);
 
     const unique = crypto.randomUUID();
     const identity = {
@@ -836,7 +838,7 @@ export class ClientRuntime<DomainTx = unknown> {
    * (§2.8).
    */
   private submit(makeEvent: EventFactory, reload = false): Promise<LocalMutationCommit | null> {
-    if (!this.running) return Promise.reject(new RuntimeStoppedError());
+    if (!this.running) return Promise.reject(new RuntimeStoppedError(undefined, this.faultReason));
     return new Promise<LocalMutationCommit | null>((resolve, reject) => {
       this.queue.push({ makeEvent, reload, resolve, reject });
       this.drain();
@@ -871,7 +873,7 @@ export class ClientRuntime<DomainTx = unknown> {
       const entry = this.queue.shift();
       if (entry === undefined) return;
       if (!this.running) {
-        entry.reject(new RuntimeStoppedError());
+        entry.reject(new RuntimeStoppedError(undefined, this.faultReason));
         continue;
       }
       try {
@@ -929,8 +931,9 @@ export class ClientRuntime<DomainTx = unknown> {
         } catch (error) {
           const retryable = isRevisionConflict(error) && attempt < MAX_COMMIT_ATTEMPTS;
           if (!retryable) {
-            this.fault();
-            throw new CommitAbandonedError(attempt, error);
+            const abandoned = new CommitAbandonedError(attempt, error);
+            this.fault(abandoned);
+            throw abandoned;
           }
           attempt += 1;
           state = { durable: await this.deps.store.load(), ephemeral: state.ephemeral };
@@ -1158,12 +1161,13 @@ export class ClientRuntime<DomainTx = unknown> {
   // -------------------------------------------------------------------------
 
   private requireState(): ClientState {
-    if (!this.running || this.current === null) throw new RuntimeStoppedError();
+    if (!this.running || this.current === null) throw new RuntimeStoppedError(undefined, this.faultReason);
     return this.current;
   }
 
   /** Stop, and drop the in-memory state that can no longer be trusted. */
-  private fault(): void {
+  private fault(reason: Error): void {
+    this.faultReason = reason;
     this.halt();
     this.current = null;
   }

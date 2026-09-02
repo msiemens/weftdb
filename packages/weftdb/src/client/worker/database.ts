@@ -7,24 +7,27 @@
  * delta broadcast.
  */
 import type { DatabaseHost } from "../database.ts";
-import type { RowUid, TableName } from "../../core/protocol/index.ts";
+import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import { reactiveSqlQuery, type LocalRow, type ReactiveSqlQuery } from "../query/index.ts";
 import type { RowSource } from "../query/index.ts";
 import type { CompiledQuery } from "../query/index.ts";
 import { MutationError, type ChangeSet } from "../api.ts";
-import type {
-  Endpoint,
-  WireCause,
-  WorkerDeltaPush,
-  WorkerRequest,
-  WorkerResponseValue,
-  WorkerWatchResult,
-  WorkerWirePush,
+import {
+  SCHEMA_MISMATCH_ERROR_NAME,
+  type Endpoint,
+  type WireCause,
+  type WorkerDeltaPush,
+  type WorkerRequest,
+  type WorkerResponseValue,
+  type WorkerWatchResult,
+  type WorkerWirePush,
 } from "./transport.ts";
 
 export interface SharedDatabaseOptions {
   readonly host: DatabaseHost;
   readonly rows: RowSource;
+  /** The schema this database was opened under; checked against every tab's `hydrate`. */
+  readonly schemaHash: SchemaHash;
   /** After the last connected tab disconnects. */
   readonly onIdle?: () => void;
   /**
@@ -56,6 +59,7 @@ const NO_IDS: readonly RowUid[] = [];
 export class SharedDatabase {
   readonly #host: DatabaseHost;
   readonly #rows: RowSource;
+  readonly #schemaHash: SchemaHash;
   readonly #onIdle: (() => void) | undefined;
   readonly #setCredential: ((token: string | null) => Promise<void>) | undefined;
   readonly #connections = new Set<HostConnection>();
@@ -80,6 +84,7 @@ export class SharedDatabase {
   constructor(options: SharedDatabaseOptions) {
     this.#host = options.host;
     this.#rows = options.rows;
+    this.#schemaHash = options.schemaHash;
     this.#onIdle = options.onIdle;
     this.#setCredential = options.setCredential;
     // Seed so the first post-request check after a no-op does not broadcast.
@@ -142,6 +147,7 @@ export class SharedDatabase {
             ok: false,
             error: error instanceof Error ? error.message : String(error),
             ...(causes.length === 0 ? {} : { errorCauses: causes }),
+            ...(error instanceof Error && typeof error.stack === "string" ? { errorStack: error.stack } : {}),
             ...(error instanceof MutationError
               ? { errorName: "MutationError", refusal: error.refusal }
               : error instanceof Error && error.name !== "Error"
@@ -163,6 +169,7 @@ export class SharedDatabase {
   #handle(connection: HostConnection, request: WorkerRequest): Promise<WorkerResponseValue> | WorkerResponseValue {
     switch (request.type) {
       case "hydrate":
+        this.#requireMatchingSchema(request.schemaHash);
         return { status: this.#host.status(), debug: this.#host.debug !== undefined };
       case "auth": {
         const apply = this.#setCredential;
@@ -218,6 +225,15 @@ export class SharedDatabase {
     const debug = this.#host.debug;
     if (debug === undefined) throw new Error("debug is not enabled");
     return debug;
+  }
+
+  #requireMatchingSchema(presented: SchemaHash): void {
+    if (presented === this.#schemaHash) return;
+    const mismatch = new Error(
+      `this tab's schema (${presented}) does not match the schema this worker was started with (${this.#schemaHash})`,
+    );
+    mismatch.name = SCHEMA_MISMATCH_ERROR_NAME;
+    throw mismatch;
   }
 
   async #beginTxn(connection: HostConnection): Promise<WorkerResponseValue> {

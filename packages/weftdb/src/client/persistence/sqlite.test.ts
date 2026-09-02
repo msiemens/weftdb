@@ -82,6 +82,15 @@ describe("SqliteClientStore", () => {
     await expect(store.load()).rejects.toThrow(/bootstrap/);
   });
 
+  it("load() reports doc_json corruption by name, not a bare JSON.parse crash", async () => {
+    const { executor, store } = await setUp();
+    await store.bootstrap(initialDurableState(CLIENT_IDS[0]));
+    await executor.run({ sql: `UPDATE _weft_client_doc SET doc_json = '' WHERE id = 1`, parameters: [] });
+    const attempt = store.load();
+    await expect(attempt).rejects.toThrow(/doc_json/);
+    await expect(attempt).rejects.toSatisfy((error: unknown) => (error as Error).cause instanceof SyntaxError);
+  });
+
   it("bootstrap then load round-trips durable state, including nested bytes", async () => {
     const { store } = await setUp();
     const writerId = "w-1" as WriterId;

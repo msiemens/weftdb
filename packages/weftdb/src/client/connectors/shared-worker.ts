@@ -75,11 +75,12 @@ export interface WorkerEndpointConnectorOptions {
 export function workerEndpoint(options: WorkerEndpointConnectorOptions): Connector {
   // `onError` is per `open()`, matching `sqlite()`: a construction-time
   // option here would silently drop the caller's handler.
-  return (identity, _schema, openOptions) => {
+  return (identity, schema, openOptions) => {
     const mirror = new WorkerMirror({
       endpoint: options.endpoint,
       namespace: identity.namespace,
       scopeId: identity.scopeId,
+      schemaHash: schema.schemaHash,
       ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
       ...(openOptions.onError === undefined ? {} : { onError: openOptions.onError }),
     });

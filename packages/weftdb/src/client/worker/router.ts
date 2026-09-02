@@ -13,7 +13,7 @@ import type { Endpoint, WorkerRequest } from "./transport.ts";
  * be started: this router calls `start()` once when the database is first
  * opened.
  */
-export interface OpenedDatabase extends Pick<SharedDatabaseOptions, "host" | "rows" | "setCredential"> {
+export interface OpenedDatabase extends Pick<SharedDatabaseOptions, "host" | "rows" | "schemaHash" | "setCredential"> {
   /** Releases whatever `openDatabase` allocated after the host has stopped. */
   close(): Promise<void>;
 }
@@ -97,6 +97,7 @@ export class DatabaseRouter {
     const shared = shareDatabase({
       host: opened.host,
       rows: opened.rows,
+      schemaHash: opened.schemaHash,
       onIdle: () => void this.#release(key),
       ...(opened.setCredential === undefined ? {} : { setCredential: opened.setCredential }),
     });

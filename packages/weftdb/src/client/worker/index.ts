@@ -83,6 +83,7 @@ export function startWeftWorker(options: StartWeftWorkerOptions): WeftWorker {
       return {
         host: connection.host,
         rows: connection.rows,
+        schemaHash: schema.schemaHash,
         close: () => connection.dispose(),
         setCredential: async (token) => {
           const current = rotated === null ? (configured.credential?.() ?? null) : rotated.token;

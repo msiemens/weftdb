@@ -409,6 +409,20 @@ describe("optimistic-concurrency retry", () => {
     expect(h.runtime.state).toBeNull();
   });
 
+  it("names the fault on a call made after the runtime has faulted", async () => {
+    const h = harness();
+    await h.runtime.start();
+    h.store.conflicts = 99;
+    h.core.script = (state, event) =>
+      event.kind === "wake_sync" ? sendingTransition(state, "r6") : { state, effects: [], durableChanged: false };
+
+    const first = h.runtime.wake();
+    await expect(first).rejects.toBeInstanceOf(CommitAbandonedError);
+    const fault = await first.catch((error: unknown) => error);
+
+    await expect(h.runtime.wake()).rejects.toMatchObject({ name: "RuntimeStoppedError", cause: fault });
+  });
+
   it("does not retry a failure that is not a lost race", async () => {
     const h = harness();
     await h.runtime.start();

@@ -11,9 +11,9 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../../core/client/index.ts";
-import type { RowUid, TableName } from "../../core/protocol/index.ts";
+import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import type { ChangeSet, IntentHandle, IntentStatus, QuarantineEntry, SyncStatus } from "../api.ts";
-import type { DatabaseHost } from "../database.ts";
+import { WeftOpenError, type DatabaseHost } from "../database.ts";
 import type { WeftDebug, DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import { SubscriptionEngine, type LocalRow, type ReactiveSqlQuery, type RowSelect } from "../query/index.ts";
 import type { CompiledQuery, MaterializedRow, QueryContext } from "../query/index.ts";
@@ -24,6 +24,7 @@ import type {
   ClientTxnPreviewRow,
 } from "../runtime.ts";
 import {
+  SCHEMA_MISMATCH_ERROR_NAME,
   WorkerPortTransport,
   type Endpoint,
   type WorkerDeltaPush,
@@ -37,6 +38,8 @@ export interface WorkerMirrorOptions {
   readonly endpoint: Endpoint;
   readonly namespace: string;
   readonly scopeId: string;
+  /** This tab's schema; presented at `hydrate` for the worker to check against its own. */
+  readonly schemaHash: SchemaHash;
   /** Unique per mirror instance. */
   readonly engine?: SubscriptionEngine;
   readonly onError?: (error: Error) => void;
@@ -54,6 +57,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
   readonly engine: SubscriptionEngine;
   readonly #namespace: string;
   readonly #scopeId: string;
+  readonly #schemaHash: SchemaHash;
   readonly #transport: WorkerPortTransport;
   readonly #onError: (error: Error) => void;
   readonly #watched = new Map<string, MirrorWatch>();
@@ -70,6 +74,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
   constructor(options: WorkerMirrorOptions) {
     this.#namespace = options.namespace;
     this.#scopeId = options.scopeId;
+    this.#schemaHash = options.schemaHash;
     this.engine = options.engine ?? new SubscriptionEngine();
     this.#onError = options.onError ?? defaultOnError;
     this.#transport = new WorkerPortTransport(options.endpoint, { deadlineMs: options.deadlineMs });
@@ -274,11 +279,20 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
   // ---- internals -----------------------------------------------------------
 
   async #doHydrate(): Promise<void> {
-    const reply = (await this.#transport.request({
-      type: "hydrate",
-      namespace: this.#namespace,
-      scopeId: this.#scopeId,
-    })) as WorkerHydrated;
+    let reply: WorkerHydrated;
+    try {
+      reply = (await this.#transport.request({
+        type: "hydrate",
+        namespace: this.#namespace,
+        scopeId: this.#scopeId,
+        schemaHash: this.#schemaHash,
+      })) as WorkerHydrated;
+    } catch (error) {
+      if (error instanceof Error && error.name === SCHEMA_MISMATCH_ERROR_NAME) {
+        throw new WeftOpenError("schema_mismatch", error.message);
+      }
+      throw error;
+    }
     this.#applyStatus(reply.status);
     this.#debugEnabled = reply.debug === true;
   }

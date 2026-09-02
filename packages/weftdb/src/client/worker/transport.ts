@@ -10,7 +10,7 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../../core/client/index.ts";
-import type { RowUid, TableName } from "../../core/protocol/index.ts";
+import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import {
   MutationError,
   type ChangeSet,
@@ -29,6 +29,9 @@ import type {
   ClientTxnPreviewRow,
 } from "../runtime.ts";
 import type { DebugSnapshot, DebugWireEvent } from "../debug.ts";
+
+/** `error.name` a `hydrate` rejection carries when `schemaHash` does not match the worker's own. */
+export const SCHEMA_MISMATCH_ERROR_NAME = "SchemaMismatch";
 
 // ===========================================================================
 // 1. The endpoint this transport runs over
@@ -60,6 +63,8 @@ interface HydrateRequest {
   readonly type: "hydrate";
   readonly namespace: string;
   readonly scopeId: string;
+  /** This tab's build; checked against the schema the worker was started with. */
+  readonly schemaHash: SchemaHash;
 }
 
 /** §7.13, forwarded to `DatabaseHost.mutate`. */
@@ -256,6 +261,8 @@ export type WorkerResponse =
       readonly errorName?: string;
       /** The `cause` chain below `error`, outermost first. */
       readonly errorCauses?: readonly WireCause[];
+      /** Where the error was actually thrown, inside the worker. */
+      readonly errorStack?: string;
       readonly refusal?: MutationRefusal;
     };
 
@@ -400,7 +407,8 @@ export class WorkerPortTransport {
     this.#pending.delete(message.id);
     clearTimeout(pending.deadline);
     if (message.ok) pending.resolve(message.value);
-    else pending.reject(named(message.error, message.errorName, message.refusal, message.errorCauses));
+    else
+      pending.reject(named(message.error, message.errorName, message.refusal, message.errorCauses, message.errorStack));
   };
 }
 
@@ -409,16 +417,25 @@ function named(
   name: string | undefined,
   refusal: MutationRefusal | undefined,
   causes: readonly WireCause[] | undefined,
+  workerStack: string | undefined,
 ): Error {
   const cause = rebuildCause(causes);
   if (name === "MutationError" && isRefusal(refusal)) {
     const refused = new MutationError(refusal);
     if (cause !== undefined) refused.cause = cause;
+    markWorkerOrigin(refused, workerStack);
     return refused;
   }
   const error = cause === undefined ? new Error(message) : new Error(message, { cause });
   if (name !== undefined) error.name = name;
+  markWorkerOrigin(error, workerStack);
   return error;
+}
+
+/** `error.stack` from `new Error()` above names this function; `workerStack` names the worker call that threw. */
+function markWorkerOrigin(error: Error, workerStack: string | undefined): void {
+  if (workerStack === undefined) return;
+  error.stack = `${workerStack}\n    (revived from the storage worker)`;
 }
 
 /** Rebuilds the chain innermost first, so each error becomes the next one's `cause`. */

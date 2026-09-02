@@ -85,6 +85,22 @@ describe("WorkerPortTransport", () => {
     transport.dispose();
   });
 
+  it("carries the worker's own stack on a reconstructed error, not this transport's", async () => {
+    const endpoint = new FakeEndpoint();
+    const transport = new WorkerPortTransport(endpoint);
+
+    const reply = transport.request({ type: "wake" });
+    const workerStack =
+      "SyntaxError: Unexpected end of JSON input\n    at readState (client/persistence/sqlite.ts:458:20)";
+    endpoint.deliver({ id: 1, ok: false, error: "boom", errorName: "SyntaxError", errorStack: workerStack });
+    await expect(reply).rejects.toSatisfy((error: unknown) => {
+      const stack = (error as Error).stack ?? "";
+      return stack.includes("client/persistence/sqlite.ts") && !stack.includes("transport.ts");
+    });
+
+    transport.dispose();
+  });
+
   it("reconstructs MutationError from an error response that includes the refusal", async () => {
     const endpoint = new FakeEndpoint();
     const transport = new WorkerPortTransport(endpoint);
