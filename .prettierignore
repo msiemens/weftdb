@@ -11,11 +11,19 @@ docs/.astro/
 RFC.md
 SPEC.md
 
+# The Quint model and its own documentation. Prettier does not know `.qnt`, and reflowing the
+# README's tables changes a specification document to no purpose.
+model/
+
 # A separate effort's working documents. CLAUDE.md puts them out of reach.
 BUGHUNT-*.md
 
 # A JetBrains assistant's own state directory, untracked and written by the tool.
 .junie/
+
+# Agent worktrees: whole checkouts of the workspace inside the repository, holding tracked files
+# only, so formatting one reports on generated artifacts that are absent from it.
+.claude/
 
 # TLA+ sources and TLC's output; Prettier has nothing to say about either.
 spec/
