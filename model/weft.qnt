@@ -3171,10 +3171,15 @@ module weft {
 
         c.txns.keys().forall(k => c.txns.get(k).localId == k),
 
+        // §2.4 is about records that hold a real slot identity. A record that
+        // never authored carries NO_BODY's -1 sentinel and holds none, so it
+        // cannot collide with anything. Read off the body, not the state: a
+        // held record keeps that body when §2.12's inbox rule quarantines it,
+        // so naming states here misses every state a held record can reach.
         c.txns.keys().forall(a => c.txns.keys().forall(b =>
           or { a == b,
-               txIsHeld(c.txns.get(a).state),
-               txIsHeld(c.txns.get(b).state),
+               c.txns.get(a).body.writerId == -1,
+               c.txns.get(b).body.writerId == -1,
                c.txns.get(a).body.writerId != c.txns.get(b).body.writerId,
                c.txns.get(a).dseq != c.txns.get(b).dseq })),
       })
