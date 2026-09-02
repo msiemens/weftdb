@@ -14,6 +14,7 @@ import type { CompiledQuery } from "../query/index.ts";
 import { MutationError, type ChangeSet } from "../api.ts";
 import type {
   Endpoint,
+  WireCause,
   WorkerDeltaPush,
   WorkerRequest,
   WorkerResponseValue,
@@ -135,10 +136,12 @@ export class SharedDatabase {
           this.#post(connection, { id: request.id, ok: true, value });
         },
         (error: unknown) => {
+          const causes = causeChain(error);
           this.#post(connection, {
             id: request.id,
             ok: false,
             error: error instanceof Error ? error.message : String(error),
+            ...(causes.length === 0 ? {} : { errorCauses: causes }),
             ...(error instanceof MutationError
               ? { errorName: "MutationError", refusal: error.refusal }
               : error instanceof Error && error.name !== "Error"
@@ -374,4 +377,42 @@ export class SharedDatabase {
     if (!this.#serving) return;
     connection.port.postMessage(message);
   }
+}
+
+/** Depth cap: a cause cycle would otherwise never terminate. */
+const MAX_CAUSE_DEPTH = 8;
+
+/**
+ * The `cause` chain below an error, outermost first.
+ *
+ * A worker's console reaches no page, so a tab that receives only the
+ * outermost message is told a commit failed and nothing about why.
+ */
+function causeChain(error: unknown): readonly WireCause[] {
+  const chain: WireCause[] = [];
+  let cursor: unknown = error instanceof Error ? error.cause : undefined;
+  const seen = new Set<unknown>();
+  while (cursor !== undefined && cursor !== null && chain.length < MAX_CAUSE_DEPTH) {
+    if (seen.has(cursor)) break;
+    seen.add(cursor);
+    if (cursor instanceof Error) {
+      chain.push(
+        cursor.name === "Error" ? { message: cursor.message } : { message: cursor.message, name: cursor.name },
+      );
+      cursor = cursor.cause;
+      continue;
+    }
+    chain.push({ message: describeCause(cursor) });
+    break;
+  }
+  return chain;
+}
+
+/** A `cause` need not be an `Error`; anything may be thrown. */
+function describeCause(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value);
+  }
+  return JSON.stringify(value) ?? "a cause that does not serialise";
 }

@@ -254,8 +254,15 @@ export type WorkerResponse =
       readonly ok: false;
       readonly error: string;
       readonly errorName?: string;
+      /** The `cause` chain below `error`, outermost first. */
+      readonly errorCauses?: readonly WireCause[];
       readonly refusal?: MutationRefusal;
     };
+
+export interface WireCause {
+  readonly message: string;
+  readonly name?: string;
+}
 
 // ===========================================================================
 // 4. Pushes, host -> tab, unsolicited
@@ -393,15 +400,38 @@ export class WorkerPortTransport {
     this.#pending.delete(message.id);
     clearTimeout(pending.deadline);
     if (message.ok) pending.resolve(message.value);
-    else pending.reject(named(message.error, message.errorName, message.refusal));
+    else pending.reject(named(message.error, message.errorName, message.refusal, message.errorCauses));
   };
 }
 
-function named(message: string, name: string | undefined, refusal: MutationRefusal | undefined): Error {
-  if (name === "MutationError" && isRefusal(refusal)) return new MutationError(refusal);
-  const error = new Error(message);
+function named(
+  message: string,
+  name: string | undefined,
+  refusal: MutationRefusal | undefined,
+  causes: readonly WireCause[] | undefined,
+): Error {
+  const cause = rebuildCause(causes);
+  if (name === "MutationError" && isRefusal(refusal)) {
+    const refused = new MutationError(refusal);
+    if (cause !== undefined) refused.cause = cause;
+    return refused;
+  }
+  const error = cause === undefined ? new Error(message) : new Error(message, { cause });
   if (name !== undefined) error.name = name;
   return error;
+}
+
+/** Rebuilds the chain innermost first, so each error becomes the next one's `cause`. */
+function rebuildCause(causes: readonly WireCause[] | undefined): Error | undefined {
+  if (causes === undefined || causes.length === 0) return undefined;
+  let built: Error | undefined;
+  for (let index = causes.length - 1; index >= 0; index -= 1) {
+    const link = causes[index];
+    const error = built === undefined ? new Error(link.message) : new Error(link.message, { cause: built });
+    if (link.name !== undefined) error.name = link.name;
+    built = error;
+  }
+  return built;
 }
 
 function isRefusal(value: unknown): value is MutationRefusal {

@@ -649,6 +649,44 @@ describe("router, database, and mirror", () => {
     tab.dispose();
   });
 
+  it("carries the cause chain across the port, so a page can see why a commit failed", async () => {
+    const fixture = buildRouter();
+    const tab = connectTab(fixture.router);
+    await tab.hydrate();
+
+    // What the storage layer actually raises: an outer failure whose reason
+    // is two links down. A worker's console reaches no page, so a tab that
+    // receives only the outer message is told nothing it can act on.
+    const truncation = new Error("a text value that contains a NUL cannot be stored");
+    truncation.name = "SqliteBindError";
+    fixture.host.commitClientTransaction = () => {
+      throw new Error("durable commit abandoned after 1 attempt(s)", {
+        cause: new Error("the store rejected the write", { cause: truncation }),
+      });
+    };
+
+    await tab.beginClientTransaction();
+    const failure = await tab.commitClientTransaction().then(
+      () => null,
+      (error: unknown) => error,
+    );
+
+    const chain: string[] = [];
+    let cursor: unknown = failure;
+    while (cursor instanceof Error && chain.length < 5) {
+      chain.push(`${cursor.name}: ${cursor.message}`);
+      cursor = cursor.cause;
+    }
+
+    expect(chain).toEqual([
+      "Error: durable commit abandoned after 1 attempt(s)",
+      "Error: the store rejected the write",
+      "SqliteBindError: a text value that contains a NUL cannot be stored",
+    ]);
+
+    tab.dispose();
+  });
+
   it("leaves debug unset when the host has none", async () => {
     const { router } = buildRouter();
     const tab = connectTab(router);
