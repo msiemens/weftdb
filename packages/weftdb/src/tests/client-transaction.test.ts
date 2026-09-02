@@ -27,11 +27,13 @@ import type { TableName } from "../core/protocol/index.ts";
 const ITEMS = "items" as TableName;
 
 const definition = defineSchema({
-  items: S.collection({ title: S.string(), projectId: S.string() }),
+  items: S.collection({ title: S.string(), projectId: S.string(), tags: S.json({ nullable: true }) }),
 });
 
 type Shape = {
-  readonly items: { readonly row: { readonly title: string; readonly projectId: string } };
+  readonly items: {
+    readonly row: { readonly title: string; readonly projectId: string; readonly tags: unknown };
+  };
 };
 
 const silentRelay: RelayTransport = () => ({
@@ -177,6 +179,51 @@ describe("ClientTransaction.delete bulk form", () => {
     });
     expect(resultValue(deleted)).toBe(1);
     expect(await db.query.once(liveItems)).toEqual([]);
+
+    await db.close();
+  });
+});
+
+describe("an opening field explicitly set to undefined", () => {
+  it("is absent rather than reaching the json codec, inside a transaction", async () => {
+    const db = await openDatabase();
+    const result = await db.transact(async (tx) => {
+      const rowUid = await tx.create("items", { title: "a", projectId: "p1", tags: undefined });
+      return tx.once(itemsWhere(`_weft_row_uid = '${String(rowUid)}'`));
+    });
+    const rows = resultValue(result);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.fields.has("tags" as never)).toBe(false);
+
+    await db.close();
+  });
+
+  it("is absent rather than reaching the json codec, outside a transaction", async () => {
+    const db = await openDatabase();
+    const created = await db.create("items", { title: "a", projectId: "p1", tags: undefined });
+    expect(created.rowUid).not.toBeNull();
+
+    const rows = await db.query.once(liveItems);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.fields.has("tags" as never)).toBe(false);
+
+    await db.close();
+  });
+});
+
+describe("db.set with an explicit undefined value", () => {
+  it("refuses rather than storing a zero-length json value", async () => {
+    const db = await openDatabase();
+    const created = await db.create("items", { title: "a", projectId: "p1" });
+    const rowUid = created.rowUid;
+    if (rowUid === null) throw new Error("expected a row uid");
+
+    await expect(db.set("items", rowUid, "tags", undefined)).rejects.toThrow(
+      "value is not representable on the wire: undefined",
+    );
+
+    const rows = await db.query.once(liveItems);
+    expect(rows[0]?.fields.get("title" as never)).toBe("a");
 
     await db.close();
   });

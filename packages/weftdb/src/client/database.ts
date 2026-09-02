@@ -652,6 +652,7 @@ class Database<S extends SchemaShape> implements WeftDatabase<S> {
     const descriptor = this.requireTable(table);
     const fields: OpeningField[] = [];
     for (const [name, value] of Object.entries(openingFields)) {
+      if (value === undefined) continue;
       const field = descriptor.fields.find((f) => String(f.field) === name);
       if (field === undefined) {
         throw new MutationError({

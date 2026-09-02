@@ -21,8 +21,15 @@ export function isWireValue(value: unknown): value is WireValue {
 /**
  * Rejects non-finite numbers. `JSON.stringify` turns `NaN`/`Infinity` into
  * `null`, which would collide with a real `null` in storage or a diff3 base.
+ *
+ * Rejects `undefined` too. `JSON.stringify(undefined)` returns `undefined`,
+ * and `TextEncoder.encode` treats that as its own omitted argument, so it
+ * silently returns zero bytes.
  */
 export function assertWireValue(value: WireValue): void {
+  if (value === undefined) {
+    throw new Error("value is not representable on the wire: undefined");
+  }
   if (typeof value === "number" && !Number.isFinite(value)) {
     throw new Error(`value is not representable on the wire: ${String(value)}`);
   }
