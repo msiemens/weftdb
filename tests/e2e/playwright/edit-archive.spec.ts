@@ -30,11 +30,62 @@ test.describe("editing and archiving a note", () => {
     // Re-render keeps the new value once the write lands.
     await expect(page.getByTestId("note-title")).toHaveValue("Renamed note");
 
+    // A long chain of edits to the same field, each one committed and
+    // checked before the next, covers sustained operation with values a
+    // person could plausibly type into a title field. A codec that mangles
+    // one of these would land silently.
+    const awkward = [
+      "a".repeat(4000),
+      "héllo 世界 🎉🚀",
+      `quotes "like these" and 'these', & <tags>`,
+      "   ",
+      "",
+      "back to something ordinary",
+    ];
+    let settled = 2;
+    for (const value of awkward) {
+      await title.fill(value);
+      await page.keyboard.press("Tab");
+      settled += 1;
+      await expect(page.getByTestId("settled")).toHaveText(String(settled));
+      await expect(title).toHaveValue(value);
+    }
+
     // Survives a reload because the domain column was persisted, so a
     // remounted input shows the same value.
     await page.reload();
     await expect(page.getByTestId("status")).not.toHaveText("starting…");
-    await expect(page.getByTestId("note-title")).toHaveValue("Renamed note");
+    await expect(page.getByTestId("note-title")).toHaveValue("back to something ordinary");
+  });
+
+  /**
+   * `body` is `diff3`, and a single uncontested writer takes the same fast
+   * path as any other field. Awkward values here add embedded newlines and
+   * whitespace-only text, which only a multi-line control can carry.
+   */
+  test("editing the body with long, unicode, and multi-line values persists exactly", async ({ page }) => {
+    await page.routeWebSocket(relayWsPattern, (ws) => ws.close());
+    await page.goto(fixtureUrl({ scope: EDIT_TITLE_SCOPE, storage: "page" }));
+    await expect(page.getByTestId("status")).not.toHaveText("starting…");
+
+    await page.getByTestId("add").click();
+    const bodyField = page.getByTestId("note-body");
+    await expect(bodyField).toHaveValue("");
+    await expect(page.getByTestId("settled")).toHaveText("1");
+
+    const awkward = ["line one\nline two\nline three", "emoji: 🎉 unicode: 世界 ñ", "   \n   ", ""];
+    let settled = 1;
+    for (const value of awkward) {
+      await bodyField.fill(value);
+      await page.keyboard.press("Tab");
+      settled += 1;
+      await expect(page.getByTestId("settled")).toHaveText(String(settled));
+      await expect(bodyField).toHaveValue(value);
+    }
+
+    await page.reload();
+    await expect(page.getByTestId("status")).not.toHaveText("starting…");
+    await expect(page.getByTestId("note-body")).toHaveValue("");
   });
 
   test("archiving a note removes it from the live list, immediately and after a reload", async ({ page }) => {

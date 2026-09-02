@@ -10,6 +10,7 @@
 import {
   browserSqlite,
   configureClient,
+  hasConflictMarkers,
   MutationError,
   sharedWorker,
   websocket,
@@ -167,6 +168,16 @@ function renderNotes(db: Db, notesEl: HTMLElement, settledEl: HTMLElement) {
           void rename(db, note.rowUid, title.value).then(() => markSettled(settledEl));
         });
 
+        const body = document.createElement("textarea");
+        body.value = note.body;
+        body.dataset["testid"] = "note-body";
+        body.rows = 2;
+        // §4.7: `body` is `diff3`, so a concurrent edit to it merges.
+        body.addEventListener("blur", () => {
+          if (body.value === note.body) return;
+          void setBody(db, note.rowUid, body.value).then(() => markSettled(settledEl));
+        });
+
         const remove = document.createElement("button");
         remove.textContent = "archive";
         remove.dataset["testid"] = "note-archive";
@@ -174,7 +185,15 @@ function renderNotes(db: Db, notesEl: HTMLElement, settledEl: HTMLElement) {
           void archive(db, note.rowUid).then(() => markSettled(settledEl));
         });
 
-        li.append(title, remove);
+        li.append(title, body, remove);
+
+        if (hasConflictMarkers(note.body)) {
+          const conflict = document.createElement("span");
+          conflict.dataset["testid"] = "note-conflict";
+          conflict.textContent = "conflict";
+          li.append(conflict);
+        }
+
         return li;
       }),
     );
@@ -203,6 +222,16 @@ async function addNote(db: Db): Promise<void> {
 async function rename(db: Db, rowUid: RowUid, title: string): Promise<void> {
   try {
     await db.set("notes", rowUid, "title", title);
+  } catch (error) {
+    if (error instanceof MutationError) console.warn("not authored:", error.refusal.kind);
+    else throw error;
+  }
+}
+
+/** §4.7. `body` is `diff3`, so a concurrent write to it merges. */
+async function setBody(db: Db, rowUid: RowUid, body: string): Promise<void> {
+  try {
+    await db.set("notes", rowUid, "body", body);
   } catch (error) {
     if (error instanceof MutationError) console.warn("not authored:", error.refusal.kind);
     else throw error;

@@ -28,14 +28,28 @@ test.describe("fixture page live render", () => {
     await expect(page.getByTestId("note-title")).toHaveValue("New note");
   });
 
+  /**
+   * 30 creates cover volume, with the count checked after every one of
+   * them. A live-query bug that drops or coalesces an update partway
+   * through could still leave the final count looking right.
+   */
   test("adding several notes renders all of them", async ({ page }) => {
     await page.routeWebSocket(relayWsPattern, (ws) => ws.close());
     await page.goto(fixtureUrl({ scope: BASIC_SEVERAL_SCOPE, storage: "page" }));
     await expect(page.getByTestId("status")).not.toHaveText("starting…");
 
-    for (let i = 0; i < 3; i += 1) {
+    const total = 30;
+    for (let i = 0; i < total; i += 1) {
       await page.getByTestId("add").click();
+      await expect(page.getByTestId("notes").getByTestId("note")).toHaveCount(i + 1);
     }
-    await expect(page.getByTestId("notes").getByTestId("note")).toHaveCount(3);
+
+    const rowUids = await page
+      .getByTestId("note")
+      .evaluateAll((elements) => elements.map((el) => el.getAttribute("data-rowuid")));
+    expect(rowUids).toHaveLength(total);
+    // Every row uid is distinct, so the row cache neither folded two
+    // creates into one entry nor handed out the same identity twice.
+    expect(new Set(rowUids).size).toBe(total);
   });
 });

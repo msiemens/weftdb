@@ -44,32 +44,50 @@ export const BASIC_ONE_SCOPE = "basic-one";
 export const BASIC_SEVERAL_SCOPE = "basic-several";
 export const PERSIST_ONE_SCOPE = "persist-one";
 export const PERSIST_TWO_SCOPE = "persist-two";
+export const PERSIST_VOLUME_SCOPE = "persist-volume";
+export const PERSIST_MIDWRITE_SCOPE = "persist-midwrite";
 export const EDIT_TITLE_SCOPE = "edit-title";
 export const EDIT_ARCHIVE_SCOPE = "edit-archive";
 export const OFFLINE_ONLINE_SCOPE = "offline-online";
+export const OFFLINE_ONLINE_VOLUME_SCOPE = "offline-online-volume";
 export const QUARANTINE_SCOPE = "quarantine";
 export const QUARANTINE_RECOVER_SCOPE = "quarantine-recover";
 export const REFRESH_QUARANTINE_SCOPE = "refresh-quarantine";
 export const MULTI_CLIENT_SCOPE = "multi-client";
 export const MULTI_CLIENT_DELETE_SCOPE = "multi-client-delete";
+export const MULTI_CLIENT_BURST_SCOPE = "multi-client-burst";
+export const MULTI_CLIENT_COLLISION_SCOPE = "multi-client-collision";
+export const MULTI_CLIENT_FIELDS_SCOPE = "multi-client-fields";
+export const MULTI_CLIENT_CONFLICT_SCOPE = "multi-client-conflict";
 export const SHARED_WORKER_SOLO_SCOPE = "sw-solo";
 export const SHARED_WORKER_TWO_TABS_SCOPE = "sw-two-tabs";
+export const SHARED_WORKER_CLOSE_SCOPE = "sw-close-tab";
+export const SHARED_WORKER_CHURN_SCOPE = "sw-churn";
 
 const ALL_SCOPES = [
   BASIC_ONE_SCOPE,
   BASIC_SEVERAL_SCOPE,
   PERSIST_ONE_SCOPE,
   PERSIST_TWO_SCOPE,
+  PERSIST_VOLUME_SCOPE,
+  PERSIST_MIDWRITE_SCOPE,
   EDIT_TITLE_SCOPE,
   EDIT_ARCHIVE_SCOPE,
   OFFLINE_ONLINE_SCOPE,
+  OFFLINE_ONLINE_VOLUME_SCOPE,
   QUARANTINE_SCOPE,
   QUARANTINE_RECOVER_SCOPE,
   REFRESH_QUARANTINE_SCOPE,
   MULTI_CLIENT_SCOPE,
   MULTI_CLIENT_DELETE_SCOPE,
+  MULTI_CLIENT_BURST_SCOPE,
+  MULTI_CLIENT_COLLISION_SCOPE,
+  MULTI_CLIENT_FIELDS_SCOPE,
+  MULTI_CLIENT_CONFLICT_SCOPE,
   SHARED_WORKER_SOLO_SCOPE,
   SHARED_WORKER_TWO_TABS_SCOPE,
+  SHARED_WORKER_CLOSE_SCOPE,
+  SHARED_WORKER_CHURN_SCOPE,
 ];
 
 /**

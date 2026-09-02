@@ -1,5 +1,11 @@
 import { test, expect, type Page } from "@playwright/test";
-import { SHARED_WORKER_SOLO_SCOPE, SHARED_WORKER_TWO_TABS_SCOPE, fixtureUrl } from "./playwright.config.ts";
+import {
+  SHARED_WORKER_CHURN_SCOPE,
+  SHARED_WORKER_CLOSE_SCOPE,
+  SHARED_WORKER_SOLO_SCOPE,
+  SHARED_WORKER_TWO_TABS_SCOPE,
+  fixtureUrl,
+} from "./playwright.config.ts";
 
 /**
  * SharedWorker end to end: `startWeftWorker` from a real
@@ -89,6 +95,77 @@ test.describe("SharedWorker arrangement", () => {
     await expect(pageB.getByTestId("settled")).toHaveText("2");
     await expect(noteCount(pageA)).toHaveCount(baseCount + 1);
     await expect(noteCount(pageB)).toHaveCount(baseCount + 1);
+  });
+
+  /**
+   * The worker owns the runtime; a tab is only ever a `MessagePort` onto
+   * it. Closing the tab that made a write must not lose the write, because
+   * the worker outlives the tab (this is the "port lifecycle" class of
+   * defect the module header calls out).
+   */
+  test("closing a tab right after a write does not lose it: another tab on the worker still sees it", async ({
+    context,
+  }) => {
+    const scope = SHARED_WORKER_CLOSE_SCOPE;
+    const url = fixtureUrl({ scope, storage: "shared-worker" });
+    const pageA = await context.newPage();
+    const pageB = await context.newPage();
+    await pageA.goto(url);
+    await pageB.goto(url);
+    await ready(pageA);
+    await ready(pageB);
+
+    const baseline = await rowUids(pageB);
+    await pageA.getByTestId("add").click();
+    await pageA.close();
+
+    await expect(noteCount(pageB)).toHaveCount(baseline.size + 1);
+  });
+
+  /**
+   * Several tabs open and close in quick succession on the same
+   * `SharedWorker`, covering tab churn, while a burst of writes from
+   * another tab is still settling. The database must end up with exactly
+   * the rows that were written, and the worker must stay responsive to a
+   * tab opened afterward.
+   */
+  test("opening and closing tabs while writes are in flight does not disrupt the shared database", async ({
+    context,
+  }) => {
+    const scope = SHARED_WORKER_CHURN_SCOPE;
+    const url = fixtureUrl({ scope, storage: "shared-worker" });
+    const writer = await context.newPage();
+    await writer.goto(url);
+    await ready(writer);
+
+    const total = 8;
+    const writes: Promise<void>[] = [];
+    for (let i = 0; i < total; i += 1) {
+      writes.push(writer.getByTestId("add").click());
+    }
+    const churners = 4;
+    const churn: Promise<void>[] = [];
+    for (let i = 0; i < churners; i += 1) {
+      churn.push(
+        (async () => {
+          const tab = await context.newPage();
+          await tab.goto(url);
+          await tab.close();
+        })(),
+      );
+    }
+    await Promise.all([...writes, ...churn]);
+
+    await expect(noteCount(writer)).toHaveCount(total);
+    await expect(writer.getByTestId("status")).toHaveText("idle", { timeout: 15_000 });
+
+    // The worker is still alive and consistent for a tab that opens afterward.
+    const late = await context.newPage();
+    await late.goto(url);
+    await ready(late);
+    await expect(noteCount(late)).toHaveCount(total);
+    const uids = await rowUids(late);
+    expect(uids.size).toBe(total);
   });
 
   test("a tab can inspect the worker runtime and see its socket log", async ({ page }) => {
