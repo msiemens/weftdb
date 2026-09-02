@@ -66,7 +66,7 @@ export function runDraws(
   for (let i = 0; i < draws.length; i += 1) {
     const command = worldCommandGenerator.next(world, draws[i]);
     const transition = model.step(world, command);
-    const observed = stepHistory(history, world, command, transition.state);
+    const observed = stepHistory(history, world, command, transition.state, transition.traceNotes);
 
     const invariantFailures = model.checkInvariants(transition.state, invariants);
     steps.push({

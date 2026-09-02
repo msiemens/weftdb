@@ -19,10 +19,12 @@ import type {
   MutationOp,
   RowRecord,
   SemanticAttemptBody,
+  TxnStatusResponse,
   WriterId,
 } from "../core/protocol/index.ts";
 import type { ClientEnvelope, RelayEnvelope, SnapshotResponse } from "../core/protocol/index.ts";
-import { carrierOf } from "../core/client/index.ts";
+import { carrierOf, currentAttempt } from "../core/client/index.ts";
+import type { ClientDurableState, PendingTransaction, RecoveryClassification } from "../core/client/index.ts";
 import type { RelayState, ScopeState } from "../core/relay/index.ts";
 import { compareHlc, fieldKey, findWriter, hlcEqual, rowKey, type WorldCommand, type WorldState } from "./world.ts";
 import { DEFAULT_WORLD_CONFIG, SCOPE_ID, valueDigest } from "./world.fixtures.ts";
@@ -366,6 +368,123 @@ function snapshotOf(envelope: RelayEnvelope): SnapshotResponse | null {
   return envelope.body;
 }
 
+type TxnStatusResp = Extract<TxnStatusResponse, { kind: "txn_status" }>;
+
+/** The `txn_status` request, if this envelope carries one. */
+interface TxnStatusRequestView {
+  readonly scopeId: string;
+  readonly writerId: string;
+  readonly writerFence: number;
+  readonly deviceTxnSeq: number;
+}
+
+function txnStatusRequestOf(envelope: ClientEnvelope): TxnStatusRequestView | null {
+  if (envelope.kind !== "session_envelope") return null;
+  if (envelope.body.kind !== "txn_status") return null;
+  const body = envelope.body;
+  return {
+    scopeId: String(envelope.scopeId),
+    writerId: String(body.writerId),
+    writerFence: Number(body.writerFence),
+    deviceTxnSeq: Number(body.deviceTxnSeq),
+  };
+}
+
+/** The `txn_status` response, if this envelope carries one. */
+function txnStatusResponseOf(envelope: RelayEnvelope): TxnStatusResp | null {
+  if (envelope.kind !== "session_envelope") return null;
+  if (envelope.body.kind !== "txn_status") return null;
+  return envelope.body;
+}
+
+/**
+ * §3.12-§3.15's classification table, restated independently of
+ * `classifyFromTxnStatus` against the response's own declared fields and the
+ * local transaction's identity.
+ */
+function expectedClassification(response: TxnStatusResp, txn: PendingTransaction): RecoveryClassification | null {
+  switch (response.status) {
+    case "not_processed":
+      return "proven_unprocessed";
+    case "terminal_receipt":
+    case "retryable_receipt": {
+      const r = response.receipt;
+      if (String(r.txnId) !== String(txn.txnId)) return "proven_foreign";
+      const prepared = txn.attempts.some(
+        (a) => Number(a.attemptNo) === Number(r.attemptNo) && String(a.attemptHash) === String(r.attemptHash),
+      );
+      const sameNumber = txn.attempts.some((a) => Number(a.attemptNo) === Number(r.attemptNo));
+      if (!prepared && sameNumber) return "proven_foreign";
+      return null;
+    }
+    case "terminal_receipt_gone":
+    case "unknown_after_epoch_reset":
+      return "historically_ambiguous";
+    case "writer_state_diverged":
+      return "proven_foreign";
+    case "writer_retired":
+    case "stale_writer_fence":
+      return null;
+  }
+}
+
+/** §2.3 restated: is this record's slot still the current writer's open sequence. */
+function slotStillOpenOf(currentWriterId: string, txn: PendingTransaction): boolean {
+  const kind = txn.slotState.kind;
+  return String(txn.writerId) === currentWriterId && (kind === "unprocessed" || kind === "retryable");
+}
+
+type ExpectedDisposition =
+  | { readonly kind: "unchanged" }
+  | { readonly kind: "reclassified"; readonly classification: RecoveryClassification }
+  | { readonly kind: "quarantined"; readonly classification: RecoveryClassification };
+
+/**
+ * §3.15's `applyClassification` exemption and §3.18's epoch-reset carve-out,
+ * restated independently against raw transaction fields.
+ */
+function expectedDisposition(
+  response: TxnStatusResp,
+  txn: PendingTransaction,
+  currentWriterId: string,
+  currentEpoch: string,
+): ExpectedDisposition {
+  if (response.status === "stale_writer_fence") return { kind: "unchanged" };
+  // §3.18 owns epoch replacement for a slot still open under the old writer;
+  // this procedure defers to it rather than classifying here.
+  if (response.status === "unknown_after_epoch_reset" && slotStillOpenOf(currentWriterId, txn)) {
+    return { kind: "unchanged" };
+  }
+  const classification = expectedClassification(response, txn);
+  if (classification === null) return { kind: "unchanged" };
+
+  const slot = txn.slotState;
+  const holdsCommitted =
+    (slot.kind === "terminal_awaiting_cursor" || slot.kind === "terminal_finalized") &&
+    slot.receipt.outcome.kind === "committed";
+  const attempt = currentAttempt(txn);
+  const authoredEpoch = attempt === null ? null : String(attempt.semanticBody.authoredEpoch);
+  if (holdsCommitted && authoredEpoch === currentEpoch) return { kind: "unchanged" };
+
+  if (classification === "historically_ambiguous") return { kind: "quarantined", classification };
+  return { kind: "reclassified", classification };
+}
+
+/**
+ * A reclassified record is still the same logical record. `§5.19` may abort
+ * it further in the same wake, so identity is checked rather than the whole
+ * record.
+ */
+function pendingTransactionIdentityStable(before: PendingTransaction, after: PendingTransaction): boolean {
+  return (
+    String(before.localTxnRecordId) === String(after.localTxnRecordId) &&
+    String(before.logicalIntentId) === String(after.logicalIntentId) &&
+    String(before.writerId) === String(after.writerId) &&
+    Number(before.deviceTxnSeq) === Number(after.deviceTxnSeq) &&
+    String(before.txnId) === String(after.txnId)
+  );
+}
+
 /**
  * §4.6, §4.7. The row/field state a mutation op is adjudicated against is
  * not simply the pre-transaction relay state: §4.16 makes a transaction
@@ -541,19 +660,150 @@ export interface HistoryStep {
 }
 
 /**
+ * §5.9 / §5.22. The one client `ClientProtocol.step` ran for this command, or
+ * null when the command touches no client core (relay-only commands, and
+ * every wire-level command that only shuffles `network`/`timers`).
+ *
+ * `world.ts`'s own dispatch calls `stepClient` from exactly one branch per
+ * command, so at most one client is ever stepped in a single world step.
+ */
+function steppedClientKey<LocalMutation>(prev: WorldState, command: WorldCommand<LocalMutation>): string | null {
+  switch (command.kind) {
+    case "local_mutation":
+    case "client_event":
+    case "fire_timer":
+    case "restart_client":
+      return String(command.clientId);
+    // §1.4/§2.5: `rollback_client` runs `inboxHeldIntents` on the restored
+    // durable state before `ClientProtocol.step` ever sees it. That change is
+    // the harness modelling a database reopen, not a commit the core made, so
+    // it owes no `notify_local_observers` and this theorem does not check it.
+    case "rollback_client":
+      return null;
+    case "deliver": {
+      const message = prev.network.find((m) => String(m.id) === String(command.messageId));
+      if (message === undefined || message.direction !== "relay_to_client") return null;
+      return String(message.clientId);
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * §5.9's observer-visible durable projection: what a `ChangeSet` consumer (a
+ * query, or the conflict inbox) reads. Excludes `revision` (the monotone
+ * counter every durable write bumps, incidentally, alongside the real
+ * change), the client's own fixed identity, and every field `SyncStatus`
+ * alone surfaces (writer/epoch/fence, schema identity, cursors,
+ * `resyncRequired`, `blockedClock`): `client/runtime.ts`'s `notifyStatus`
+ * pushes those on every event unconditionally, so `notify_local_observers`
+ * makes no promise about them and a handshake response that moves only these
+ * owes it nothing.
+ */
+function observableProjection(d: ClientDurableState): string {
+  return JSON.stringify({
+    overlay: d.overlay,
+    // `shadow.epoch` is the bookkeeping tag §5.16 stamps on an empty shadow
+    // at bootstrap; a query reads `shadow.fields`/`shadow.rows`, never it.
+    shadowFields: d.shadow.fields,
+    shadowRows: d.shadow.rows,
+    pendingTransactions: d.pendingTransactions,
+    quarantine: d.quarantine,
+    heldIntents: d.heldIntents,
+  });
+}
+
+/**
+ * `admitPull`/`admitSnapshot` route every admitted (non-refused) response
+ * through `admitted()`, and `admitRetireWriter`'s success path calls
+ * `notifying()` directly: all three notify unconditionally on that outcome.
+ * §5.9's "materialize, commit, then emit" treats the admission itself as a
+ * commit worth announcing, whether or not this particular one carried any
+ * row, field, or pending-transaction change (an empty catch-up pull; a
+ * retirement with nothing left to inbox). That is a real, harmless
+ * over-notification (a redundant re-render, never a stale one), not the
+ * under-notification bug this theorem exists to catch, so it is exempted
+ * from the "unchanged implies zero notifies" direction below.
+ */
+function admissionAlwaysNotifies<LocalMutation>(prev: WorldState, command: WorldCommand<LocalMutation>): boolean {
+  if (command.kind !== "deliver") return false;
+  const message = prev.network.find((m) => String(m.id) === String(command.messageId));
+  if (message === undefined || message.direction !== "relay_to_client") return false;
+  if (message.envelope.kind !== "session_envelope") return false;
+  const kind = message.envelope.body.kind;
+  return kind === "pull" || kind === "snapshot" || kind === "retire_writer";
+}
+
+/**
+ * §5.9 / §5.22: a commit notifies exactly once, and a step that changed
+ * nothing an observer can read notifies zero times. `traceNotes` is the only
+ * place a `notify_local_observers` effect leaves a mark once `world.ts` has
+ * folded it; `revision` moves on every durable write regardless; comparing
+ * that alone would make this theorem trivially true whenever anything at all
+ * changed, so the projection above is what "changed" means here.
+ *
+ * `traceNotes` is `undefined` for a caller that built its own transition
+ * without going through `runDraws`/`foldDraw` (`world.test.ts`'s hand-scripted
+ * drives, `world.mutation.ts`'s synthetic relay-only fixtures): "zero notify
+ * effects" and "this caller supplied nothing" are then indistinguishable, and
+ * treating the latter as the former would report every one of their durable
+ * changes as a violation. The check is skipped rather than guessed.
+ */
+function checkNotifyMatchesObservableChange<LocalMutation>(
+  prev: WorldState,
+  command: WorldCommand<LocalMutation>,
+  next: WorldState,
+  traceNotes: readonly string[] | undefined,
+  add: (name: string, detail: string) => void,
+): void {
+  if (traceNotes === undefined) return;
+  const key = steppedClientKey(prev, command);
+  if (key === null) return;
+  const before = prev.clients[key];
+  const after = next.clients[key];
+  if (before === undefined || after === undefined) return;
+
+  const notifyCount = traceNotes.filter((line) => line === "  effect notify_local_observers").length;
+  const changed = observableProjection(before.durable) !== observableProjection(after.durable);
+
+  if (changed && notifyCount !== 1) {
+    add(
+      "hist_notify_matches_observable_change [§5.9, §5.22]",
+      `client ${key}'s observable durable state changed but the step emitted ${notifyCount} notify_local_observers effects, not 1`,
+    );
+  }
+  if (!changed && notifyCount !== 0 && !admissionAlwaysNotifies(prev, command)) {
+    add(
+      "hist_notify_matches_observable_change [§5.9, §5.22]",
+      `client ${key}'s observable durable state did not change, yet the step emitted ${notifyCount} notify_local_observers effects`,
+    );
+  }
+}
+
+/**
  * Fold one world step into the history and report every trace theorem it
  * violated. Pure: no state is mutated, and the returned history is fresh.
+ *
+ * `traceNotes` is optional: only `runDraws`/`foldDraw` supply the driving
+ * `WorldTransition`'s own trace, which is what `checkNotifyMatchesObservableChange`
+ * needs. A caller with no transition to report from (`world.test.ts`'s
+ * hand-scripted drives, `world.mutation.ts`'s relay-only fixtures) omits it,
+ * and that one theorem is silently skipped rather than run on absent data.
  */
 export function stepHistory<LocalMutation>(
   history: WorldHistory,
   prev: WorldState,
   command: WorldCommand<LocalMutation>,
   next: WorldState,
+  traceNotes?: readonly string[],
 ): HistoryStep {
   const failures: WorldHistoryFailure[] = [];
   const add = (name: string, detail: string): void => {
     failures.push({ name, detail });
   };
+
+  checkNotifyMatchesObservableChange(prev, command, next, traceNotes, add);
 
   const prevScope = scopeOf(prev.relay);
   const nextScope = scopeOf(next.relay);
@@ -938,6 +1188,8 @@ export function stepHistory<LocalMutation>(
     if (next.relay.writers[key].status === "retired") retiredWriters.add(key);
   }
 
+  const prevMessageIds = new Set(prev.network.map((m) => String(m.id)));
+
   // ------------------------------------------------------------------
   // Request-side theorems. These only apply to `deliver` of a push, where the
   // command names exactly which request the relay evaluated.
@@ -1177,6 +1429,141 @@ export function stepHistory<LocalMutation>(
                 "hist_field_liveness_independence [§4.6, §8.23]",
                 `committed set on ${addr} changed liveness, tombstone generation, or tombstone age`,
               );
+            }
+          }
+        }
+
+        // ----------------------------------------------------------------
+        // §3.13 / §8.5 the status procedure's fence gate. A status read is
+        // conclusive only under a fence the relay still agrees is current
+        // for that writer; §3.13 step 2 requires the acquisition itself, so a
+        // fence that has fallen behind must answer `stale_writer_fence` and
+        // nothing else, and a current fence must never be told it is stale.
+        // ----------------------------------------------------------------
+      }
+
+      const statusReq = txnStatusRequestOf(message.envelope);
+      if (statusReq !== null) {
+        const writerBefore =
+          values(prev.relay.writers).find(
+            (writer) => String(writer.scopeId) === statusReq.scopeId && String(writer.writerId) === statusReq.writerId,
+          ) ?? null;
+        const epochCurrent = writerBefore !== null && String(writerBefore.epoch) === String(prevScope.epoch);
+        const fenceStale = epochCurrent && Number(writerBefore.fence) !== statusReq.writerFence;
+
+        const reply = next.network.find(
+          (m) =>
+            !prevMessageIds.has(String(m.id)) &&
+            m.direction === "relay_to_client" &&
+            String(m.clientId) === String(message.clientId) &&
+            m.envelope.kind === "session_envelope" &&
+            String(m.envelope.requestId) === String(message.envelope.requestId) &&
+            m.envelope.body.kind === "txn_status",
+        );
+        const response =
+          reply === undefined || reply.direction !== "relay_to_client" ? null : txnStatusResponseOf(reply.envelope);
+        if (response !== null) {
+          if (fenceStale && response.status !== "stale_writer_fence") {
+            add(
+              "hist_status_scan_needs_fresh_fence [§3.13, §8.5]",
+              `writer ${statusReq.writerId} was read at fence ${statusReq.writerFence} while the relay held ${String(writerBefore?.fence)}, but the response was '${response.status}' instead of stale_writer_fence`,
+            );
+          }
+          if (epochCurrent && !fenceStale && response.status === "stale_writer_fence") {
+            add(
+              "hist_status_scan_needs_fresh_fence [§3.13, §8.5]",
+              `writer ${statusReq.writerId} was read under its current fence ${statusReq.writerFence}, but the response was stale_writer_fence`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // §3.12-§3.15 / §3.18 / §8.5 / §8.34 status-scan classification. A response
+  // read under a fence the relay still agreed was current maps the (relay
+  // facts, local transaction) pair to exactly one classification and one
+  // disposition; `hist_status_scan_needs_fresh_fence` above is what keeps a
+  // stale-fenced read from reaching a status this theorem would classify.
+  // ------------------------------------------------------------------
+  if (command.kind === "deliver") {
+    const message = prev.network.find((m) => String(m.id) === String(command.messageId));
+    if (
+      message !== undefined &&
+      message.direction === "relay_to_client" &&
+      message.envelope.kind === "session_envelope"
+    ) {
+      const response = txnStatusResponseOf(message.envelope);
+      const clientKey = String(message.clientId);
+      const clientBefore = prev.clients[clientKey];
+      if (response !== null && clientBefore !== undefined) {
+        const admitted =
+          clientBefore.ephemeral.sessionId !== null &&
+          String(clientBefore.ephemeral.sessionId) === String(message.envelope.sessionId);
+        const carrier = admitted ? carrierOf(clientBefore.ephemeral, "txn_status") : null;
+        if (
+          carrier !== null &&
+          carrier.kind === "txn_status" &&
+          String(carrier.requestId) === String(message.envelope.requestId)
+        ) {
+          const found = Object.entries(clientBefore.durable.pendingTransactions).find(
+            ([, t]) =>
+              String(t.writerId) === String(carrier.writerId) &&
+              Number(t.deviceTxnSeq) === Number(carrier.deviceTxnSeq),
+          );
+          const clientAfter = next.clients[clientKey];
+          if (found !== undefined && clientAfter !== undefined) {
+            const [id, txn] = found;
+            const disposition = expectedDisposition(
+              response,
+              txn,
+              String(clientBefore.durable.writerId),
+              String(clientBefore.durable.shadowEpoch),
+            );
+            const pendingAfter = clientAfter.durable.pendingTransactions[id];
+            const quarantineAfter = clientAfter.durable.quarantine[id];
+
+            if (disposition.kind === "unchanged") {
+              // §5.19: a record this same wake proves `proven_unprocessed` and
+              // then finds doomed against the shadow is aborted in the same
+              // step (`sweepDoomedSlots`), so only the classification value
+              // itself is checked here, not the whole record.
+              if (pendingAfter === undefined || pendingAfter.recoveryClassification !== txn.recoveryClassification) {
+                add(
+                  "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
+                  `txn ${id} should not have been classified under status '${response.status}', but is ${pendingAfter === undefined ? "removed" : `classified ${JSON.stringify(pendingAfter.recoveryClassification)}`}`,
+                );
+              }
+            } else if (disposition.kind === "reclassified") {
+              const same =
+                pendingAfter !== undefined &&
+                pendingAfter.recoveryClassification === disposition.classification &&
+                pendingTransactionIdentityStable(txn, pendingAfter);
+              if (!same) {
+                add(
+                  "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
+                  `txn ${id} under status '${response.status}' should be classified '${disposition.classification}', but is ${pendingAfter === undefined ? "removed" : `classified ${JSON.stringify(pendingAfter.recoveryClassification)}`}`,
+                );
+              }
+            } else {
+              const correctlyQuarantined =
+                pendingAfter === undefined &&
+                quarantineAfter !== undefined &&
+                quarantineAfter.reason === "lineage_uncertain" &&
+                quarantineAfter.recoveryClassification === disposition.classification;
+              if (!correctlyQuarantined) {
+                add(
+                  "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
+                  `txn ${id} under status '${response.status}' should be quarantined lineage_uncertain/${disposition.classification}, but ${
+                    pendingAfter !== undefined
+                      ? "is still pending"
+                      : quarantineAfter === undefined
+                        ? "was not quarantined"
+                        : `is quarantined ${quarantineAfter.reason}/${String(quarantineAfter.recoveryClassification)}`
+                  }`,
+                );
+              }
             }
           }
         }

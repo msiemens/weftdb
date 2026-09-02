@@ -99,7 +99,7 @@ export function foldDraw(
   const command = worldCommandGenerator.next(world, draw);
   const transition = committedModel.step(world, command);
   const next = transition.state;
-  const observed = stepHistory(history, world, command, next);
+  const observed = stepHistory(history, world, command, next, transition.traceNotes);
   const invariantFailures = committedModel.checkInvariants(next, invariants);
   return { command, next, observed, invariantFailures };
 }
