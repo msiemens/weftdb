@@ -43,12 +43,11 @@ function workspaceAliases(): Array<{ find: RegExp; replacement: string }> {
 }
 
 /**
- * The world model alone, which is what makes a survivor mean something.
+ * Every test that constrains `core/**`: the world model, and the drivers that reach the protocol
+ * through a real runtime. A survivor here is a change no protocol test detects.
  *
- * A mutant killed by a unit test says nothing about whether the §8 invariants and trace theorems
- * constrain the behaviour. Running only the model, a survivor is exactly "the model checker cannot
- * see this change". Widening the suite answers a different question, what nothing catches at all,
- * and wants its own config.
+ * SQLite, codegen, CLI, React, demo and store-differential suites are left out. They exercise
+ * layers outside `core/**` and their cost is paid once per mutant.
  *
  * This does not extend `vitest.config.ts`. That one composes projects, and a merge would append to
  * them where this needs to replace them.
@@ -57,7 +56,12 @@ export default defineConfig({
   resolve: { alias: workspaceAliases() },
   test: {
     root: ".",
-    include: ["packages/weftdb/src/tests/*.test.ts"],
+    include: [
+      "packages/weftdb/src/tests/*.test.ts",
+      "packages/weftdb/src/relay/http/handler.test.ts",
+      "packages/weftdb/src/relay/socket/hub.test.ts",
+      "tests/relay-runtime.test.ts",
+    ],
     exclude: ["**/node_modules/**"],
     testTimeout: 300_000,
     hookTimeout: 300_000,

@@ -4,7 +4,7 @@
   "testRunner": "vitest",
   "plugins_comment": "pnpm's node_modules is not the flat tree Stryker scans, so a plugin it is not told about is not found.",
   "plugins": ["@stryker-mutator/vitest-runner"],
-  "reporters": ["html", "clear-text", "progress"],
+  "reporters": ["html", "json", "clear-text", "progress"],
   "mutate_comment": "The protocol core, which is what the world model constrains. Index files re-export and hold no decision. Narrow a run with `--mutate <file>`.",
   "mutate": [
     "packages/weftdb/src/core/**/*.ts",

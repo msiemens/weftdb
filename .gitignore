@@ -31,3 +31,8 @@ notes/
 # Written by the Stryker vitest runner, one per worker
 stryker-setup-*.js
 generated
+
+# Written by every fuzz run and by model/check.sh, not by hand.
+fuzz-report.json
+model/check.log
+model/.check_failures

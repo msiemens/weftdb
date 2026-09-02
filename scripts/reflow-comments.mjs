@@ -391,7 +391,7 @@ export function walk(dir, out = []) {
     if (entry === "node_modules" || entry === "dist" || entry === "generated" || entry === ".astro") continue;
     const path = join(dir, entry);
     if (statSync(path).isDirectory()) walk(path, out);
-    else if ([".ts", ".tsx", ".mjs"].includes(extname(path)) && !path.includes("bughunt-")) out.push(path);
+    else if ([".ts", ".tsx", ".mjs"].includes(extname(path))) out.push(path);
   }
   return out;
 }

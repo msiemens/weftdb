@@ -24,6 +24,10 @@ export default tseslint.config(
       // Astro's generated ambient types. Flat config does not skip dot-directories on its own,
       // and these are written by `astro sync`, not by hand.
       "docs/.astro",
+      // Agent worktrees are whole checkouts of the workspace living inside the repository. A
+      // worktree holds tracked files only, so the generated artifacts are absent and linting one
+      // reports hundreds of errors against code that is not there.
+      ".claude",
     ],
   },
 
@@ -123,6 +127,13 @@ export default tseslint.config(
     files: ["tests/**"],
     rules: {
       "@typescript-eslint/no-unused-expressions": "off",
+    },
+  },
+
+  {
+    files: ["packages/weftdb/src/client/connectors/browser.ts"],
+    rules: {
+      "@typescript-eslint/triple-slash-reference": "off",
     },
   },
 
