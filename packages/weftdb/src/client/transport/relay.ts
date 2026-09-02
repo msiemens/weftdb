@@ -27,8 +27,9 @@ export function websocket(options: {
   return ({ credential }) =>
     new SocketTransport({
       url: options.url,
-      // A socket presents its credential at connect, so a rotated token needs a new socket.
-      token: credential() ?? "",
+      // Read at connect, not at dial: a socket presents its credential at
+      // upgrade, and a rotated token reaches the next one this way.
+      token: () => credential() ?? "",
       ...(options.WebSocket === undefined ? {} : { WebSocket: options.WebSocket }),
     });
 }

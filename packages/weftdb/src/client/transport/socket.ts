@@ -35,7 +35,8 @@ export const TOKEN_PROTOCOL_PREFIX = "weft.token.";
 
 export interface SocketTransportOptions {
   readonly url: string;
-  readonly token: string;
+  /** Read at every connect: a rotated credential must reach the next socket. */
+  readonly token: () => string;
   readonly WebSocket?: WebSocketFactory;
 }
 
@@ -69,7 +70,7 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
       let settled = false;
       let socket: WebSocketLike;
       try {
-        socket = this.factory(this.options.url, [SOCKET_PROTOCOL, `${TOKEN_PROTOCOL_PREFIX}${this.options.token}`]);
+        socket = this.factory(this.options.url, [SOCKET_PROTOCOL, `${TOKEN_PROTOCOL_PREFIX}${this.options.token()}`]);
       } catch (error) {
         reject(error instanceof Error ? error : new Error("could not open relay socket"));
         return;

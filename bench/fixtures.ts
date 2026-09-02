@@ -486,7 +486,7 @@ export async function socketExchange(url: string, token: string): Promise<Socket
   let raw: WebSocketLike | undefined;
   const socket = new SocketTransport({
     url,
-    token,
+    token: () => token,
     WebSocket: (target, protocols) => {
       raw = new WebSocket(target, [...protocols]);
       return raw;

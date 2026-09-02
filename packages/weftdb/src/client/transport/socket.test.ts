@@ -59,7 +59,7 @@ function build(token = "t0"): { transport: SocketTransport; sockets: FakeSocket[
   const sockets: FakeSocket[] = [];
   const transport = new SocketTransport({
     url: "ws://relay.test",
-    token,
+    token: () => token,
     WebSocket: (url, protocols): WebSocketLike => {
       const socket = new FakeSocket(url, protocols);
       sockets.push(socket);
@@ -99,6 +99,37 @@ describe("SocketTransport credentials", () => {
     void transport.connect();
     expect(sockets[0]?.url).toBe("ws://relay.test");
   });
+
+  it("presents the token the accessor holds now, not the one it held at dial", async () => {
+    let token = "";
+    const sockets: FakeSocket[] = [];
+    const transport = new SocketTransport({
+      url: "ws://relay.test",
+      token: () => token,
+      WebSocket: (url, protocols): WebSocketLike => {
+        const socket = new FakeSocket(url, protocols);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+
+    // A worker dials before any page has sent a credential, so the first
+    // upgrade carries nothing.
+    const first = transport.connect();
+    sockets[0]?.fire("open");
+    await first;
+    expect(sockets[0]?.protocols[1]).toBe(TOKEN_PROTOCOL_PREFIX);
+
+    // The page sends one, and the reconnect must carry it.
+    token = "rotated-token";
+    sockets[0]?.fire("close");
+    const second = transport.connect();
+    sockets[1]?.fire("open");
+    await second;
+
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]?.protocols[1]).toBe(`${TOKEN_PROTOCOL_PREFIX}rotated-token`);
+  });
 });
 
 describe("SocketTransport connection", () => {
@@ -128,7 +159,7 @@ describe("SocketTransport connection", () => {
   it("rejects when the factory itself throws", async () => {
     const transport = new SocketTransport({
       url: "ws://relay.test",
-      token: "t",
+      token: () => "t",
       WebSocket: () => {
         throw new Error("no WebSocket here");
       },
