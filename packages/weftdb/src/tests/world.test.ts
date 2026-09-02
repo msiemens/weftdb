@@ -4530,11 +4530,11 @@ const WITNESSES: readonly Witness[] = [
           if (body === undefined || body.kind !== "mutation") return false;
           const createIndexByRow = new Map<string, number>();
           body.ops.forEach((op, i) => {
-            if (op.kind === "create") createIndexByRow.set(`${String(op.table)} ${String(op.rowUid)}`, i);
+            if (op.kind === "create") createIndexByRow.set(`${String(op.table)}\0${String(op.rowUid)}`, i);
           });
           return body.ops.some((op) => {
             if (op.kind === "create") return false;
-            const idx = createIndexByRow.get(`${String(op.table)} ${String(op.rowUid)}`);
+            const idx = createIndexByRow.get(`${String(op.table)}\0${String(op.rowUid)}`);
             return idx !== undefined && idx > 0;
           });
         }),

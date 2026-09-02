@@ -1613,8 +1613,13 @@ const inv_no_ungrounded_schema_generation_stamp = inv(
  * from `heldIntentKeys`. This check is the obligation, stated over
  * `heldIntents` and the overlay directly.
  *
- *   - Every held `create` has a reservation unless §3.17 migration is
- *     under way (the one pause where `creator_writer_id` is unknown).
+ *   - Every held `create` has a reservation unless a §3.17 migration is
+ *     under way, or was under way when this create was accepted and has not
+ *     yet been authored under the replacement writer. §2.12 marks genesis
+ *     (no epoch, no schema generation) as the one pause that is not
+ *     re-enterable, so it cannot be the second pause that outlives a
+ *     migration; a blocked clock (§6.3) or a schema refusal (§7.5) can
+ *     recur and are read here for that reason.
  *   - The reserved row is in the overlay, live, with the opening fields the
  *     intent gave it.
  *   - §2.7 converse: a reservation the writer has moved on from must not be
@@ -1627,9 +1632,18 @@ const inv_no_ungrounded_schema_generation_stamp = inv(
 const inv_held_intent_is_visible = inv("inv_held_intent_is_visible [§1.4, §2.6, §2.12, §7.13]", (w, name) => {
   for (const [clientKey, client] of entries(w.clients)) {
     const d = client.durable;
-    // §3.17. The exception, and the only one: the replacement writer has not
-    // been minted, so no uid can name the writer that will push the create.
-    const migrating = migrationWarranted(d);
+    // §2.12. `holdLocalMutation` reserves a create's row exactly when the
+    // writer is stable, which for a create is exactly `!migrationWarranted`
+    // at accept time; a blocked clock or a schema refusal never withholds
+    // the reservation on their own. So an unreserved create now proves a
+    // §3.17 migration was warranted when it was accepted, and it stays
+    // unreserved for as long as authoring has not run since, which a
+    // recurring pause (§6.3, §7.5) can still be doing after that migration
+    // itself resolved. Genesis (no epoch, no schema generation) cannot be
+    // that second pause: §2.12 makes it the one non-re-enterable condition,
+    // so it cannot follow a migration, which requires an already-confirmed
+    // epoch to have been warranted in the first place.
+    const paused = migrationWarranted(d) || d.blockedClock || d.schemaRefusal !== null;
 
     const overlayRows = new Map<string, OverlayRowValue>();
     for (const entry of values(d.overlay.rows)) overlayRows.set(rowKey(entry), entry);
@@ -1648,10 +1662,10 @@ const inv_held_intent_is_visible = inv("inv_held_intent_is_visible [§1.4, §2.6
         if (op.kind !== "create") continue;
         const reserved: HeldRowIdentity | undefined = held.reservedRows.find((r) => r.opIndex === i);
         if (reserved === undefined) {
-          if (migrating) continue;
+          if (paused) continue;
           return fail(
             name,
-            `${where} op ${i} creates a row in ${String(op.table)} but reserved no uid, and no §3.17 migration is under way: §2.12 allocates row identity at hold time wherever the writer is stable`,
+            `${where} op ${i} creates a row in ${String(op.table)} but reserved no uid, and no §3.17 migration is under way (nor a blocked clock or schema refusal that could still be delaying one): §2.12 allocates row identity at hold time wherever the writer is stable`,
           );
         }
         const address: RowAddress = { table: op.table, rowUid: reserved.rowUid };
