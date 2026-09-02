@@ -531,6 +531,7 @@ function counting(inner: QueryContext): CountingContext {
       counts.unwatches += 1;
       inner.unwatch(query);
     },
+    once: (query) => inner.once(query),
     counts,
   };
 }

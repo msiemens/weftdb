@@ -30,6 +30,7 @@
 
 import {
   fieldStorage,
+  ROW_UID_LINK,
   type CollectionDefinition,
   type FieldDefinition,
   type RelationshipDefinition,
@@ -327,6 +328,7 @@ export function assertDistinctRelationshipNames(schema: SchemaDefinition): void 
 }
 
 function joinedFieldType(schema: SchemaDefinition, table: string, field: string): string {
+  if (field === ROW_UID_LINK) return "{ readonly rowUid: RowUid }";
   const collection = schema.collections[table];
   if (collection === undefined || !Object.hasOwn(collection.fields, field)) {
     return "Readonly<Record<string, unknown>>";
@@ -397,21 +399,37 @@ export interface ClientBindingOptions {
   readonly schemaModule: string;
 }
 
+export interface RelationshipHelperOptions {
+  /**
+   * Import specifier for the client package, e.g. `"weft/client"` (for
+   * `RowUid`). Required only when a relationship links on `S.rowUid`.
+   */
+  readonly clientModule?: string;
+}
+
 /** In-memory join index builders: `O(1)` lookup per source row once built. */
-export function generateRelationshipHelpers(schema: SchemaDefinition): string {
+export function generateRelationshipHelpers(schema: SchemaDefinition, options: RelationshipHelperOptions = {}): string {
   assertDistinctRelationshipNames(schema);
   let joinsMany = false;
+  let joinsRowUid = false;
   const helpers = Object.entries(schema.collections)
     .flatMap(([tableName, collection]) =>
       Object.entries(collection.relationships).map(([relationshipName, relationship]) =>
         generateOneRelationshipHelper(schema, tableName, relationshipName, relationship, (many) => {
           joinsMany = joinsMany || many;
+          joinsRowUid = joinsRowUid || relationship.foreignField === ROW_UID_LINK;
         }),
       ),
     )
     .join("\n\n");
   if (helpers.length === 0) return "export {};\n";
   const header: string[] = [];
+  if (joinsRowUid) {
+    if (options.clientModule === undefined) {
+      throw new Error("a relationship links on S.rowUid; generateRelationshipHelpers needs options.clientModule");
+    }
+    header.push(`import type { RowUid } from ${JSON.stringify(options.clientModule)};`, "");
+  }
   // `generate.ts` writes `generateDatabaseTypes` to `database.ts`, an ordinary
   // source file, so the specifier names it with its extension the way
   // NodeNext resolution requires.
@@ -439,7 +457,9 @@ function generateOneRelationshipHelper(
   const result = typeName(`${tableName}_${relationshipName}`, "Result");
   const targetBound = joinedFieldType(schema, relationship.table, relationship.foreignField);
   const sourceBound = joinedFieldType(schema, tableName, relationship.localField);
-  const foreign = JSON.stringify(relationship.foreignField);
+  // §2.6 protocol identity: the decoded row exposes it as `rowUid`, not the
+  // raw `_weft_row_uid` column `joinedFieldType`'s bound types against.
+  const foreign = JSON.stringify(relationship.foreignField === ROW_UID_LINK ? "rowUid" : relationship.foreignField);
   const local = JSON.stringify(relationship.localField);
   const signature = [
     `export function ${helper}<Target extends ${targetBound}>(`,

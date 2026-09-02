@@ -27,7 +27,7 @@ import type {
   ClientTxnCommitResult,
   ClientTxnPreviewRow,
 } from "./runtime.ts";
-import type { QueryContext, RowSource } from "./query/index.ts";
+import type { CompiledQuery, MaterializedRow, QueryContext, ReactiveSqlQuery, RowSource } from "./query/index.ts";
 import { DEFAULT_NAMESPACE, weftDatabaseKey, type DatabaseIdentity } from "./storage/database-key.ts";
 import type { SchemaDescriptor, SchemaShape, TableOf, RowOf, FieldOf } from "./schema.ts";
 import {
@@ -81,6 +81,7 @@ export interface DatabaseHost {
   beginClientTransaction(): Promise<ClientTxnBeginResult>;
   applyClientTransaction(op: LocalMutationOp): Promise<ClientTxnApplyResult>;
   queryClientTransaction(table: TableName, rowUid: RowUid): Promise<ClientTxnPreviewRow | null>;
+  queryClientTransactionMatches(query: CompiledQuery): Promise<readonly RowUid[]>;
   commitClientTransaction(): Promise<ClientTxnCommitResult>;
   rollbackClientTransaction(): Promise<void>;
   resolveQuarantined(id: string, decision: QuarantineDecision): Promise<void>;
@@ -280,6 +281,7 @@ export function localHost<DomainTx>(
     beginClientTransaction: () => runtime.beginClientTransaction(),
     applyClientTransaction: (op) => runtime.applyClientTransaction(op),
     queryClientTransaction: (table, rowUid) => runtime.queryClientTransaction(table, rowUid),
+    queryClientTransactionMatches: (query) => runtime.queryClientTransactionMatches(query),
     commitClientTransaction: () => runtime.commitClientTransaction(),
     rollbackClientTransaction: () => runtime.rollbackClientTransaction(),
     resolveQuarantined: (id, decision) => runtime.resolveQuarantined(id, decision),
@@ -755,9 +757,21 @@ class Database<S extends SchemaShape> implements WeftDatabase<S> {
       set: async (table, rowUid, field, value) => {
         await this.set(table, rowUid, field, value);
       },
-      delete: async (table, rowUid) => {
-        await this.delete(table, rowUid);
-      },
+      delete: (async (table: TableOf<S>, target: RowUid | { readonly where: ReactiveSqlQuery }) => {
+        if (typeof target === "string") {
+          await this.delete(table, target);
+          return undefined;
+        }
+        const descriptor = this.requireTable(table);
+        const ids = await this.conn.host.queryClientTransactionMatches(target.where.compiled);
+        for (const rowUid of ids) {
+          await this.conn.host.applyClientTransaction({
+            kind: "delete",
+            target: this.targetOf(descriptor.table, rowUid),
+          });
+        }
+        return ids.length;
+      }) as ClientTransaction<S>["delete"],
       restore: async (table, rowUid) => {
         await this.restore(table, rowUid);
       },
@@ -771,6 +785,16 @@ class Database<S extends SchemaShape> implements WeftDatabase<S> {
         const snapshot = await this.conn.host.queryClientTransaction(this.requireTable(table).table, rowUid);
         if (snapshot === null) return null;
         return rowOfSnapshot(this.requireTable(table), snapshot);
+      },
+      once: async (query) => {
+        const ids = await this.conn.host.queryClientTransactionMatches(query.compiled);
+        const rows: MaterializedRow[] = [];
+        for (const rowUid of ids) {
+          const snapshot = await this.conn.host.queryClientTransaction(query.tableName, rowUid);
+          if (snapshot === null) continue;
+          rows.push(Object.freeze({ rowUid, fields: new Map(snapshot.fields) }));
+        }
+        return rows;
       },
     };
   }

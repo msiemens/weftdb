@@ -216,6 +216,40 @@ describe("RowCache statement invalidation", () => {
   });
 });
 
+describe("RowCache.once", () => {
+  it("reads current rows without registering a watch", async () => {
+    const { executor, context } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    const query = liveNotes();
+
+    const once = await context.once(query);
+    expect(once.map((r) => r.rowUid)).toEqual(["note-1"]);
+    expect(once[0]?.fields.get("title" as FieldName)).toBe("first");
+
+    // Nothing watches this statement, so a later change is not tracked.
+    await insertRow(executor, NOTES, "note-2", { title: "second", pinned: 0 });
+    expect(context.select(query)).toBeUndefined();
+  });
+
+  it("reflects a write made after the previous once call", async () => {
+    const { executor, context } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+    const query = liveNotes();
+    expect((await context.once(query)).map((r) => r.rowUid)).toEqual(["note-1"]);
+
+    await insertRow(executor, NOTES, "note-2", { title: "second", pinned: 0 });
+    expect((await context.once(query)).map((r) => r.rowUid)).toEqual(["note-1", "note-2"]);
+  });
+
+  it("omits an archived row (§7.11 visible liveness)", async () => {
+    const { executor, context } = await setUp();
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 }, { liveness: "deleted" });
+    const query = liveNotes();
+
+    expect(await context.once(query)).toEqual([]);
+  });
+});
+
 describe("RowCache watch registration", () => {
   it("is ref-counted: one unmount does not drop other subscribers", async () => {
     const { executor, context } = await setUp();

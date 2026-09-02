@@ -171,16 +171,26 @@ export function executorRowSelect(executor: AsyncSqlExecutor): (query: ReactiveS
   return (query) => executor.all(selectMatchingIds(query));
 }
 
-function selectMatchingIds(query: ReactiveSqlQuery): SqlStatement<RowUid> {
+/**
+ * `SqlStatement` for a compiled query's `_weft_row_uid` column. Shared by
+ * `executorRowSelect` and the transaction-scoped read path
+ * (`ClientTxnPreview.selectIds`), which runs the same statement shape
+ * against the write connection instead of an `AsyncSqlExecutor`.
+ */
+export function compiledRowUidStatement(compiled: CompiledQuery): SqlStatement<RowUid> {
   return {
-    sql: query.compiled.sql,
-    parameters: query.compiled.parameters.map(toSqlValue),
+    sql: compiled.sql,
+    parameters: compiled.parameters.map(toSqlValue),
     decode: (row) => {
       const value = row["_weft_row_uid"];
       if (typeof value !== "string") throw new Error("a reactive SQL query must select the _weft_row_uid column");
       return value as RowUid;
     },
   };
+}
+
+function selectMatchingIds(query: ReactiveSqlQuery): SqlStatement<RowUid> {
+  return compiledRowUidStatement(query.compiled);
 }
 
 /** Converts bind values to SQLite-accepted types. */

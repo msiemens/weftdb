@@ -181,6 +181,8 @@ export class SharedDatabase {
       case "unwatch":
         this.#unwatch(connection, request.cacheKey);
         return null;
+      case "once":
+        return this.#once(request.tableName, request.query);
       case "disconnect":
         return this.#disconnect(connection);
       case "listQuarantine":
@@ -195,6 +197,9 @@ export class SharedDatabase {
       case "transactQuery":
         this.#requireTxnOwner(connection);
         return this.#host.queryClientTransaction(request.table, request.rowUid);
+      case "transactSelect":
+        this.#requireTxnOwner(connection);
+        return this.#host.queryClientTransactionMatches(request.query);
       case "transactCommit":
         return this.#commitTxn(connection);
       case "transactRollback":
@@ -287,6 +292,13 @@ export class SharedDatabase {
     const ids = await this.#rows.select(query);
     const fetched = ids.length === 0 ? new Map<RowUid, LocalRow>() : await this.#rows.fetch(tableName, ids);
     for (const key of fetched.keys()) this.#knownRowKeys.add(`${tableName}\0${key}`);
+    return { ids, rows: [...fetched.values()] };
+  }
+
+  async #once(tableName: TableName, compiled: CompiledQuery): Promise<WorkerWatchResult> {
+    const query = reactiveSqlQuery({ tableName, query: compiled });
+    const ids = await this.#rows.select(query);
+    const fetched = ids.length === 0 ? new Map<RowUid, LocalRow>() : await this.#rows.fetch(tableName, ids);
     return { ids, rows: [...fetched.values()] };
   }
 

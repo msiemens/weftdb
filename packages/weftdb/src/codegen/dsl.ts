@@ -54,6 +54,15 @@ export interface RelationshipDefinition {
   many: boolean;
 }
 
+/**
+ * `foreignField` sentinel for a relationship that joins on the target's
+ * `rowUid` rather than a declared field. `_weft_` is a reserved column
+ * prefix (`assertDistinctSqlNames`), so no declared field name can equal
+ * this value.
+ */
+export const ROW_UID_LINK = "_weft_row_uid" as const;
+export type RowUidLink = typeof ROW_UID_LINK;
+
 /** Relationship whose table and field names stay literal for type-checking. */
 export type RelationshipTo<
   Table extends string,
@@ -214,6 +223,8 @@ export const S = {
     foreignField,
     many: false,
   }),
+  /** Pass as `foreignField` to `hasOne`/`hasMany` to join on the target's protocol identity. */
+  rowUid: ROW_UID_LINK,
 };
 
 export type ValidRelationships<Collections extends Record<string, CollectionDefinition>> = {
@@ -247,7 +258,7 @@ type ValidRelationship<
       readonly localField: CheckedName<Local, DeclaredKeys<Collections[Table]["fields"]> & string>;
       readonly foreignField: CheckedName<
         Foreign,
-        Target extends keyof Collections ? DeclaredKeys<Collections[Target]["fields"]> & string : string
+        RowUidLink | (Target extends keyof Collections ? DeclaredKeys<Collections[Target]["fields"]> & string : string)
       >;
     }
   : Relationship;
@@ -290,6 +301,7 @@ function assertResolvableRelationship(
       `${path} joins on ${tableName}.${JSON.stringify(relationship.localField)}, which ${tableName} does not declare`,
     );
   }
+  if (relationship.foreignField === ROW_UID_LINK) return;
   if (!Object.hasOwn(target.fields, relationship.foreignField)) {
     throw new Error(
       `${path} joins on ${relationship.table}.${JSON.stringify(relationship.foreignField)}, which ` +

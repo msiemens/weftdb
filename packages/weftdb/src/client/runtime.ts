@@ -28,6 +28,7 @@ import type {
 import { MutationError } from "./api.ts";
 import { isRevisionConflict, type AtomicStore, type DomainTransaction } from "./persistence/index.ts";
 import type { ConnectionSupervisor, MessageTransport } from "../shared/transport.ts";
+import type { CompiledQuery } from "./query/index.ts";
 import type {
   CanonicalBytes,
   CreatorRowSeq,
@@ -153,6 +154,8 @@ export interface ClientTxnPreview<DomainTx = unknown> {
   apply(tx: DomainTx, write: ClientTxnPreviewWrite): Promise<unknown>;
   revert(tx: DomainTx, undos: readonly unknown[]): Promise<void>;
   fetch(tx: DomainTx, table: TableName, rowUid: RowUid): Promise<ClientTxnPreviewRow | null>;
+  /** Row uids `query` matches on this write txn, seeing earlier ops of the same transaction. */
+  selectIds(tx: DomainTx, query: CompiledQuery): Promise<readonly RowUid[]>;
 }
 
 export interface ClientTxnBeginResult {
@@ -626,6 +629,14 @@ export class ClientRuntime<DomainTx = unknown> {
     const tx = session.tx;
     if (preview === undefined || tx === null) return null;
     return preview.fetch(tx, table, rowUid);
+  }
+
+  async queryClientTransactionMatches(query: CompiledQuery): Promise<readonly RowUid[]> {
+    const session = this.requireClientTxn();
+    const preview = this.deps.domain?.clientTxn;
+    const tx = session.tx;
+    if (preview === undefined || tx === null) return [];
+    return preview.selectIds(tx, query);
   }
 
   async commitClientTransaction(): Promise<ClientTxnCommitResult> {

@@ -41,6 +41,14 @@ export interface QueryContext extends QueryRows {
    */
   watch(query: ReactiveSqlQuery): Promise<void>;
   unwatch(query: ReactiveSqlQuery): void;
+
+  /**
+   * Runs `query` now and returns freshly decoded rows. Does not register a
+   * watch and does not observe an open `transact()` on this database: a
+   * client transaction owns the write connection, so a read that must see
+   * its own uncommitted ops has to go through `ClientTransaction.once`.
+   */
+  once(query: ReactiveSqlQuery): Promise<readonly MaterializedRow[]>;
 }
 
 /**

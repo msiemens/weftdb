@@ -17,6 +17,7 @@ import {
   createMaterializationHook,
   fetchDomainPreviewRow,
   revertDomainPreview,
+  selectPreviewRowUids,
   type DomainPreviewUndo,
 } from "../persistence/materialize.ts";
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
@@ -107,6 +108,7 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
           apply: (tx, write) => applyDomainPreview(tx, generated, write),
           revert: (tx, undos) => revertDomainPreview(tx, undos as readonly DomainPreviewUndo[]),
           fetch: (tx, table, rowUid) => fetchDomainPreviewRow(tx, generated, table, rowUid),
+          selectIds: (tx, query) => selectPreviewRowUids(tx, query),
         },
       },
       encodeRowUid: schema.encodeRowUid,
@@ -296,6 +298,12 @@ export class RowCache {
         if (entry.refs > 0) return;
         this.watched.delete(key);
         this.results.delete(key);
+      },
+      once: async (query) => {
+        const ids = await this.run(query);
+        if (ids.length === 0) return [];
+        const found = await readRows(this.executor, this.schema, query.tableName, ids);
+        return found.map((row) => Object.freeze({ rowUid: row.rowUid, fields: new Map(row.fields) }));
       },
     };
   }

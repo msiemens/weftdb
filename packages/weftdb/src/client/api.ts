@@ -37,7 +37,7 @@ import type {
   RecoveryClassification,
 } from "../core/client/index.ts";
 import type { FieldOf, RowOf, TableOf, SchemaDescriptor, SchemaShape } from "./schema.ts";
-import type { QueryContext } from "./query/index.ts";
+import type { MaterializedRow, QueryContext, ReactiveSqlQuery } from "./query/index.ts";
 import type { WeftDebug } from "./debug.ts";
 
 // ===========================================================================
@@ -316,6 +316,13 @@ export interface ClientTransaction<S extends SchemaShape> {
     value: RowOf<S, T>[F],
   ): Promise<void>;
   delete<T extends TableOf<S>>(table: T, rowUid: RowUid): Promise<void>;
+  /**
+   * Bulk form: deletes every row `where` matches on the write connection at
+   * this moment, seeing earlier ops of this transaction. Not a distributed
+   * operation: a concurrent write on another device that this device cannot
+   * yet see is not reached. Returns the number of rows deleted.
+   */
+  delete<T extends TableOf<S>>(table: T, options: { readonly where: ReactiveSqlQuery }): Promise<number>;
   restore<T extends TableOf<S>>(table: T, rowUid: RowUid): Promise<void>;
   update<T extends TableOf<S>>(table: T, rowUid: RowUid, fields: Partial<RowOf<S, T>>): Promise<void>;
   /** Intentional abort. `transact` catches this and returns `{ kind: "rolled_back" }`. */
@@ -325,6 +332,11 @@ export interface ClientTransaction<S extends SchemaShape> {
    * transaction. Not the reactive hook path; do not await `db.query` here.
    */
   get<T extends TableOf<S>>(table: T, rowUid: RowUid): Promise<RowOf<S, T> | null>;
+  /**
+   * Bulk read on the write SQLite connection: every row `query` matches now,
+   * seeing earlier ops of this transaction. `db.query.once` does not.
+   */
+  once(query: ReactiveSqlQuery): Promise<readonly MaterializedRow[]>;
 }
 
 /**

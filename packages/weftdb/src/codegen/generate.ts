@@ -60,7 +60,7 @@ export function generate(schema: SchemaDefinition, options: GenerateOptions): Re
   };
 
   if (hasAnyRelationship(schema)) {
-    files[RELATIONSHIPS_FILE] = generateRelationshipHelpers(schema);
+    files[RELATIONSHIPS_FILE] = generateRelationshipHelpers(schema, { clientModule: options.clientModule });
   }
 
   return files;

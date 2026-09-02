@@ -34,6 +34,7 @@ import type { GeneratedFieldDescriptor, GeneratedSchema, GeneratedTableDescripto
 import type { MaterializationHook } from "../runtime.ts";
 import { encodeHlc } from "./codec.ts";
 import { quoteIdent } from "../../codegen/index.ts";
+import { compiledRowUidStatement, type CompiledQuery } from "../query/index.ts";
 
 /**
  * Rows gone entirely (no shadow record, not locally owned) must be deleted
@@ -449,6 +450,11 @@ export async function revertDomainPreview(tx: AsyncSqlTransaction, undos: readon
       parameters: [...names.map((name) => undo.columns[name] ?? null), undo.rowUid],
     });
   }
+}
+
+/** Row uids `query` matches on the write connection, including uncommitted preview. */
+export async function selectPreviewRowUids(tx: AsyncSqlTransaction, query: CompiledQuery): Promise<readonly RowUid[]> {
+  return tx.all(compiledRowUidStatement(query));
 }
 
 /** Snapshot of one row on the write connection, including uncommitted preview. */

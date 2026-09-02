@@ -18,6 +18,7 @@ import {
   reactiveSqlQuery,
   SubscriptionEngine,
   type LocalRow,
+  type MaterializedRow,
   type ReactiveSqlQuery,
   type RowSelect,
 } from "./subscriptions.ts";
@@ -59,6 +60,12 @@ class TestContext implements QueryContext {
 
   unwatch(_query: ReactiveSqlQuery): void {
     this.unwatches += 1;
+  }
+
+  onceAnswer: readonly MaterializedRow[] = [];
+
+  once(_query: ReactiveSqlQuery): Promise<readonly MaterializedRow[]> {
+    return Promise.resolve(this.onceAnswer);
   }
 
   /** A resolved `watch` or a landed change. */

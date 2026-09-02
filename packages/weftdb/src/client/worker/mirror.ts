@@ -16,7 +16,7 @@ import type { ChangeSet, IntentHandle, IntentStatus, QuarantineEntry, SyncStatus
 import type { DatabaseHost } from "../database.ts";
 import type { WeftDebug, DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import { SubscriptionEngine, type LocalRow, type ReactiveSqlQuery, type RowSelect } from "../query/index.ts";
-import type { QueryContext } from "../query/index.ts";
+import type { CompiledQuery, MaterializedRow, QueryContext } from "../query/index.ts";
 import type {
   ClientTxnApplyResult,
   ClientTxnBeginResult,
@@ -104,6 +104,21 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
     this.#send({ type: "unwatch", cacheKey: query.cacheKey });
   }
 
+  async once(query: ReactiveSqlQuery): Promise<readonly MaterializedRow[]> {
+    const reply = (await this.#transport.request({
+      type: "once",
+      tableName: query.tableName,
+      query: query.compiled,
+    })) as WorkerWatchResult;
+    const byUid = new Map(reply.rows.map((row) => [row.rowUid, row]));
+    const rows: MaterializedRow[] = [];
+    for (const rowUid of reply.ids) {
+      const row = byUid.get(rowUid);
+      if (row !== undefined) rows.push(Object.freeze({ rowUid: row.rowUid, fields: new Map(row.fields) }));
+    }
+    return rows;
+  }
+
   // ---- DatabaseHost: lifecycle --------------------------------------------
 
   /**
@@ -163,6 +178,11 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
   async queryClientTransaction(table: TableName, rowUid: RowUid): Promise<ClientTxnPreviewRow | null> {
     const value = await this.#transport.request({ type: "transactQuery", table, rowUid });
     return value as ClientTxnPreviewRow | null;
+  }
+
+  async queryClientTransactionMatches(query: CompiledQuery): Promise<readonly RowUid[]> {
+    const value = await this.#transport.request({ type: "transactSelect", query });
+    return value as readonly RowUid[];
   }
 
   async commitClientTransaction(): Promise<ClientTxnCommitResult> {

@@ -103,6 +103,13 @@ interface UnwatchRequest {
   readonly cacheKey: string;
 }
 
+/** One-shot read: like `watch`, but registers nothing. */
+interface OnceRequest {
+  readonly type: "once";
+  readonly tableName: TableName;
+  readonly query: CompiledQuery;
+}
+
 /**
  * Releases this connection's watch registrations. A `MessagePort` does not
  * reliably announce close, so the tab must say so itself.
@@ -156,6 +163,12 @@ interface TransactQueryRequest {
   readonly rowUid: RowUid;
 }
 
+/** Matching row uids over the write connection, seeing this transaction's own ops. */
+interface TransactSelectRequest {
+  readonly type: "transactSelect";
+  readonly query: CompiledQuery;
+}
+
 interface TransactCommitRequest {
   readonly type: "transactCommit";
 }
@@ -183,12 +196,14 @@ export type WorkerRequestBody =
   | SetOnlineRequest
   | WatchRequest
   | UnwatchRequest
+  | OnceRequest
   | DisconnectRequest
   | ListQuarantineRequest
   | IntentStatusRequest
   | TransactBeginRequest
   | TransactApplyRequest
   | TransactQueryRequest
+  | TransactSelectRequest
   | TransactCommitRequest
   | TransactRollbackRequest
   | InspectRequest
@@ -207,7 +222,7 @@ export interface WorkerHydrated {
   readonly debug: boolean;
 }
 
-/** Answer to `watch`: current matches, decoded and ready to cache. */
+/** Answer to `watch` and `once`: current matches, decoded and ready to cache. */
 export interface WorkerWatchResult {
   readonly ids: readonly RowUid[];
   readonly rows: readonly LocalRow[];
@@ -215,7 +230,8 @@ export interface WorkerWatchResult {
 
 // `resolveQuarantined` / `wake` / `setOnline` / `unwatch` / `transactRollback`
 // answer `null`; `mutate` answers `LocalMutationCommit | null`; `listQuarantine`
-// and `intentStatus` answer the host's already-decorated types.
+// and `intentStatus` answer the host's already-decorated types; `transactSelect`
+// answers the matching row uids.
 export type WorkerResponseValue =
   | WorkerHydrated
   | WorkerWatchResult
@@ -226,6 +242,7 @@ export type WorkerResponseValue =
   | ClientTxnApplyResult
   | ClientTxnCommitResult
   | ClientTxnPreviewRow
+  | readonly RowUid[]
   | DebugSnapshot
   | readonly DebugWireEvent[]
   | null;

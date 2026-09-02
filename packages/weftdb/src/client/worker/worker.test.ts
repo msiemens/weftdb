@@ -152,6 +152,14 @@ class FakeHost implements DatabaseHost {
     return Promise.resolve({ fields: new Map(), liveness: "live" });
   }
 
+  matchCalls: CompiledQuery[] = [];
+  matchAnswer: readonly RowUid[] = [];
+
+  queryClientTransactionMatches(query: CompiledQuery): Promise<readonly RowUid[]> {
+    this.matchCalls.push(query);
+    return Promise.resolve(this.matchAnswer);
+  }
+
   commitClientTransaction(): Promise<ClientTxnCommitResult> {
     this.commitCalls += 1;
     this.setStatus({ clientTransactionOpen: false });
@@ -404,6 +412,26 @@ describe("router, database, and mirror", () => {
     tabB.dispose();
   });
 
+  it("once reads current rows without registering a watch", async () => {
+    const fixture = buildRouter();
+    fixture.rowSource.table.set("row-1" as RowUid, row(TABLE, "row-1" as RowUid, 0, "first"));
+
+    const tab = connectTab(fixture.router);
+    await tab.hydrate();
+    const query = reactiveSqlQuery({ tableName: TABLE, query: QUERY });
+    const once = await tab.once(query);
+    expect(once.map((r) => r.rowUid)).toEqual(["row-1"]);
+    expect(once[0]?.fields.get("title" as never)).toBe("first");
+
+    // Unlike `watch`, nothing was registered: a later change is not pushed.
+    fixture.rowSource.table.set("row-1" as RowUid, row(TABLE, "row-1" as RowUid, 1, "renamed"));
+    fixture.host.fireChange(fakeChangeSet());
+    await waitForTick();
+    expect(tab.rows.get(`${TABLE}\0row-1`)).toBeUndefined();
+
+    tab.dispose();
+  });
+
   it("mutate forwards to the host and broadcasts the change to every watching tab", async () => {
     const fixture = buildRouter();
     fixture.rowSource.table.set("row-1" as RowUid, row(TABLE, "row-1" as RowUid, 0, "first"));
@@ -568,6 +596,28 @@ describe("router, database, and mirror", () => {
     await waitFor(() => tab.status().clientTransactionOpen === false);
 
     tab.dispose();
+  });
+
+  it("transactSelect forwards to the host and requires the owning tab", async () => {
+    const fixture = buildRouter();
+    fixture.host.matchAnswer = ["row-created" as RowUid];
+    const owner = connectTab(fixture.router);
+    const other = connectTab(fixture.router);
+    await Promise.all([owner.hydrate(), other.hydrate()]);
+
+    await owner.beginClientTransaction();
+    await waitFor(() => owner.status().clientTransactionOpen === true);
+
+    const ids = await owner.queryClientTransactionMatches(QUERY);
+    expect(ids).toEqual(["row-created"]);
+    expect(fixture.host.matchCalls).toEqual([QUERY]);
+
+    // Another tab does not own this transaction's write connection.
+    await expect(other.queryClientTransactionMatches(QUERY)).rejects.toThrow();
+
+    await owner.commitClientTransaction();
+    owner.dispose();
+    other.dispose();
   });
 
   it("rollback and a MutationError thrown on apply preserve the class across the port", async () => {

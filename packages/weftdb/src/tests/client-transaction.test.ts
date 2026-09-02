@@ -1,0 +1,159 @@
+/**
+ * `db.query.once`, `ClientTransaction.once`, and the bulk `ClientTransaction.delete`,
+ * end to end against real SQLite (`nodeSqlite`-style wiring, in-memory).
+ *
+ * A client transaction owns the single SQLite connection for its whole
+ * duration, so a read on that same connection from outside the transaction
+ * queues behind it rather than running concurrently (see
+ * `client/persistence/sqlite.ts`'s `SqliteClientStore.domainTransaction`).
+ * These tests assert the documented contract with before/after reads around
+ * `db.transact`, not a concurrent probe during it, which would deadlock the
+ * one connection both paths share.
+ *
+ * No relay ever answers here, so every write is §2.12 held rather than
+ * authored; held creates still materialize domain columns, which is all
+ * these tests read.
+ */
+import { describe, expect, it } from "vitest";
+
+import { configureClient, sqlite, type RelayTransport, type WeftDatabase } from "../client/index.ts";
+import type { TransactionResult } from "../client/api.ts";
+import { openSqliteExecutor } from "../relay/storage/node-sqlite.ts";
+import { asyncSqlExecutor } from "../shared/sql/executor.ts";
+import { buildSchemaDescriptor } from "../codegen/runtime.ts";
+import { defineSchema, S } from "../codegen/dsl.ts";
+import { reactiveSqlQuery, LIVENESS_STATE_COLUMN, type ReactiveSqlQuery } from "../client/query/index.ts";
+import type { TableName } from "../core/protocol/index.ts";
+
+const ITEMS = "items" as TableName;
+
+const definition = defineSchema({
+  items: S.collection({ title: S.string(), projectId: S.string() }),
+});
+
+type Shape = {
+  readonly items: { readonly row: { readonly title: string; readonly projectId: string } };
+};
+
+const silentRelay: RelayTransport = () => ({
+  send: () => Promise.resolve(),
+  subscribe: () => () => undefined,
+});
+
+async function openDatabase(): Promise<WeftDatabase<Shape>> {
+  const executor = asyncSqlExecutor(openSqliteExecutor(":memory:"));
+  const client = configureClient<Shape>({
+    schema: (scopeId) => buildSchemaDescriptor(definition, { scopeId }),
+    storage: sqlite({ executor, definition, relay: silentRelay }),
+    namespace: `client-transaction-${crypto.randomUUID()}`,
+  });
+  const db = await client.open("scope-1");
+  await db.start();
+  return db;
+}
+
+/** `TransactionResult.value` however the write settled; only `rolled_back` has none. */
+function resultValue<T>(result: TransactionResult<T>): T {
+  if (result.kind === "rolled_back") throw new Error("expected the transaction to commit");
+  return result.value;
+}
+
+function itemsWhere(sql: string): ReactiveSqlQuery {
+  return reactiveSqlQuery({
+    tableName: ITEMS,
+    query: {
+      sql: `SELECT _weft_row_uid FROM "items" WHERE ${LIVENESS_STATE_COLUMN} = 'live' AND ${sql}`,
+      parameters: [],
+    },
+  });
+}
+
+const liveItems = reactiveSqlQuery({
+  tableName: ITEMS,
+  query: { sql: `SELECT _weft_row_uid FROM "items" WHERE ${LIVENESS_STATE_COLUMN} = 'live'`, parameters: [] },
+});
+
+describe("ClientTransaction.once", () => {
+  it("sees a row this transaction created and set, before commit", async () => {
+    const db = await openDatabase();
+    expect(await db.query.once(liveItems)).toEqual([]);
+
+    let seenCount = -1;
+    let seenTitle: unknown;
+    const result = await db.transact(async (tx) => {
+      const rowUid = await tx.create("items", { title: "draft", projectId: "p1" });
+      await tx.set("items", rowUid, "title", "final");
+      const rows = await tx.once(liveItems);
+      seenCount = rows.length;
+      seenTitle = rows[0]?.fields.get("title" as never);
+    });
+
+    // `tx.once` observed this transaction's own uncommitted create and set.
+    expect(result.kind).not.toBe("rolled_back");
+    expect(seenCount).toBe(1);
+    expect(seenTitle).toBe("final");
+
+    // Materialized now: the ordinary, non-transactional read agrees.
+    const after = await db.query.once(liveItems);
+    expect(after).toHaveLength(1);
+    expect(after[0]?.fields.get("title" as never)).toBe("final");
+
+    await db.close();
+  });
+
+  it("sees nothing for a query that matches no row on the write connection", async () => {
+    const db = await openDatabase();
+    const result = await db.transact(async (tx) => {
+      await tx.create("items", { title: "draft", projectId: "p1" });
+      return tx.once(itemsWhere(`"projectId" = 'no-such-project'`));
+    });
+    expect(resultValue(result)).toEqual([]);
+    await db.close();
+  });
+});
+
+describe("ClientTransaction.delete bulk form", () => {
+  it("deletes every row a where query matches, in one transaction", async () => {
+    const db = await openDatabase();
+    const created = await db.transact(async (tx) => {
+      const a = await tx.create("items", { title: "a", projectId: "p1" });
+      const b = await tx.create("items", { title: "b", projectId: "p1" });
+      const c = await tx.create("items", { title: "c", projectId: "p2" });
+      return { a, b, c };
+    });
+    resultValue(created);
+
+    const deleted = await db.transact(async (tx) => tx.delete("items", { where: itemsWhere(`"projectId" = 'p1'`) }));
+    expect(resultValue(deleted)).toBe(2);
+
+    const remaining = await db.query.once(liveItems);
+    expect(remaining.map((row) => row.fields.get("title" as never))).toEqual(["c"]);
+
+    await db.close();
+  });
+
+  it("deletes nothing, and returns 0, when the where query matches nothing", async () => {
+    const db = await openDatabase();
+    await db.transact(async (tx) => {
+      await tx.create("items", { title: "a", projectId: "p1" });
+    });
+
+    const deleted = await db.transact(async (tx) => tx.delete("items", { where: itemsWhere(`"projectId" = 'p2'`) }));
+    expect(resultValue(deleted)).toBe(0);
+    expect(await db.query.once(liveItems)).toHaveLength(1);
+
+    await db.close();
+  });
+
+  it("sees a row created earlier in the same transaction", async () => {
+    const db = await openDatabase();
+    const deleted = await db.transact(async (tx) => {
+      await tx.create("items", { title: "a", projectId: "p1" });
+      return tx.delete("items", { where: itemsWhere(`"projectId" = 'p1'`) });
+    });
+    expect(resultValue(deleted)).toBe(1);
+    expect(await db.query.once(liveItems)).toEqual([]);
+
+    await db.close();
+  });
+});
