@@ -659,6 +659,14 @@ export interface EphemeralState {
    */
   readonly advanceNotified: boolean;
   /**
+   * A caller asked to sync now. Cleared when a pull is issued.
+   *
+   * §5.6's evidence clauses read `knownRelayHead`, which a caught-up client
+   * on a transport without §5.22 refreshes only by pulling, so without this
+   * an explicit request could never reach a peer's write.
+   */
+  readonly pullRequested: boolean;
+  /**
    * When the last pull was issued. Null before the first.
    *
    * §5.6's third clause: the one that makes the loop converge. Clauses one
@@ -717,6 +725,7 @@ export function emptyEphemeralState(): EphemeralState {
     online: true,
     knownRelayHead: null,
     advanceNotified: false,
+    pullRequested: false,
     lastPullAtMs: null,
     nextRequestSeq: 0,
     lastRequestKind: null,

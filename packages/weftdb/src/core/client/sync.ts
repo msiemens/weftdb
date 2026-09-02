@@ -612,6 +612,7 @@ export function planNextRequest(
     durable.lastRelaySeq < head ||
     since === null ||
     ephemeral.advanceNotified ||
+    ephemeral.pullRequested ||
     nowMs - since >= config.pollIntervalMs;
   if (!due) {
     return { kind: "idle", reason: "caught up, nothing to settle, polled recently" };
@@ -698,7 +699,9 @@ export function syncStep(state: ClientState, nowMs: number, config: ClientSyncCo
         //
         // §5.22 clears on the same edge, so a notice arriving while this pull
         // is outstanding sets the flag again and earns another pull.
-        ...(decision.carrier.kind === "pull" ? { lastPullAtMs: nowMs, advanceNotified: false } : {}),
+        ...(decision.carrier.kind === "pull"
+          ? { lastPullAtMs: nowMs, advanceNotified: false, pullRequested: false }
+          : {}),
       },
     };
   }

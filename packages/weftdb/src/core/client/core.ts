@@ -1897,6 +1897,8 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
         }
 
         case "wake_sync":
+          return continueWith(idle({ ...state, ephemeral: { ...state.ephemeral, pullRequested: true } }), event.nowMs);
+
         case "timer_fired":
         case "durable_local_state_changed":
           return continueWith(idle(state), event.nowMs);
