@@ -90,7 +90,8 @@ module weftTests {
       .then(clientHandshake("c1"))
       .then(clientTxnCreateP("c1", "t", "title", "a", 1000))
       .then(clientSend("c1"))
-      .then(clientHandshake("c1"))
+      .then(clientClone("c1", "c3"))
+      .then(clientHandshake("c3"))
       .expect(wr(1).fence == 2)
       .then(relayHandlePushReq(1))
       .expect(and {
@@ -100,7 +101,7 @@ module weftTests {
         relay.receipts.keys().size() == 0,
         pushRespHasErr(1, "stale_fence"),
 
-        net.pushResps.forall(m => m.sessionId != cl("c1").sessionId),
+        net.pushResps.forall(m => m.sessionId != cl("c3").sessionId),
       })
 
   run missingPredecessorTest =
@@ -813,6 +814,7 @@ module weftTests {
         cl("c1").fence == 2,
       })
       .then(clientSetPausedP("c1", false))
+      .then(clientHandshake("c1"))
 
       .then(tsRelayForceDelete(R1, 1004))
       .then(clientPull("c1"))
@@ -1194,6 +1196,7 @@ module weftTests {
       .then(clientFencedStatusScan("c1"))
       .expect(cl("c1").txns.get(1).classification == "PROVEN_UNPROCESSED")
       .then(clientSetPausedP("c1", false))
+      .then(clientHandshake("c1"))
       .then(clientSnapshot("c1")).then(relayHandleSnapReq(1))
       .then(clientApplySnapReq("c1", 1))
       .expect(and {
@@ -1336,7 +1339,8 @@ module weftTests {
       .expect(net.prepared.exists(e =>
         and { e.req.requestId == 1, e.auth.w.fence == 1 }))
 
-      .then(clientHandshake("c1"))
+      .then(clientClone("c1", "c3"))
+      .then(clientHandshake("c3"))
       .expect(wr(1).fence == 2)
 
       .then(relayCommitPushReq(1))
@@ -1354,7 +1358,8 @@ module weftTests {
       .then(clientTxnCreateP("c1", "t", "title", "a", 1000))
       .then(clientSend("c1"))
       .then(relayPreparePushReq(1))
-      .then(clientHandshake("c1"))
+      .then(clientClone("c1", "c3"))
+      .then(clientHandshake("c3"))
       .expect(and { wr(1).fence == 2, thm_8_4 })
 
       .then(tsRelayCommitStaleReq(1))
@@ -1696,6 +1701,9 @@ module weftTests {
         not(pullDue(cl("c2"), relay.safeTime)),
       })
 
+      .then(clientSetPausedP("c2", true))
+      .then(clientFencedStatusScan("c2"))
+      .then(clientSetPausedP("c2", false))
       .then(clientHandshake("c2"))
       .expect(and {
         cl("c2").knownServerSeq == 1,
@@ -1804,6 +1812,7 @@ module weftTests {
         canAuthor(cl("c3")),
       })
 
+      .then(clientRestart("c3"))
       .then(clientHandshake("c3"))
       .expect(cl("c3").fence == relay.writers.get(cl("c3").writerId).fence)
       .then(clientTxnCreateP("c3", "t", "title", "a", 1000))
@@ -1856,6 +1865,7 @@ module weftTests {
 
       .then(clientTxnCreateP("c3", "t", "label", "b", 1004))
 
+      .then(clientRestart("c1"))
       .then(clientHandshake("c1"))
       .expect(and {
         cl("c1").fence == relay.writers.get(1).fence,
@@ -1871,7 +1881,9 @@ module weftTests {
         thm_8_40,
       })
 
+      .then(clientRestart("c3"))
       .then(clientHandshake("c3"))
+      .then(clientRestart("c3"))
       .then(clientHandshake("c3"))
       .expect(and {
         cl("c1").fence == relay.writers.get(1).fence,

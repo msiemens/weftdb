@@ -541,9 +541,15 @@ module weft {
     or { schemaHandshake(rl, c.schemaVersion, c.schemaHash).ok,
          c.paused and hasUnclassifiedIntent(c) }
 
+  // §5.6. A session is established once and replaced only by §3.13's fenced
+  // status scan, writer retirement, or a pull refused epoch_mismatch or
+  // schema_generation_changed. `c.sessionId == 0` is that no-session state.
+  // It is true at genesis, and re-armed at exactly those three points, in
+  // clientFencedStatusScan, clientRetireWriter and clientAdmitPullErrorMsg.
   action clientHandshakeP(cid: str, wantFence: bool): bool = {
     val c = clients.get(cid)
     val ok = c.active and c.writerId != 0 and relay.writers.has(c.writerId)
+                and c.sessionId == 0
     val w = if (ok) relay.writers.get(c.writerId) else newWriter("", -1)
 
     val schemaOk = schemaHandshake(relay, c.schemaVersion, c.schemaHash).ok
@@ -1798,11 +1804,16 @@ module weft {
 
   action clientAdmitPullErrorMsg(cid: str, r: PullResp): bool = {
     val c = clients.get(cid)
+    // §5.6: a pull refused epoch_mismatch or the model's schema-generation
+    // analogue ("schema_mismatch") is one of the three replacements admitted
+    // through `clientHandshakeP`'s guard.
+    val needsHandshake = or { r.err == "epoch_mismatch", r.err == "schema_mismatch" }
     all {
       r != NO_PULL_RESP, not(r.ok),
       r.to == cid, r.sessionId == c.sessionId, r.requestId == c.activePull,
       clients' = clients.set(cid, { ...c,
         activePull: 0,
+        sessionId: if (needsHandshake) 0 else c.sessionId,
         mustResync: c.mustResync or r.err == "cursor_below_tombstone_floor" }),
       noRelay, noNet, noGhost,
     }
@@ -1953,7 +1964,9 @@ module weft {
     val open = c.txns.keys().filter(d =>
       not(txSettled(c.txns.get(d))) and not(txIsHeld(c.txns.get(d).state))
       and c.txns.get(d).classification == "")
-    val c2 = revertUnownedOverlay({ ...c, fence: fnew,
+    // §5.6: this is one of the three replacements admitted through
+    // `clientHandshakeP`'s guard.
+    val c2 = revertUnownedOverlay({ ...c, fence: fnew, sessionId: 0,
                txns: open.fold(c.txns, (acc, d) =>
                  acc.set(d, applyClassification(acc.get(d), classify(relay, acc.get(d)), relay.epoch))) })
     all {
@@ -1986,7 +1999,9 @@ module weft {
       not(w.retired),
       relay' = { ...relay,
         writers: relay.writers.set(c.writerId, { ...w, retired: true }) },
-      clients' = clients.set(cid, { ...c, active: false }),
+      // §5.6: writer retirement is one of the three replacements admitted
+      // through `clientHandshakeP`'s guard.
+      clients' = clients.set(cid, { ...c, active: false, sessionId: 0 }),
       noNet, noGhost,
     }
   }
@@ -2003,9 +2018,10 @@ module weft {
       or { oldW.retired, oldW.epoch != relay.epoch, c.writerId == 0 },
       relay' = { ...relay,
         writers: relay.writers.put(wid, newWriter(c.installation, relay.epoch)) },
+      // §2.1 genesis.
       clients' = clients.set(cid, { ...c,
         active: true, writerId: wid, fence: 0, paused: false, authorPaused: false,
-        writerEpoch: nextWriterEpoch,
+        writerEpoch: nextWriterEpoch, sessionId: 0,
 
         nextWriterSeq: 1, nextRowSeq: 1,
 
@@ -2203,17 +2219,29 @@ module weft {
     noRelay, noClients, noNet,
   }
 
+  // §2.5: "does not survive restart or rollback."
   action clientRollback(cid: str): bool = all {
     ghost.hasClientBackup.contains(cid),
-    clients' = clients.set(cid, inboxHeld(ghost.clientBackups.get(cid))),
+    clients' = clients.set(cid, { ...inboxHeld(ghost.clientBackups.get(cid)), sessionId: 0 }),
     noRelay, noNet, noGhost,
   }
 
+  // §2.5, §3.17.
   action clientClone(src: str, dst: str): bool = {
     val c = clients.get(src)
     all {
       src != dst, c.active, not(clients.get(dst).active),
-      clients' = clients.set(dst, inboxHeld({ ...c, installation: dst })),
+      clients' = clients.set(dst, { ...inboxHeld({ ...c, installation: dst }), sessionId: 0 }),
+      noRelay, noNet, noGhost,
+    }
+  }
+
+  // §2.5: `session_id` is ephemeral transport metadata.
+  action clientRestart(cid: str): bool = {
+    val c = clients.get(cid)
+    all {
+      c.active,
+      clients' = clients.set(cid, { ...c, sessionId: 0, activePull: 0, activeSnap: 0 }),
       noRelay, noNet, noGhost,
     }
   }
