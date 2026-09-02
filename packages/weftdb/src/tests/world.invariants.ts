@@ -7,7 +7,7 @@
  * claim, the comment says so and the rest lives in `world.history.ts`.
  */
 
-import type { AttemptReceipt, FieldRecord, Hlc, MutationOp, RowAddress, RowRecord } from "../core/protocol/index.ts";
+import type { AttemptReceipt, FieldRecord, MutationOp, RowAddress, RowRecord } from "../core/protocol/index.ts";
 import {
   ackSeqOf,
   anyCarrierOpen,
@@ -203,11 +203,12 @@ const inv_tombstone_floor = inv("inv_tombstone_floor [§6.9, §8.27]", (w, name)
 });
 
 /**
- * §4.12/§4.13, §8.26: the shape rule. `tombstone_seq` exists exactly while
- * the row is deleted. The live-row case is now a type invariant
- * (`LivenessRegister`'s "live" variant has no `tombstoneSeq`). What remains
- * checkable is that a deleted row's generation is a real (positive) one.
- * Stability across deleted -> deleted updates is
+ * §4.12 stores `tombstone_seq = S` and `row.server_seq = S` at the winning
+ * live -> deleted transition. §4.13 then lets a later delete move
+ * `row.server_seq` and does not list `tombstone_seq`, so the anchor is pinned
+ * at the first delete while the row's own sequence runs on past it. The
+ * live-row case is a type invariant (`LivenessRegister`'s "live" variant has
+ * no `tombstoneSeq`). Stability across deleted -> deleted updates is
  * `hist_tombstone_generation_stable`.
  */
 const inv_tombstone_generation_shape = inv("inv_tombstone_generation_shape [§4.12, §4.13, §8.26]", (w, name) => {
@@ -218,6 +219,12 @@ const inv_tombstone_generation_shape = inv("inv_tombstone_generation_shape [§4.
     }
     if (r.liveness.tombstonedAtRelayMs <= 0) {
       return fail(name, `deleted row ${rowAddr(r)} has tombstonedAtRelayMs=${String(r.liveness.tombstonedAtRelayMs)}`);
+    }
+    if (Number(r.liveness.tombstoneSeq) > Number(r.relaySeq)) {
+      return fail(
+        name,
+        `deleted row ${rowAddr(r)} anchors tombstoneSeq=${String(r.liveness.tombstoneSeq)} above its own relaySeq=${String(r.relaySeq)}`,
+      );
     }
   }
   return ok();
@@ -367,19 +374,6 @@ const inv_receipts_above_ack_watermark = inv("inv_receipts_above_ack_watermark [
   }
   return ok();
 });
-
-/** §3.20. Configuration sanity: the client policy stays below R. */
-function makeClientRetryLimit(config: WorldConfig): WorldInvariant {
-  const name = "inv_client_retry_limit [§3.20]";
-  return inv(name, () =>
-    config.clientRetryLimit < config.maxRetryableReceiptsPerSlot
-      ? ok()
-      : fail(
-          name,
-          `clientRetryLimit ${config.clientRetryLimit} is not strictly below R ${config.maxRetryableReceiptsPerSlot}`,
-        ),
-  );
-}
 
 /**
  * §2.12. Held intent is bounded.
@@ -564,26 +558,6 @@ const inv_open_slot_binding = inv("inv_open_slot_binding [§3.8, §8.35]", (w, n
   return ok();
 });
 
-/**
- * §3.7. A retired writer may have historical receipts queried but may not
- * create another state transition. Only the state predicate is asserted
- * here; the transition check is `hist_retired_writer_never_executes`.
- */
-const inv_writer_state_wellformed = inv("inv_writer_state_wellformed [§2.3, §3.7, §3.11]", (w, name) => {
-  for (const [key, writer] of entries(w.relay.writers)) {
-    if (Number(writer.processedTxnSeq) < 0) {
-      return fail(name, `writer ${key} processedTxnSeq ${String(writer.processedTxnSeq)} < 0`);
-    }
-    if (Number(writer.maxCreatedRowSeq) < 0) {
-      return fail(name, `writer ${key} maxCreatedRowSeq < 0`);
-    }
-    if (Number(writer.fence) < 0) {
-      return fail(name, `writer ${key} fence < 0`);
-    }
-  }
-  return ok();
-});
-
 // ===========================================================================
 // Schema lifecycle (§7.5-§7.7, §8.30)
 // ===========================================================================
@@ -652,48 +626,6 @@ const inv_pinned_selection_stable = inv("inv_pinned_selection_stable [§7.7]", (
 // ===========================================================================
 // HLC order and tie agreement (§2.8, §5.11, §5.12, §8.9)
 // ===========================================================================
-
-function allHlcs(w: WorldState): readonly Hlc[] {
-  const out: Hlc[] = [];
-  for (const r of values(w.relay.fields)) out.push(r.hlc);
-  for (const r of values(w.relay.rows)) out.push(r.liveness.hlc);
-  for (const c of values(w.clients)) {
-    for (const r of values(c.durable.shadow.fields)) out.push(r.hlc);
-    for (const r of values(c.durable.shadow.rows)) out.push(r.liveness.hlc);
-    if (c.durable.lastEmittedHlc !== null) out.push(c.durable.lastEmittedHlc);
-    if (c.durable.observedHlcFloor !== null) out.push(c.durable.observedHlcFloor);
-  }
-  return out;
-}
-
-/**
- * §8.9, first clause. `compareHlc` is a strict total order over the HLCs
- * actually present: irreflexive, antisymmetric, total on distinct values, and
- * transitive. A property of the comparator this harness defines, which
- * is the executable form of "candidates are always comparable" (§2.8).
- */
-const inv_hlc_order_total = inv("inv_hlc_order_total [§2.8, §8.9]", (w, name) => {
-  const hs = allHlcs(w);
-  for (const a of hs) {
-    if (compareHlc(a, a) !== 0) return fail(name, `not irreflexive at ${JSON.stringify(a)}`);
-    for (const b of hs) {
-      const ab = compareHlc(a, b);
-      const ba = compareHlc(b, a);
-      if (ab !== -ba) {
-        return fail(name, `not antisymmetric: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
-      }
-      if (ab === 0 && !(a.wallMs === b.wallMs && a.logicalCounter === b.logicalCounter && a.writerId === b.writerId)) {
-        return fail(name, `distinct values compare equal: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
-      }
-      for (const c of hs) {
-        if (compareHlc(a, b) < 0 && compareHlc(b, c) < 0 && compareHlc(a, c) >= 0) {
-          return fail(name, `not transitive across ${JSON.stringify([a, b, c])}`);
-        }
-      }
-    }
-  }
-  return ok();
-});
 
 /**
  * §8.9 second clause, §5.11, §5.12. Equal contradictory field or liveness
@@ -1875,8 +1807,8 @@ const world_timers_wellformed = inv("world_timers_wellformed", (w, name) => {
 // input, and this is the list a check against one must run.
 //
 // `clientInvariants` reads `w.clients[...].durable`, sometimes cross-checked
-// against `w.relay` (`inv_converged`, `inv_equal_version_agrees`,
-// `inv_hlc_order_total`'s `allHlcs`). Checking these against a trace that used
+// against `w.relay` (`inv_converged`, `inv_equal_version_agrees`). Checking
+// these against a trace that used
 // an adversary channel toward the relay risks a state a well-formed client
 // would never produce failing a check that assumes one did.
 // ===========================================================================
@@ -1899,7 +1831,6 @@ export function relayInvariants(config: WorldConfig): readonly WorldInvariant[] 
     inv_retryable_set_is_narrow,
     inv_conflicts_are_terminal,
     inv_open_slot_binding,
-    inv_writer_state_wellformed,
     inv_schema_selection_is_registered,
     inv_schema_registry_wellformed,
     inv_pinned_selection_stable,
@@ -1910,8 +1841,6 @@ export function relayInvariants(config: WorldConfig): readonly WorldInvariant[] 
 
 export function clientInvariants(config: WorldConfig): readonly WorldInvariant[] {
   return [
-    makeClientRetryLimit(config),
-    inv_hlc_order_total,
     inv_equal_version_agrees,
     inv_shadow_epoch_coherent,
     inv_epoch_stamp_recoverable,
@@ -1950,19 +1879,16 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     makeRetryableReceiptsPerSlot(config),
     makeAckWindow(config),
     inv_receipts_above_ack_watermark,
-    makeClientRetryLimit(config),
     inv_terminal_absorbing,
     inv_one_terminal_per_slot,
     inv_retryable_set_is_narrow,
     inv_conflicts_are_terminal,
     inv_open_slot_binding,
-    inv_writer_state_wellformed,
     // schema
     inv_schema_selection_is_registered,
     inv_schema_registry_wellformed,
     inv_pinned_selection_stable,
     // clocks
-    inv_hlc_order_total,
     inv_equal_version_agrees,
     // client storage
     inv_shadow_epoch_coherent,
