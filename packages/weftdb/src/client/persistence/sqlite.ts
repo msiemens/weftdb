@@ -8,6 +8,12 @@
  * A commit writes only the keys it touched, diffed by object identity against
  * the state this store last wrote or read.
  *
+ * The key column is a blob. `joinKey` separates with NUL, and SQLite text is
+ * a C string, so wa-sqlite reads a text key up to the first NUL and no
+ * further. A blob carries its length. The store returns whatever key it was
+ * given, which is why the key is stored rather than derived from the address
+ * columns beside it.
+ *
  * `AtomicStore.load()` rebuilds the exact `ClientDurableState` the core
  * needs; domain columns cannot reconstruct `FieldRecord.relaySeq`, row
  * `class`, or `tombstonedAtRelayMs`. Domain columns are an atomically
@@ -64,7 +70,7 @@ const FRAMEWORK_DDL: readonly string[] = [
      doc_json TEXT NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS ${SHADOW_FIELD_TABLE} (
-     key TEXT PRIMARY KEY,
+     key BLOB PRIMARY KEY,
      tbl TEXT NOT NULL,
      row_uid TEXT NOT NULL,
      field TEXT NOT NULL,
@@ -76,7 +82,7 @@ const FRAMEWORK_DDL: readonly string[] = [
      relay_seq INTEGER NOT NULL
    ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS ${SHADOW_ROW_TABLE} (
-     key TEXT PRIMARY KEY,
+     key BLOB PRIMARY KEY,
      tbl TEXT NOT NULL,
      row_uid TEXT NOT NULL,
      scope_id TEXT NOT NULL,
@@ -89,14 +95,14 @@ const FRAMEWORK_DDL: readonly string[] = [
      relay_seq INTEGER NOT NULL
    ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS ${OVERLAY_FIELD_TABLE} (
-     key TEXT PRIMARY KEY,
+     key BLOB PRIMARY KEY,
      tbl TEXT NOT NULL,
      row_uid TEXT NOT NULL,
      field TEXT NOT NULL,
      value BLOB NOT NULL
    ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS ${OVERLAY_ROW_TABLE} (
-     key TEXT PRIMARY KEY,
+     key BLOB PRIMARY KEY,
      tbl TEXT NOT NULL,
      row_uid TEXT NOT NULL,
      liveness TEXT NOT NULL
@@ -169,7 +175,7 @@ const SHADOW_FIELD_SPEC: TableSpec<FieldRecord> = {
     "relay_seq",
   ],
   bind: (key, record) => [
-    key,
+    encodeKey(key),
     record.table,
     record.rowUid,
     record.field,
@@ -198,7 +204,7 @@ const SHADOW_ROW_SPEC: TableSpec<RowRecord> = {
     "relay_seq",
   ],
   bind: (key, record) => [
-    key,
+    encodeKey(key),
     record.table,
     record.rowUid,
     record.scopeId,
@@ -215,13 +221,13 @@ const SHADOW_ROW_SPEC: TableSpec<RowRecord> = {
 const OVERLAY_FIELD_SPEC: TableSpec<OverlayFieldValue> = {
   table: OVERLAY_FIELD_TABLE,
   columns: ["key", "tbl", "row_uid", "field", "value"],
-  bind: (key, value) => [key, value.table, value.rowUid, value.field, blob(value.value)],
+  bind: (key, value) => [encodeKey(key), value.table, value.rowUid, value.field, blob(value.value)],
 };
 
 const OVERLAY_ROW_SPEC: TableSpec<OverlayRowValue> = {
   table: OVERLAY_ROW_TABLE,
   columns: ["key", "tbl", "row_uid", "liveness"],
-  bind: (key, value) => [key, value.table, value.rowUid, value.liveness],
+  bind: (key, value) => [encodeKey(key), value.table, value.rowUid, value.liveness],
 };
 
 /**
@@ -425,7 +431,7 @@ async function removeKeys(tx: AsyncSqlTransaction, table: string, keys: readonly
     const chunk = keys.slice(start, start + DELETE_CHUNK);
     await tx.run({
       sql: `DELETE FROM ${table} WHERE key IN (${chunk.map(() => "?").join(",")})`,
-      parameters: chunk,
+      parameters: chunk.map(encodeKey),
     });
   }
 }
@@ -486,7 +492,7 @@ function encodeDocument(state: ClientDurableState): string {
 
 function decodeShadowField(row: SqlRow): readonly [string, FieldRecord] {
   return [
-    String(row["key"]),
+    decodeKey(row["key"]),
     {
       table: String(row["tbl"]) as TableName,
       rowUid: String(row["row_uid"]) as RowUid,
@@ -511,7 +517,7 @@ function decodeShadowRow(row: SqlRow): readonly [string, RowRecord] {
         }
       : { state: "live", hlc };
   return [
-    String(row["key"]),
+    decodeKey(row["key"]),
     {
       table: String(row["tbl"]) as TableName,
       rowUid: String(row["row_uid"]) as RowUid,
@@ -524,7 +530,7 @@ function decodeShadowRow(row: SqlRow): readonly [string, RowRecord] {
 
 function decodeOverlayField(row: SqlRow): readonly [string, OverlayFieldValue] {
   return [
-    String(row["key"]),
+    decodeKey(row["key"]),
     {
       table: String(row["tbl"]) as TableName,
       rowUid: String(row["row_uid"]) as RowUid,
@@ -536,7 +542,7 @@ function decodeOverlayField(row: SqlRow): readonly [string, OverlayFieldValue] {
 
 function decodeOverlayRow(row: SqlRow): readonly [string, OverlayRowValue] {
   return [
-    String(row["key"]),
+    decodeKey(row["key"]),
     {
       table: String(row["tbl"]) as TableName,
       rowUid: String(row["row_uid"]) as RowUid,
@@ -560,6 +566,19 @@ function bytes(value: SqlValue): Uint8Array {
 
 function blob(value: Uint8Array): Uint8Array<ArrayBuffer> {
   return value as Uint8Array<ArrayBuffer>;
+}
+
+const KEY_ENCODER = new TextEncoder();
+const KEY_DECODER = new TextDecoder();
+
+/** A map key holds NUL separators, which SQLite text cannot carry (§2.6). */
+function encodeKey(key: string): Uint8Array<ArrayBuffer> {
+  return KEY_ENCODER.encode(key);
+}
+
+function decodeKey(value: SqlValue): string {
+  if (!(value instanceof Uint8Array)) throw new Error("a key column held something other than a blob");
+  return KEY_DECODER.decode(value);
 }
 
 function countMaps(state: ClientDurableState): MapCounts {

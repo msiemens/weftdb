@@ -112,6 +112,33 @@ describe("SqliteClientStore", () => {
     expect(loadedValue).toBeInstanceOf(Uint8Array);
   });
 
+  it("binds a map key as a blob, because a key holds NUL and SQLite text stops there", async () => {
+    const { executor, store } = await setUp();
+    const rowUid = encodeRowUid("w-1" as WriterId, 1 as CreatorRowSeq);
+    const key = fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] });
+    expect(key).toContain(String.fromCharCode(0));
+
+    await store.bootstrap({
+      ...initialDurableState(CLIENT_IDS[0]),
+      overlay: {
+        fields: { [key]: { table: TABLE, rowUid, field: ALL_FIELDS[0], value: canonical("hello") } },
+        rows: {},
+      },
+    });
+
+    // Read the stored key back as raw SQL. A text bind would have been
+    // truncated at the first separator by any driver that treats text as a
+    // C string, so the column must hold every byte the key has.
+    const stored = await executor.all({
+      sql: `SELECT key FROM _weft_client_overlay_field`,
+      parameters: [],
+      decode: (row) => row["key"],
+    });
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toBeInstanceOf(Uint8Array);
+    expect(new TextDecoder().decode(stored[0] as Uint8Array)).toBe(key);
+  });
+
   it("round-trips §3.11's per-writer acknowledgement map, retired entries included", async () => {
     const { store } = await setUp();
     const current = "w-next" as WriterId;
