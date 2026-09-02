@@ -66,6 +66,16 @@ export function tsType(field: FieldDefinition): string {
   return field.nullable ? `${base} | null` : base;
 }
 
+/**
+ * §2.10: a nullable field with no read-time default decodes to `undefined`
+ * when ABSENT, which a stored null is not. Only the decoded row shape admits
+ * that third state; the SQL column type (`tsType`) stays `T | null`.
+ */
+export function decodedTsType(field: FieldDefinition): string {
+  const base = tsType(field);
+  return field.nullable === true && field.default === undefined ? `${base} | undefined` : base;
+}
+
 // ===========================================================================
 // JSON type plumbing
 // ===========================================================================

@@ -61,9 +61,13 @@ describe("generateHooks", () => {
     expect(output).toContain('weftField(row, "todos", "title", "string", false, null, undefined)');
     expect(output).not.toMatch(/row\.fields\.get\([^)]*\) as /u);
     expect(output).toContain('weftField(row, "items", "label", "string", false, null, undefined)');
-    // §2.10 absence: read-time default, then null if nullable, else error
-    // (the row type would otherwise lie about that row).
+    // §2.10 absence: read-time default, then undefined if nullable, else
+    // error (the row type would otherwise lie about that row).
+    expect(output).toContain("row.fields.has(field as FieldName)");
     expect(output).toContain("if (fallback !== undefined) return fallback;");
+    expect(output).toContain("if (nullable) return undefined;");
+    // A stored null is a distinct, present value: no default, and only null
+    // (not undefined) when nullable.
     expect(output).toContain("if (nullable) return null;");
     expect(output).toContain("throw new TypeError(");
   });
@@ -81,11 +85,14 @@ describe("generateHooks", () => {
    * in-process `RowCache`.
    */
   it("builds the statement with the query builder, not SQL text", () => {
-    expect(output).toContain("compileOnlyKysely<Database>()");
+    expect(output).toContain("compileOnlyKyselyWithDefaults<Database>(todosQueryDefaults)");
     expect(output).toContain('.selectFrom("todos")');
     expect(output).toContain('.select("_weft_row_uid")');
     expect(output).toContain("mapExternalStore(useWeftQuerySnapshot(context, statement), decodeTodosRow)");
     expect(output).not.toContain("useWeftRows");
+    // §2.10: the builder always carries its table's defaults, so an
+    // application cannot compile a predicate that disagrees with a decoded row.
+    expect(output).not.toContain("compileOnlyKysely<Database>()");
     // No hand-written SQL, including no liveness filter: `LivenessTransformer`
     // injects that into every selected table, so a copy here would drift.
     expect(output).not.toContain("SELECT _weft_row_uid FROM");

@@ -290,8 +290,10 @@ export async function applyMaterializationBatch(
   for (const write of batch.domain) {
     if (deleteRowKeys.has(rowKeyOf(write.address))) continue;
     const entry = upsertFor(String(write.address.table), String(write.address.rowUid));
+    const presenceColumn = `_weft_present_${write.column}`;
     if (write.value === null) {
       entry.columns.set(write.column, null);
+      entry.columns.set(presenceColumn, 0);
       continue;
     }
     const descriptor = fieldDescriptorFor(String(write.address.table), String(write.address.field));
@@ -302,6 +304,7 @@ export async function applyMaterializationBatch(
       );
     }
     entry.columns.set(write.column, encodeForStorage(descriptor.codec.decode(write.value), descriptor.storage));
+    entry.columns.set(presenceColumn, 1);
   }
 
   for (const write of batch.liveness) {
@@ -399,6 +402,7 @@ export async function applyDomainPreview(
     const declared = descriptor.fields.find((f) => String(f.field) === String(field.field));
     if (declared === undefined) continue;
     columns.set(declared.column, encodeForStorage(declared.codec.decode(field.value), declared.storage));
+    columns.set(`_weft_present_${declared.column}`, 1);
   }
 
   if (existing === undefined) {
@@ -474,8 +478,9 @@ export async function fetchDomainPreviewRow(
   if (raw === undefined) return null;
   const fields = new Map<FieldName, unknown>();
   for (const field of descriptor.fields) {
-    const value = raw[field.column];
-    if (value !== null && value !== undefined) {
+    // §2.10: presence, not nullness, distinguishes a stored null from absence.
+    if (Number(raw[`_weft_present_${field.column}`]) === 1) {
+      const value = raw[field.column];
       fields.set(field.field, field.storage === "boolean" ? value === 1 : value);
       continue;
     }

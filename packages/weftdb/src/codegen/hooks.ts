@@ -12,7 +12,7 @@
  */
 
 import { assertDistinctGeneratedNames, assertDistinctRelationshipNames } from "./index.ts";
-import { jsonTypeImports, propertyName, tsType, typeName } from "./shared.ts";
+import { decodedTsType, jsonTypeImports, propertyName, typeName } from "./shared.ts";
 import type { CollectionDefinition, RelationshipDefinition, SchemaDefinition } from "./dsl.ts";
 
 export interface HookOptions {
@@ -61,7 +61,7 @@ export function generateHooks(schema: SchemaDefinition, options: HookOptions): s
     // rejects in a file the application cannot edit.
     `import { ${[
       ...(relationshipImports.size === 0 ? [] : ["combineExternalStores"]),
-      "compileOnlyKysely",
+      "compileOnlyKyselyWithDefaults",
       "mapExternalStore",
       "reactiveSqlQuery",
       "useWeftQuerySnapshot",
@@ -108,12 +108,19 @@ function decoderRuntime(): readonly string[] {
     "  allowed: readonly unknown[] | null,",
     "  fallback: unknown,",
     "): unknown {",
+    "  const present = row.fields.has(field as FieldName);",
     "  const value = row.fields.get(field as FieldName) ?? null;",
-    "  if (value === null) {",
-    "    // §2.10 absence: read-time default, then null if nullable. Neither",
-    "    // is written back; the shadow stays authoritative and the overlay",
-    "    // is untouched.",
+    "  if (!present) {",
+    "    // §2.10 absence: the read-time default, else undefined when nullable.",
+    "    // Neither is written back; the shadow stays authoritative and the",
+    "    // overlay is untouched.",
     "    if (fallback !== undefined) return fallback;",
+    "    if (nullable) return undefined;",
+    "    weftDecodeError(table, field, kind, value);",
+    "  }",
+    "  if (value === null) {",
+    "    // §2.10 a stored null is a value rather than absence, so the",
+    "    // read-time default does not apply to it.",
     "    if (nullable) return null;",
     "    weftDecodeError(table, field, kind, value);",
     "  }",
@@ -147,6 +154,26 @@ function runtimeType(field: CollectionDefinition["fields"][string]): string {
   return field.values !== undefined ? "enum" : field.type;
 }
 
+/**
+ * Defaults a SQL predicate can compare against. A `json` default decodes to an
+ * object, which no `WHERE` can usefully match, so it is left out rather than
+ * inlined. `boolean` becomes the 0/1 the column stores.
+ */
+function predicateDefaults(
+  tableName: string,
+  fields: readonly (readonly [string, CollectionDefinition["fields"][string]])[],
+): readonly string[] {
+  const entries: string[] = [];
+  for (const [name, field] of fields) {
+    if (field.default === undefined || field.type === "json") continue;
+    const value = typeof field.default === "boolean" ? (field.default ? 1 : 0) : field.default;
+    const literal = JSON.stringify(value);
+    entries.push(`[${JSON.stringify(`${tableName}.${name}`)}, ${literal}]`);
+    entries.push(`[${JSON.stringify(name)}, ${literal}]`);
+  }
+  return entries;
+}
+
 function generateTableHook(tableName: string, collection: CollectionDefinition): string {
   const table = typeName(tableName, "");
   const rowType = typeName(tableName, "Row");
@@ -155,17 +182,18 @@ function generateTableHook(tableName: string, collection: CollectionDefinition):
   const queryName = `${table.charAt(0).toLowerCase()}${table.slice(1)}Query`;
 
   const fields = Object.entries(collection.fields);
-  const rowFields = fields.map(([name, field]) => `  readonly ${propertyName(name)}: ${tsType(field)};`);
+  const rowFields = fields.map(([name, field]) => `  readonly ${propertyName(name)}: ${decodedTsType(field)};`);
   const decodeFields = fields.map(([name, field]) => {
     const allowed = field.values === undefined ? "null" : JSON.stringify(field.values);
     const fallback = field.default === undefined ? "undefined" : JSON.stringify(field.default);
     return (
       `    ${propertyName(name)}: weftField(row, ${JSON.stringify(tableName)}, ${JSON.stringify(name)}, ` +
-      `${JSON.stringify(runtimeType(field))}, ${String(field.nullable === true)}, ${allowed}, ${fallback}) as ${tsType(field)},`
+      `${JSON.stringify(runtimeType(field))}, ${String(field.nullable === true)}, ${allowed}, ${fallback}) as ${decodedTsType(field)},`
     );
   });
   const refineType = `(qb: RowUidQuery<Database, ${JSON.stringify(tableName)}>) => RowUidQuery<Database, ${JSON.stringify(tableName)}>`;
   const buildFn = `${queryName}For`;
+  const defaultsName = `${queryName}Defaults`;
 
   return [
     `/** One live \`${tableName}\` row, decoded from \`MaterializedRow\`. */`,
@@ -189,8 +217,17 @@ function generateTableHook(tableName: string, collection: CollectionDefinition):
     ` * The row uid orders last, after whatever the caller asked for, so it`,
     ` * breaks ties without deciding the order.`,
     ` */`,
+    `/**`,
+    ` * §2.10 read-time defaults, so a \`WHERE\` on a defaulted column matches the`,
+    ` * rows \`${decodeFn}\` reports it for. Both key forms: a predicate may or may`,
+    ` * not carry a table reference.`,
+    ` */`,
+    `const ${defaultsName} = new Map<string, unknown>([`,
+    ...predicateDefaults(tableName, fields).map((entry) => `  ${entry},`),
+    `]);`,
+    "",
     `function ${buildFn}(narrow?: ${refineType}): ReactiveSqlQuery {`,
-    `  const base = compileOnlyKysely<Database>()`,
+    `  const base = compileOnlyKyselyWithDefaults<Database>(${defaultsName})`,
     `    .selectFrom(${JSON.stringify(tableName)})`,
     `    .select("_weft_row_uid") as RowUidQuery<Database, ${JSON.stringify(tableName)}>;`,
     `  const narrowed = narrow === undefined ? base : narrow(base);`,

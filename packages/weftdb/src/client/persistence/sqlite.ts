@@ -136,6 +136,19 @@ export async function installClientSchema(executor: AsyncSqlExecutor, schema: Sc
       for (const sql of generateClientAddMissingColumnDdl(tableName, collection, existingColumns)) {
         await tx.run({ sql, parameters: [] });
       }
+      // A presence column just added by the loop above defaults every
+      // existing row to ABSENT (0). Backfill from the domain column itself,
+      // which is the only evidence of PRESENT a pre-existing row carries.
+      for (const name of Object.keys(collection.fields)) {
+        const presenceColumn = `_weft_present_${name}`;
+        if (existingColumns.has(presenceColumn)) continue;
+        await tx.run({
+          sql:
+            `UPDATE ${quoteIdent(tableName)} SET ${quoteIdent(presenceColumn)} = ` +
+            `CASE WHEN ${quoteIdent(name)} IS NOT NULL THEN 1 ELSE 0 END`,
+          parameters: [],
+        });
+      }
     }
   });
 }
@@ -590,7 +603,9 @@ const KEY_DECODER = new TextDecoder();
 
 /** A map key holds NUL separators, which SQLite text cannot carry (§2.6). */
 function encodeKey(key: string): Uint8Array<ArrayBuffer> {
-  return KEY_ENCODER.encode(key);
+  // `encode` is typed over `ArrayBufferLike`, which a consumer compiling these sources reports as
+  // unassignable to the `ArrayBuffer` the executor port asks for.
+  return blob(KEY_ENCODER.encode(key));
 }
 
 function decodeKey(value: SqlValue): string {

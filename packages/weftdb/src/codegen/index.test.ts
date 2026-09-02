@@ -5,7 +5,12 @@
 import { describe, expect, it } from "vitest";
 
 import { S, defineSchema } from "./dsl.ts";
-import { generateClientDdl, generateDatabaseTypes, lintAdditiveEvolution } from "./index.ts";
+import {
+  generateClientAddMissingColumnDdl,
+  generateClientDdl,
+  generateDatabaseTypes,
+  lintAdditiveEvolution,
+} from "./index.ts";
 import { buildSchemaDescriptor } from "./runtime.ts";
 import type { ScopeId } from "../core/protocol/index.ts";
 
@@ -32,6 +37,7 @@ describe("codegen", () => {
       "_weft_row_uid",
       "title",
       "notes",
+      "_weft_present_title",
       "_weft_relay_title",
       "_weft_relay_hlc_title",
       "_weft_relay_liveness_state",
@@ -50,6 +56,56 @@ describe("codegen", () => {
     // Client tables have no outbox or sync_state.
     expect(ddl).not.toContain("outbox");
     expect(ddl).not.toContain("sync_state");
+  });
+
+  it("declares _weft_present_<field> as a NOT NULL 0/1 flag, one per field", () => {
+    const ddl = generateClientDdl(demoSchema);
+    expect(ddl).toContain(`"_weft_present_title" INTEGER NOT NULL DEFAULT 0 CHECK ("_weft_present_title" IN (0,1))`);
+    expect(ddl).toContain("_weft_present_notes");
+    expect(ddl).toContain("_weft_present_done");
+    expect(ddl).toContain("_weft_present_priority");
+    expect(ddl).toContain("_weft_present_status");
+    expect(ddl).toContain("_weft_present_tags");
+    // §2.10 is a per-field state; a table-wide flag could not tell which
+    // field of a multi-field row is absent.
+    expect(ddl).not.toContain('"_weft_relay_present"');
+  });
+
+  it("adds a missing _weft_present_<field> column via ALTER TABLE, for an existing database", () => {
+    const existingColumns = new Set([
+      "_weft_row_uid",
+      "title",
+      "notes",
+      "done",
+      "priority",
+      "status",
+      "tags",
+      "_weft_relay_title",
+      "_weft_relay_hlc_title",
+      "_weft_relay_notes",
+      "_weft_relay_hlc_notes",
+      "_weft_relay_done",
+      "_weft_relay_hlc_done",
+      "_weft_relay_priority",
+      "_weft_relay_hlc_priority",
+      "_weft_relay_status",
+      "_weft_relay_hlc_status",
+      "_weft_relay_tags",
+      "_weft_relay_hlc_tags",
+      "_weft_relay_liveness_state",
+      "_weft_relay_liveness_hlc",
+      "_weft_row_server_seq",
+      "_weft_tombstone_seq",
+      "_weft_rev",
+      "_weft_dirty",
+      "_weft_liveness_state",
+      "_weft_deleted_hlc",
+    ]);
+    const statements = generateClientAddMissingColumnDdl("todos", demoSchema.collections["todos"], existingColumns);
+    expect(statements).toHaveLength(6);
+    expect(statements).toContain(
+      `ALTER TABLE "todos" ADD COLUMN "_weft_present_title" INTEGER NOT NULL DEFAULT 0 CHECK ("_weft_present_title" IN (0,1));`,
+    );
   });
 
   it("builds a schema descriptor whose column names match the DDL", () => {
@@ -81,6 +137,9 @@ describe("codegen", () => {
     expect(types).toContain("_weft_row_uid: string;");
     expect(types).toContain('_weft_liveness_state: "live" | "deleted";');
     expect(types).toContain("tags: unknown;");
+    // The Kysely column type stays `0 | 1`, not widened for absence: SQL has
+    // no `undefined`, only the decoded row shape admits a third state.
+    expect(types).toContain("_weft_present_title: 0 | 1;");
   });
 
   it("flags removed collections and changed enum values", () => {

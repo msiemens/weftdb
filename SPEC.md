@@ -555,6 +555,8 @@ Exact-base operations can explicitly name `ABSENT`.
 
 Hashes use domain-separated canonical encodings so absent cannot be confused with a present null or empty value.
 
+The client's domain-column projection (§2.12) must preserve the same distinction on read. A domain column holds one SQL NULL for both ABSENT and PRESENT(NULL); `_weft_present_<field>` is the bit that tells them apart, so a decoded row can report a field as never set rather than silently reading it back as null.
+
 ### 2.11 Persistent HLC state
 
 The client persists separately:
@@ -587,13 +589,12 @@ id                          -- row_uid
 scope_id
 
 domain fields...
+_weft_present_<field>
 
 _weft_hlc_<field>
 
 _weft_relay_<field>
 _weft_relay_hlc_<field>
-
-_weft_relay_present
 
 _weft_relay_liveness_state
 _weft_relay_liveness_hlc

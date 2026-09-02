@@ -9,6 +9,9 @@
  *   _weft_row_uid              TEXT PK. Physical identity (`RowAddress.rowUid`),
  *                              not a domain `id` (no protocol uniqueness).
  *   <domain columns>           one per declared field
+ *   _weft_present_<field>      INTEGER NOT NULL DEFAULT 0. §2.10 ABSENT (0) vs
+ *                              PRESENT (1) for the domain column: SQL NULL
+ *                              alone cannot tell "never set" from "set to null".
  *   _weft_relay_<field>        BLOB shadow value (`CanonicalBytes`)
  *   _weft_relay_hlc_<field>    TEXT
  *   _weft_relay_liveness_state TEXT ('live'|'deleted'), null until the shadow
@@ -38,6 +41,7 @@ import {
 } from "./dsl.ts";
 import {
   assertDistinctGeneratedNames,
+  decodedTsType,
   jsonTypeGuard,
   jsonTypeImports,
   propertyName,
@@ -74,9 +78,11 @@ export function lintAdditiveEvolution(from: SchemaDefinition, to: SchemaDefiniti
       issues.push({ code: "removed_collection", path: tableName, message: `${tableName} was removed` });
       continue;
     }
-    // A field this version adds is absent from every existing row. §2.10:
-    // a non-nullable field needs a read-time default or its declared type
-    // is a lie for those rows. Nullable fields need none (absent reads as null).
+    // A field this version adds is ABSENT (§2.10) for every existing row: the
+    // backfilled `_weft_present_<field>` is 0 wherever the column itself is
+    // new. A non-nullable field needs a read-time default or its declared
+    // type is a lie for those rows. A nullable field needs none; ABSENT reads
+    // as undefined, which its decoded type admits.
     for (const [fieldName, addedField] of Object.entries(nextCollection.fields)) {
       if (Object.hasOwn(previousCollection.fields, fieldName)) continue;
       if (addedField.nullable || addedField.default !== undefined) continue;
@@ -144,7 +150,7 @@ export function lintAdditiveEvolution(from: SchemaDefinition, to: SchemaDefiniti
 /** Internal (non-domain) column names common to every table, in DDL order. */
 function internalColumnNames(fieldNames: readonly string[]): readonly string[] {
   return [
-    ...fieldNames.flatMap((name) => [`_weft_relay_${name}`, `_weft_relay_hlc_${name}`]),
+    ...fieldNames.flatMap((name) => [`_weft_present_${name}`, `_weft_relay_${name}`, `_weft_relay_hlc_${name}`]),
     "_weft_relay_liveness_state",
     "_weft_relay_liveness_hlc",
     "_weft_row_server_seq",
@@ -173,6 +179,9 @@ function internalColumnDdl(name: string): string {
     case "_weft_deleted_hlc":
       return `${quoteIdent(name)} TEXT`;
     default:
+      if (name.startsWith("_weft_present_")) {
+        return `${quoteIdent(name)} INTEGER NOT NULL DEFAULT 0 CHECK (${quoteIdent(name)} IN (0,1))`;
+      }
       // `_weft_relay_<field>` (BLOB value) and `_weft_relay_hlc_<field>` (TEXT).
       return name.startsWith("_weft_relay_hlc_") ? `${quoteIdent(name)} TEXT` : `${quoteIdent(name)} BLOB`;
   }
@@ -284,6 +293,7 @@ function typeFields(collection: CollectionDefinition): string {
   ];
   const internal = [
     ...fields.flatMap(([name]) => [
+      `    ${propertyName(`_weft_present_${name}`)}: 0 | 1;`,
       `    ${propertyName(`_weft_relay_${name}`)}: Uint8Array | null;`,
       `    ${propertyName(`_weft_relay_hlc_${name}`)}: string | null;`,
     ]),
@@ -351,7 +361,7 @@ export function generateClientBinding(schema: SchemaDefinition, options: ClientB
   const tables = Object.entries(schema.collections)
     .map(([tableName, collection]) => {
       const fields = Object.entries(collection.fields)
-        .map(([name, field]) => `      ${propertyName(name)}: ${tsType(field)};`)
+        .map(([name, field]) => `      ${propertyName(name)}: ${decodedTsType(field)};`)
         .join("\n");
       return `  ${propertyName(tableName)}: {\n    row: {\n${fields}\n    };\n  };`;
     })

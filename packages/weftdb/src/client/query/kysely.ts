@@ -1,12 +1,12 @@
 import {
   AliasNode,
   BinaryOperationNode,
+  CaseNode,
   ColumnNode,
   DummyDriver,
   IdentifierNode,
   Kysely,
   OperationNodeTransformer,
-  FunctionNode,
   OperatorNode,
   QueryNode,
   ReferenceNode,
@@ -15,6 +15,7 @@ import {
   SqliteQueryCompiler,
   TableNode,
   ValueNode,
+  WhenNode,
 } from "kysely";
 import type { KyselyPlugin, OperationNode, PluginTransformQueryArgs, PluginTransformResultArgs } from "kysely";
 import type { SelectQueryBuilder } from "kysely";
@@ -74,12 +75,11 @@ const livenessPlugin: KyselyPlugin = {
 type FieldDefaults = ReadonlyMap<string, unknown>;
 
 /**
- * Rewrites defaulted columns as `COALESCE(column, default)` in predicates.
+ * Rewrites a defaulted column reference in a predicate to
+ * `CASE WHEN "_weft_present_<column>" = 0 THEN default ELSE column END`.
  *
- * Decoding applies the default after `executorRowSelect` has already filtered
- * in SQL, so `WHERE body = 'draft'` would miss a NULL column the UI shows as
- * `'draft'`. The default is never persisted: §8.21 forbids overlay values
- * unowned by local intent.
+ * §2.10 keeps a stored null under this rewrite; only ABSENT gets the default.
+ * §8.21: the default is never persisted.
  */
 class DefaultsTransformer extends OperationNodeTransformer {
   constructor(private readonly defaults: FieldDefaults) {
@@ -97,21 +97,26 @@ class DefaultsTransformer extends OperationNodeTransformer {
     const transformed = super.transformBinaryOperation(node);
     return {
       ...transformed,
-      leftOperand: this.#coalesced(transformed.leftOperand),
-      rightOperand: this.#coalesced(transformed.rightOperand),
+      leftOperand: this.#gated(transformed.leftOperand),
+      rightOperand: this.#gated(transformed.rightOperand),
     };
   }
 
-  #coalesced(operand: OperationNode): OperationNode {
+  #gated(operand: OperationNode): OperationNode {
     if (!ReferenceNode.is(operand) || !ColumnNode.is(operand.column)) return operand;
     const column = operand.column.column.name;
-    const table =
-      operand.table !== undefined && TableNode.is(operand.table) ? operand.table.table.identifier.name : null;
+    const tableNode = operand.table !== undefined && TableNode.is(operand.table) ? operand.table : undefined;
+    const table = tableNode === undefined ? null : tableNode.table.identifier.name;
     const fallback =
       (table === null ? undefined : this.defaults.get(`${table}.${column}`)) ?? this.defaults.get(column);
-    return fallback === undefined
-      ? operand
-      : FunctionNode.create("coalesce", [operand, ValueNode.createImmediate(fallback)]);
+    if (fallback === undefined) return operand;
+    const isAbsent = BinaryOperationNode.create(
+      ReferenceNode.create(ColumnNode.create(`_weft_present_${column}`), tableNode),
+      OperatorNode.create("="),
+      ValueNode.createImmediate(0),
+    );
+    const when = WhenNode.cloneWithResult(WhenNode.create(isAbsent), ValueNode.createImmediate(fallback));
+    return CaseNode.cloneWith(CaseNode.cloneWithWhen(CaseNode.create(), when), { else: operand });
   }
 }
 

@@ -86,6 +86,7 @@ async function setUp() {
   return { executor: raw, cache, context: cache.context(), runs: counting.runs };
 }
 
+/** Every inserted column is PRESENT (§2.10): sets its `_weft_present_<column>` flag too. */
 async function insertRow(
   executor: AsyncSqlExecutor,
   table: TableName,
@@ -94,10 +95,12 @@ async function insertRow(
   options: { readonly rev?: number; readonly liveness?: string } = {},
 ): Promise<void> {
   const names = Object.keys(columns);
+  const presenceNames = names.map((name) => `_weft_present_${name}`);
   await executor.run({
     sql:
       `INSERT INTO "${String(table)}" (_weft_row_uid, _weft_rev, ${LIVENESS_STATE_COLUMN}` +
-      `${names.map((name) => `, "${name}"`).join("")}) VALUES (?, ?, ?${names.map(() => ", ?").join("")})`,
+      `${[...names, ...presenceNames].map((name) => `, "${name}"`).join("")}) ` +
+      `VALUES (?, ?, ?${names.map(() => ", ?").join("")}${presenceNames.map(() => ", 1").join("")})`,
     parameters: [rowUid, options.rev ?? 1, options.liveness ?? "live", ...names.map((name) => columns[name] as string)],
   });
 }

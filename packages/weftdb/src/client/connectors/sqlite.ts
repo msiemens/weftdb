@@ -174,7 +174,7 @@ async function readRows(
   if (descriptor === undefined) return [];
   if (rowUids !== null && rowUids.length === 0) return [];
 
-  const columns = descriptor.fields.map((f) => f.column);
+  const columns = descriptor.fields.flatMap((f) => [f.column, `_weft_present_${f.column}`]);
   const projection =
     `${ROW_UID_COLUMN}, ${REV_COLUMN}, ${LIVENESS_COLUMN}` + (columns.length === 0 ? "" : ", " + columns.join(", "));
   const where = rowUids === null ? "" : ` WHERE ${ROW_UID_COLUMN} IN (${rowUids.map(() => "?").join(", ")})`;
@@ -191,9 +191,10 @@ function decodeRow(
 ): LocalRow {
   const fields = new Map<FieldName, unknown>();
   for (const field of descriptor.fields) {
-    const value = raw[field.column];
-    if (value !== null && value !== undefined) {
-      fields.set(field.field, value);
+    // §2.10: `_weft_present_<field>` is what tells a stored NULL apart from
+    // absence; the domain column alone cannot.
+    if (Number(raw[`_weft_present_${field.column}`]) === 1) {
+      fields.set(field.field, raw[field.column]);
       continue;
     }
     // Apply defaults only on read: persisting them would turn §2.10 absence into

@@ -541,7 +541,7 @@ test("an application reads and writes the generated types without a cast", () =>
     "export function text(row: TodoItemsRow): string {",
     "  return row.label.text;",
     "}",
-    "export function due(row: TodoItemsRow): number | null {",
+    "export function due(row: TodoItemsRow): number | null | undefined {",
     "  return row.due_at;",
     "}",
     "export async function add(db: WeftDatabase<AppSchema>, label: Label): Promise<void> {",
