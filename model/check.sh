@@ -121,26 +121,61 @@ weftSmall|stepQuarantine|4|w_missing_row w_ante_8_24
 '
 
 run_vacuity() {
-  head1 "Theorem antecedents reached  (0% = the theorem passes vacuously)"
+  head1 "Theorem antecedents reached  (0% = the theorem passes vacuously; seeds='$SEEDS')"
   printf '%s\n' "$VACUITY" | while IFS='|' read -r main relation mult wits; do
     [ -z "$main" ] && continue
-    out=$(quint run weft.qnt --main="$main" --step="$relation" \
-            --invariant=allInvariants --max-steps="$((STEPS * mult))" \
-            --verbosity=1 --max-samples="$SAMPLES" --seed=7 \
-            --witnesses $wits 2>&1 </dev/null)
-    printf '%s\n' "$out" | grep -E 'was witnessed' \
-      | sed -E "s|^|    $relation  |; s/ was witnessed in [0-9]+ trace\(s\) out of [0-9]+ explored//"
+    samples_file=$(mktemp "${TMPDIR:-/tmp}/vacuity.XXXXXX")
+    for seed in $SEEDS; do
+      out=$(quint run weft.qnt --main="$main" --step="$relation" \
+              --invariant=allInvariants --max-steps="$((STEPS * mult))" \
+              --verbosity=1 --max-samples="$SAMPLES" --seed="$seed" \
+              --witnesses $wits 2>&1 </dev/null)
+      printf '%s\n' "$out" | strip_ansi | grep -E 'was witnessed' \
+        | sed -E "s/^([A-Za-z0-9_]+) was witnessed in ([0-9]+) trace\(s\) out of ([0-9]+) explored.*/\1 $seed \2 \3/" \
+        >> "$samples_file"
+    done
+    for witness in $wits; do
+      awk -v w="$witness" '
+        $1 == w {
+          n = $3 + 0; m = $4 + 0
+          pct = (m > 0) ? (100.0 * n / m) : 0
+          printf "%s:%d/%d(%.2f%%) ", $2, n, m, pct
+          sumN += n; sumM += m
+          if (!seen || pct < minp) minp = pct
+          if (!seen || pct > maxp) maxp = pct
+          seen = 1
+        }
+        END {
+          if (seen) {
+            pooled = (sumM > 0) ? (100.0 * sumN / sumM) : 0
+            printf " pooled %d/%d(%.2f%%) range %.2f%%-%.2f%%\n", sumN, sumM, pooled, minp, maxp
+          } else {
+            printf " not reported by quint\n"
+          }
+        }
+      ' "$samples_file" | sed "s|^|    $relation  $witness  |"
+    done
+    rm -f "$samples_file"
   done
-  printf '\n  Antecedents at 0%% rest entirely on the scripted runs in\n'
-  printf '  weft_tests.qnt. See README.md for why the conflict-dependent\n'
-  printf '  ones need their own step relation.\n\n'
-  printf '  Two are expected to read 0%% and are covered by assertion instead:\n'
-  printf '    w_ante_8_16   restoreBeforeFloorTest    needs a second row aged\n'
-  printf '                  out to lift the floor past a restored generation\n'
-  printf '    w_ante_8_9b   hlcReuseIsRejectedTest    needs a client clock\n'
-  printf '                  rollback, which is scaffolding, not a step action\n'
-  printf '  Both runs assert the witness, so neither can silently stop\n'
-  printf '  covering its theorem. Investigate every other 0%% result.\n'
+  printf '\n  Antecedents at 0%% pooled across every seed rest entirely on the\n'
+  printf '  scripted runs in weft_tests.qnt. See README.md for why the\n'
+  printf '  conflict-dependent ones need their own step relation.\n\n'
+  printf '  Three are expected to read 0%% pooled across every seed and are\n'
+  printf '  covered by assertion instead:\n'
+  printf '    w_ante_8_16   restoreBeforeFloorTest             needs a second\n'
+  printf '                  row aged out to lift the floor past a restored\n'
+  printf '                  generation\n'
+  printf '    w_ante_8_9b   hlcReuseIsRejectedTest             needs a client\n'
+  printf '                  clock rollback, which is scaffolding, not a step\n'
+  printf '                  action\n'
+  printf '    w_ante_8_24   setAfterHardPurgeIsMissingRowTest  needs a create,\n'
+  printf '                  send, admit, and pull/apply round trip before the\n'
+  printf '                  scaffolded purge, then the same round trip again\n'
+  printf '                  after it, to carry the rejection into TxQuarantined\n'
+  printf '  All three runs assert the state their witness names, so none can\n'
+  printf '  silently stop covering its theorem. A witness at 0%% on some seeds\n'
+  printf '  but not others is spread, not a finding; only 0%% pooled across\n'
+  printf '  every seed calls for investigation.\n'
 }
 
 # Mutation detection

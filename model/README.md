@@ -126,9 +126,18 @@ admits it, and §5.5's finalization quarantines the whole transaction.
 Nothing sets a transaction's state directly, which is what would make §8.24
 circular.
 
-It is still the thinnest family, around half a percent, so its scripted runs
-(`setAfterHardPurgeIsMissingRowTest`, `atomicMultiOpTest`,
-`doomedTransactionAbortedBeforeSendTest`) remain the primary coverage.
+Random search does not reach it at all. `w_ante_8_24` read 0 of 6000 traces
+across twelve seeds, and 0 again at three times the depth, while its sibling
+`w_missing_row` held 5 to 8 percent in the same runs. A receipt carrying that
+outcome takes one relay push; carrying it into `TxQuarantined` takes a second
+full round trip after the scaffolded purge, on top of the create, send, admit
+and pull that make the row known locally. That chain is longer than anything
+else on the relation assembles by chance.
+
+Its scripted runs (`setAfterHardPurgeIsMissingRowTest`, `atomicMultiOpTest`,
+`doomedTransactionAbortedBeforeSendTest`) are therefore the only coverage,
+not merely the primary coverage. `check.sh` lists it among the antecedents
+expected to read 0%.
 
 Simulation samples traces rather than exhausting them, so a clean run is
 evidence, not proof.
