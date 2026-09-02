@@ -10,10 +10,18 @@
 import type { ClientEnvelope, RelayEnvelope } from "../../core/protocol/index.ts";
 import type { ConnectionSupervisor, MessageTransport } from "../../shared/transport.ts";
 import { decodeRelayEnvelope, encodeClientEnvelope } from "./http.ts";
+import { reportWeftFailure } from "../log.ts";
+
+/** A close carries why the relay hung up; an auth refusal arrives only as this. */
+export interface SocketCloseLike {
+  readonly code?: number;
+  readonly reason?: string;
+}
 
 /** Platform `WebSocket` surface, faked in tests. */
 export interface WebSocketLike {
-  addEventListener(type: "open" | "close" | "error", listener: () => void): void;
+  addEventListener(type: "open" | "error", listener: () => void): void;
+  addEventListener(type: "close", listener: (event: SocketCloseLike) => void): void;
   addEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void;
   send(data: string): void;
   close(): void;
@@ -24,6 +32,16 @@ export type WebSocketFactory = (url: string, protocols: readonly string[]) => We
 
 /** WebSocket `readyState` for OPEN. */
 const OPEN_READY_STATE = 1;
+
+const NORMAL_CLOSURE = 1000;
+
+/** 1008 is what `relay/socket/hub.ts` sends when it refuses a credential. */
+function describeClose(event: SocketCloseLike): string {
+  const code = event.code ?? 0;
+  const reason = event.reason !== undefined && event.reason.length > 0 ? ` ${event.reason}` : "";
+  const named = code === 1008 ? " (policy violation, commonly a rejected credential)" : "";
+  return `code ${String(code)}${reason}${named}`;
+}
 
 /**
  * Bearer token as a WebSocket subprotocol at upgrade. WHATWG `WebSocket` has
@@ -49,6 +67,17 @@ export class SocketNotOpenError extends Error {
   }
 }
 
+/**
+ * No credential was available at connect. A shared worker holds none until a
+ * tab sends one, and the relay cannot tell an empty token from a wrong one.
+ */
+export class MissingCredentialError extends Error {
+  constructor() {
+    super("no credential available; not dialling the relay");
+    this.name = "MissingCredentialError";
+  }
+}
+
 export class SocketTransport implements MessageTransport, ConnectionSupervisor {
   private readonly factory: WebSocketFactory;
   private socket: WebSocketLike | undefined;
@@ -69,8 +98,15 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
     const attempt = new Promise<void>((resolve, reject) => {
       let settled = false;
       let socket: WebSocketLike;
+      const token = this.options.token();
+      if (token.length === 0) {
+        // Dialling without one spends a rejected upgrade at the relay, which
+        // costs a signature verification and trips failed-auth rate limits.
+        reject(new MissingCredentialError());
+        return;
+      }
       try {
-        socket = this.factory(this.options.url, [SOCKET_PROTOCOL, `${TOKEN_PROTOCOL_PREFIX}${this.options.token()}`]);
+        socket = this.factory(this.options.url, [SOCKET_PROTOCOL, `${TOKEN_PROTOCOL_PREFIX}${token}`]);
       } catch (error) {
         reject(error instanceof Error ? error : new Error("could not open relay socket"));
         return;
@@ -91,10 +127,20 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
         settled = true;
         reject(new Error("relay socket failed to open"));
       });
-      socket.addEventListener("close", () => {
+      socket.addEventListener("close", (event) => {
         if (settled) return;
         settled = true;
-        reject(new Error("relay socket closed before opening"));
+        // A relay that refuses the credential closes at upgrade and says so
+        // only here; the client would otherwise reconnect in silence. A clean
+        // 1000 is an ordinary teardown and says nothing.
+        if (event.code !== NORMAL_CLOSURE) {
+          reportWeftFailure("connection", `relay closed the socket before it opened: ${describeClose(event)}`, {
+            url: this.options.url,
+            code: event.code,
+            reason: event.reason,
+          });
+        }
+        reject(new Error(`relay socket closed before opening: ${describeClose(event)}`));
       });
     }).finally(() => {
       this.connecting = undefined;

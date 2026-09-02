@@ -23,6 +23,11 @@ class FakeSocket extends EventEmitter {
   destroy(): void {
     this.destroyed = true;
   }
+  /** A real `Duplex` flushes what is written before closing; `destroy` may not. */
+  ended = false;
+  end(): void {
+    this.ended = true;
+  }
 }
 
 interface LogCall {

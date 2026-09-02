@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
 import {
+  MissingCredentialError,
   SOCKET_PROTOCOL,
   SocketNotOpenError,
   SocketTransport,
@@ -23,7 +24,7 @@ class FakeSocket {
   readyState = 0;
   readonly sent: string[] = [];
   closed = false;
-  readonly #listeners = new Map<string, ((event: { readonly data: unknown }) => void)[]>();
+  readonly #listeners = new Map<string, ((event: never) => void)[]>();
 
   constructor(
     readonly url: string,
@@ -34,10 +35,7 @@ class FakeSocket {
    * One overload covering both of `WebSocketLike`'s: a class method cannot
    * implement an overloaded member with only the narrow signature.
    */
-  addEventListener(
-    type: "open" | "close" | "error" | "message",
-    listener: (event: { readonly data: unknown }) => void,
-  ): void {
+  addEventListener(type: "open" | "close" | "error" | "message", listener: (event: never) => void): void {
     this.#listeners.set(type, [...(this.#listeners.get(type) ?? []), listener]);
   }
   send(data: string): void {
@@ -48,10 +46,12 @@ class FakeSocket {
     this.readyState = CLOSED;
   }
 
-  fire(type: "open" | "close" | "error"): void {
+  /** A real close carries a code and a reason; the fake must too (§ CLAUDE.md close events). */
+  fire(type: "open" | "close" | "error", close?: { readonly code?: number; readonly reason?: string }): void {
     if (type === "open") this.readyState = OPEN;
     if (type === "close") this.readyState = CLOSED;
-    for (const listener of this.#listeners.get(type) ?? []) listener({ data: undefined });
+    const event = type === "close" ? (close ?? { code: 1000, reason: "" }) : { data: undefined };
+    for (const listener of this.#listeners.get(type) ?? []) (listener as (event: unknown) => void)(event);
   }
 }
 
@@ -82,7 +82,7 @@ describe("SocketTransport credentials", () => {
 
   it("passes any token through unchanged", () => {
     fc.assert(
-      fc.property(fc.string({ maxLength: 40 }), (token) => {
+      fc.property(fc.string({ minLength: 1, maxLength: 40 }), (token) => {
         const { transport, sockets } = build(token);
         void transport.connect();
         const offered = sockets[0]?.protocols[1] ?? "";
@@ -92,6 +92,12 @@ describe("SocketTransport credentials", () => {
       }),
       { numRuns: 200 },
     );
+  });
+
+  it("refuses the empty token rather than offering it", async () => {
+    const { transport, sockets } = build("");
+    await expect(transport.connect()).rejects.toThrow(MissingCredentialError);
+    expect(sockets).toHaveLength(0);
   });
 
   it("dials the configured url", () => {
@@ -113,16 +119,21 @@ describe("SocketTransport credentials", () => {
       },
     });
 
-    // A worker dials before any page has sent a credential, so the first
-    // upgrade carries nothing.
+    // A worker holds no credential until a page sends one. Dialling anyway
+    // spends a rejected upgrade at the relay, so no socket is opened at all.
+    await expect(transport.connect()).rejects.toThrow(MissingCredentialError);
+    expect(sockets).toHaveLength(0);
+
+    // The page sends one, and the dial must carry it.
+    token = "first-token";
     const first = transport.connect();
     sockets[0]?.fire("open");
     await first;
-    expect(sockets[0]?.protocols[1]).toBe(TOKEN_PROTOCOL_PREFIX);
+    expect(sockets[0]?.protocols[1]).toBe(`${TOKEN_PROTOCOL_PREFIX}first-token`);
 
-    // The page sends one, and the reconnect must carry it.
+    // A rotation reaches the next socket rather than the one held at dial.
     token = "rotated-token";
-    sockets[0]?.fire("close");
+    sockets[0]?.fire("close", { code: 1000, reason: "" });
     const second = transport.connect();
     sockets[1]?.fire("open");
     await second;

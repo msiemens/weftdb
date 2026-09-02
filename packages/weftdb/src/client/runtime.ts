@@ -27,6 +27,7 @@ import type {
 } from "../core/client/index.ts";
 import { MutationError } from "./api.ts";
 import { isRevisionConflict, type AtomicStore, type DomainTransaction } from "./persistence/index.ts";
+import { reportWeftFailure } from "./log.ts";
 import type { ConnectionSupervisor, MessageTransport } from "../shared/transport.ts";
 import type { CompiledQuery } from "./query/index.ts";
 import type {
@@ -1167,6 +1168,9 @@ export class ClientRuntime<DomainTx = unknown> {
 
   /** Stop, and drop the in-memory state that can no longer be trusted. */
   private fault(reason: Error): void {
+    // A faulted runtime stops answering without telling anyone; nothing else
+    // in the client surfaces this.
+    reportWeftFailure("fault", `runtime stopped: ${reason.name}: ${reason.message}`, reason);
     this.faultReason = reason;
     this.halt();
     this.current = null;

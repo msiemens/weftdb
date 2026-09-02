@@ -18,6 +18,7 @@ import type {
   SlotState,
 } from "../core/client/index.ts";
 import { authoringPaused, currentAttempt, transmissionPaused } from "../core/client/index.ts";
+import { reportWeftDebug } from "./log.ts";
 import { isRecoverable, recoverSafe } from "../core/client/migration.ts";
 import type {
   AttemptHash,
@@ -280,14 +281,19 @@ export function tapTransport(
   nowMs: () => number,
   schema?: SchemaDescriptor,
 ): MessageTransport {
+  const record = (direction: DebugWireDirection, envelope: ClientEnvelope | RelayEnvelope): void => {
+    const event = summarizeEnvelope(direction, envelope, nowMs(), schema);
+    log.append(event);
+    reportWeftDebug("wire", `${direction} ${event.envelopeKind}/${event.bodyKind}`, event.summary);
+  };
   const tapped: MessageTransport = {
     send: async (envelope) => {
-      log.append(summarizeEnvelope("out", envelope, nowMs(), schema));
+      record("out", envelope);
       await inner.send(envelope);
     },
     subscribe: (listener) =>
       inner.subscribe((envelope) => {
-        log.append(summarizeEnvelope("in", envelope, nowMs(), schema));
+        record("in", envelope);
         listener(envelope);
       }),
   };

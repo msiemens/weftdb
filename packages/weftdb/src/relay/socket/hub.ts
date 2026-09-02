@@ -149,7 +149,10 @@ export class RelaySocketHub {
         status: 401,
         detail: describeError(error),
       });
-      return refuse(socket, "401 Unauthorized");
+      // A browser never sees the status of a refused upgrade: the socket
+      // reports 1006 with no reason. Completing the handshake and closing
+      // with 1008 is the only way the reason reaches the client.
+      return refuseAfterUpgrade(socket, key, describeError(error));
     }
 
     socket.write(
@@ -442,6 +445,26 @@ function accept(key: string): string {
 function refuse(socket: Duplex, status: string): boolean {
   socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
   socket.destroy();
+  return false;
+}
+
+/** A close reason is at most 123 bytes on the wire. */
+const MAX_CLOSE_REASON_BYTES = 123;
+
+function refuseAfterUpgrade(socket: Duplex, key: string, detail: string): boolean {
+  socket.write(
+    [
+      "HTTP/1.1 101 Switching Protocols",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${accept(key)}`,
+      `Sec-WebSocket-Protocol: ${SOCKET_PROTOCOL}`,
+      "\r\n",
+    ].join("\r\n"),
+  );
+  const reason = `unauthorized: ${detail}`.slice(0, MAX_CLOSE_REASON_BYTES);
+  socket.write(encodeClose(POLICY_VIOLATION, reason));
+  socket.end();
   return false;
 }
 
