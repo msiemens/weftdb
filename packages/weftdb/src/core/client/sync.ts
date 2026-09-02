@@ -604,10 +604,22 @@ export function planNextRequest(
   // otherwise go deaf to peer writes. §5.22's notification shortens the
   // wait; it cannot replace it (best-effort, `http` has no channel, a
   // same-session reconnect refreshes nothing).
+  // §5.6: the cycle reaches PUSH through PULL, so a slot that became
+  // transmittable after the last push is held by `atPushPhase` alone. §4.9
+  // repair leaves one and clears the `retryable` state clause 1 reads, so
+  // without this the repaired attempt waits out clause 3's interval.
+  const pushHeldByPhase =
+    !transmissionPaused(ephemeral) &&
+    free("push") &&
+    fence !== null &&
+    !migrationWarranted(durable) &&
+    earliestTransmittableSlot(durable) !== null;
+
   const head = ephemeral.knownRelayHead;
   const since = ephemeral.lastPullAtMs;
   const due =
     pullWouldSettleWork(durable) ||
+    pushHeldByPhase ||
     head === null ||
     durable.lastRelaySeq < head ||
     since === null ||
