@@ -15,18 +15,11 @@ export type {
   LocalRow,
   MaterializedRow,
   QueryDelta,
-  QueryKey,
   QuerySnapshot,
   ReactiveSqlQuery,
   RowSelect,
 } from "./subscriptions.ts";
-export {
-  queryKey,
-  reactiveSqlQuery,
-  RowIdentityCache,
-  SubscriptionEngine,
-  executorRowSelect,
-} from "./subscriptions.ts";
+export { reactiveSqlQuery, RowIdentityCache, SubscriptionEngine, executorRowSelect } from "./subscriptions.ts";
 
 export type { RowUidQuery } from "./kysely.ts";
 export { LIVENESS_STATE_COLUMN, compileOnlyKysely } from "./kysely.ts";

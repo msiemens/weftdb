@@ -1,6 +1,5 @@
 /**
- * Turns a compiled SQL query or schema-checked `QueryKey` into a live,
- * incrementally diffed snapshot.
+ * Turns a compiled SQL query into a live, incrementally diffed snapshot.
  *
  * Identity is `rowUid` (§2.6). The domain `id` field has no protocol-level
  * uniqueness, so two live rows may share one. Liveness is §7.11 visible
@@ -9,8 +8,6 @@
  */
 import type { FieldName, LivenessState, RowUid, TableName } from "../../core/protocol/index.ts";
 import type { AsyncSqlExecutor, SqlStatement, SqlValue } from "../../shared/sql/executor.ts";
-import { wireText } from "../../shared/codec/json-value.ts";
-import type { SchemaDefinition } from "../../codegen/dsl.ts";
 import { queryCacheKey, type CompiledQuery, type QueryBuilderLike } from "./compiled.ts";
 import { LIVENESS_STATE_COLUMN } from "./kysely.ts";
 
@@ -39,46 +36,6 @@ export interface LocalRow {
 export interface MaterializedRow {
   readonly rowUid: RowUid;
   readonly fields: ReadonlyMap<FieldName, unknown>;
-}
-
-export interface QueryKey {
-  readonly tableName: TableName;
-  readonly fields: readonly FieldName[];
-  readonly orderBy?: FieldName;
-}
-
-/** Concrete keys, excluding index-signature `string`/`number`. */
-type DeclaredKeys<T> = keyof {
-  [Key in keyof T as string extends Key ? never : number extends Key ? never : Key]: T[Key];
-};
-
-type CollectionName<Schema extends SchemaDefinition> = DeclaredKeys<Schema["collections"]> & string;
-
-type FieldOf<Schema extends SchemaDefinition, Table extends CollectionName<Schema>> = DeclaredKeys<
-  Schema["collections"][Table]["fields"]
-> &
-  string;
-
-/** Schema-checked `QueryKey` for a collection and its fields. */
-export function queryKey<const Schema extends SchemaDefinition, const Table extends CollectionName<Schema>>(
-  schema: Schema,
-  table: Table,
-  options: {
-    readonly fields?: readonly FieldOf<Schema, Table>[];
-    readonly orderBy?: FieldOf<Schema, Table>;
-  } = {},
-): QueryKey {
-  const collection = schema.collections[table];
-  if (collection === undefined) throw new Error(`no such collection: ${table}`);
-  const fields = options.fields ?? (Object.keys(collection.fields) as FieldOf<Schema, Table>[]);
-  for (const field of fields) {
-    if (!(field in collection.fields)) throw new Error(`no such field: ${table}.${field}`);
-  }
-  return {
-    tableName: table as unknown as TableName,
-    fields: fields.map((field) => field as unknown as FieldName),
-    ...(options.orderBy === undefined ? {} : { orderBy: options.orderBy as unknown as FieldName }),
-  };
 }
 
 /** Compiled SQL prepared for reactive execution. */
@@ -157,20 +114,6 @@ export class SubscriptionEngine {
   #generation = 0;
   #queued = false;
 
-  getSnapshot(key: QueryKey, rows: Iterable<LocalRow>): QuerySnapshot {
-    const cacheKey = queryKeyToString(key);
-    const nextRows = [...rows]
-      .filter((row) => rowMatches(row, key))
-      .sort((left, right) => compareRows(left, right, key))
-      .map((row) => this.#rowCache.materialize(row));
-    const cached = this.#snapshots.get(cacheKey);
-    // Same row identities → reuse the snapshot so consumers see no change.
-    if (cached !== undefined && sameRows(cached.rows, nextRows)) return cached;
-    const snapshot = Object.freeze({ rows: nextRows, delta: computeDelta(cached?.rows ?? [], nextRows) });
-    this.#snapshots.set(cacheKey, snapshot);
-    return snapshot;
-  }
-
   /** Evaluates and caches a reactive SQL snapshot. */
   getSqlSnapshot(query: ReactiveSqlQuery, select: RowSelect, rows: ReadonlyMap<string, LocalRow>): QuerySnapshot {
     const cacheKey = `sql\0${query.cacheKey}`;
@@ -190,10 +133,6 @@ export class SubscriptionEngine {
     const snapshot = Object.freeze({ rows: nextRows, delta: computeDelta(cached?.rows ?? [], nextRows) });
     this.#snapshots.set(cacheKey, snapshot);
     return snapshot;
-  }
-
-  subscribe(key: QueryKey, listener: QueryListener): () => void {
-    return this.#subscribeTo(queryKeyToString(key), listener);
   }
 
   subscribeSql(query: ReactiveSqlQuery, listener: QueryListener): () => void {
@@ -259,12 +198,6 @@ function sameRows(left: readonly MaterializedRow[], right: readonly Materialized
   return left.length === right.length && left.every((row, index) => row === right[index]);
 }
 
-function rowMatches(row: LocalRow, key: QueryKey): boolean {
-  // Live and in this table. Field presence is not required: §2.10 absence is
-  // a real state, and requiring every named field would drop ordinary rows.
-  return isLive(row) && row.tableName === key.tableName;
-}
-
 /**
  * §7.11 visible liveness. Reflects an unsettled local delete/restore
  * optimistically, including before the shadow has the authoritative
@@ -275,31 +208,6 @@ function isLive(row: LocalRow): boolean {
 }
 
 /** Deterministic string order. */
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
-/**
- * Ties break on `rowUid`. The domain `id` field has no uniqueness
- * guarantee, so two live rows may share one.
- */
-function compareRows(left: LocalRow, right: LocalRow, key: QueryKey): number {
-  if (key.orderBy === undefined) return compareStrings(left.rowUid, right.rowUid);
-  const leftValue = left.fields.get(key.orderBy);
-  const rightValue = right.fields.get(key.orderBy);
-  return (
-    compareStrings(wireText(toWireValue(leftValue)), wireText(toWireValue(rightValue))) ||
-    compareStrings(left.rowUid, right.rowUid)
-  );
-}
-
-/** `wireText` accepts `WireValue`; absent or non-wire fields sort as empty. */
-function toWireValue(value: unknown): string | number | boolean | null {
-  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null
-    ? value
-    : "";
-}
-
 function computeDelta(previous: readonly MaterializedRow[], next: readonly MaterializedRow[]): QueryDelta {
   // Delta from row-object identity, not deep equality.
   const previousByUid = new Map(previous.map((row) => [row.rowUid, row]));
@@ -316,12 +224,4 @@ function computeDelta(previous: readonly MaterializedRow[], next: readonly Mater
     removed: previous.filter((row) => !nextUids.has(row.rowUid)).map((row) => row.rowUid),
     changed,
   };
-}
-
-function queryKeyToString(key: QueryKey): string {
-  return JSON.stringify({
-    tableName: key.tableName,
-    fields: [...key.fields].sort(),
-    orderBy: key.orderBy ?? null,
-  });
 }

@@ -51,6 +51,9 @@ export function createRequestListener(
   };
 }
 
+export type { Logger } from "../log.ts";
+export { RelaySocketHub } from "../socket/hub.ts";
+
 /** Matches `relay/socket/frames.ts` `MAX_PAYLOAD_BYTES`. */
 export const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
