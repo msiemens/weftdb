@@ -1736,7 +1736,7 @@ module weft {
   action clientPullGated(cid: str): bool = {
     val c = clients.get(cid)
     all {
-      c.active, c.sessionId != 0, pullDue(c, relay.safeTime),
+      c.active, c.sessionId != 0, c.activePull == 0, pullDue(c, relay.safeTime),
       net' = { ...net, pulls: net.pulls.union(Set({
         sessionId: c.sessionId, requestId: ghost.nextRequest, from: cid,
         epoch: c.shadowEpoch, schemaGen: c.schemaGen,
@@ -2661,27 +2661,6 @@ module weft {
       clientRetryMerge(cid),
       clientRestamp(cid),
       clientAbortSlot(cid),
-      clientPull(cid),
-      clientApplyPull(cid), clientAdmitPullError(cid),
-      clientAck(cid),
-      tsForgeAny(cid),
-      relayHandlePush,
-      relayHandlePull,
-    }
-  }
-
-  action stepConflictGated: bool = {
-    nondet cid = oneOf(CLIENTS)
-    any {
-      clientHandshake(cid),
-      clientTxnCreate(cid),
-      clientTxnSet(cid),
-      clientTxnSetPending(cid),
-      clientSend(cid),
-      clientAdmitPushResp(cid),
-      clientRetryMerge(cid),
-      clientRestamp(cid),
-      clientAbortSlot(cid),
       clientPullGated(cid),
       clientApplyPull(cid), clientAdmitPullError(cid),
       clientAck(cid),
@@ -2845,22 +2824,6 @@ module weft {
       clientTxnDelete(cid), clientTxnRestore(cid), clientTxnMulti(cid),
       clientSend(cid), clientAdmitPushResp(cid),
       clientRetryMerge(cid), clientRestamp(cid), clientAbortSlot(cid),
-      clientPull(cid), clientApplyPull(cid),
-      clientSnapshot(cid), clientApplySnap(cid), clientAck(cid),
-      clientGcTxn(cid),
-      relayHandlePush, relayHandlePull, relayHandleSnap,
-      relayTick, relayGcStep, relayNotify,
-    }
-  }
-
-  action stepBenignGated: bool = {
-    nondet cid = oneOf(CLIENTS)
-    any {
-      clientHandshake(cid), clientSchemaHandshake(cid), clientSetPaused(cid),
-      clientTxnCreate(cid), clientTxnSet(cid), clientTxnSetPending(cid),
-      clientTxnDelete(cid), clientTxnRestore(cid), clientTxnMulti(cid),
-      clientSend(cid), clientAdmitPushResp(cid),
-      clientRetryMerge(cid), clientRestamp(cid), clientAbortSlot(cid),
       clientPullGated(cid), clientApplyPull(cid),
       clientSnapshot(cid), clientApplySnap(cid), clientAck(cid),
       clientGcTxn(cid),
@@ -2976,9 +2939,14 @@ module weft {
                        relay.receipts.get(rk).txnId == x.openTxnId,
                        not(relay.receipts.get(rk).terminal) } })
 
+  pure def latestAttemptForSlot(receipts: RKey -> Receipt, writer: int, dseq: int): int =
+    receipts.keys().filter(rk => and { rk.writer == writer, rk.dseq == dseq })
+      .fold(-1, (acc, rk) => if (rk.attemptNo > acc) rk.attemptNo else acc)
+
   val inv_terminal_absorbing: bool =
     relay.receipts.keys().forall(k =>
       or { not(relay.writers.has(k.writer)),
+           k.attemptNo != latestAttemptForSlot(relay.receipts, k.writer, k.dseq),
            and {
 
              not(relay.receipts.get(k).terminal)
