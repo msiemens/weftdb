@@ -94,6 +94,51 @@ export default tseslint.config(
     },
   },
 
+  // `ClientDurableState.observedHlcFloor` and `.lastEmittedHlc` are readable only through
+  // `emissionFloor()`, `emitHlcRun()`, and `emitCorrectedHlc()` in `core/client/hlc.ts`. A caller that
+  // reads either field directly to decide what HLC is safe to emit can silently drop the other
+  // field's contribution to that decision.
+  {
+    files: ["**/*.{ts,tsx}"],
+    ignores: [
+      "packages/weftdb/src/core/client/hlc.ts",
+      "packages/weftdb/src/core/client/shadow.ts",
+      "packages/weftdb/src/core/client/retry.ts",
+      "packages/weftdb/src/core/client/retry.test.ts",
+      "packages/weftdb/src/core/client/migration.test.ts",
+      "packages/weftdb/src/client/debug.ts",
+      "tests/world/world.history.ts",
+    ],
+    rules: {
+      "no-restricted-properties": [
+        "error",
+        {
+          property: "observedHlcFloor",
+          message:
+            "Read emissionFloor()/emitHlcRun()/emitCorrectedHlc() from core/client/hlc.ts instead of this field.",
+        },
+        {
+          property: "lastEmittedHlc",
+          message:
+            "Read emissionFloor()/emitHlcRun()/emitCorrectedHlc() from core/client/hlc.ts instead of this field.",
+        },
+      ],
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: 'ObjectPattern > Property[key.name="observedHlcFloor"]',
+          message:
+            "Read emissionFloor()/emitHlcRun()/emitCorrectedHlc() from core/client/hlc.ts instead of this field.",
+        },
+        {
+          selector: 'ObjectPattern > Property[key.name="lastEmittedHlc"]',
+          message:
+            "Read emissionFloor()/emitHlcRun()/emitCorrectedHlc() from core/client/hlc.ts instead of this field.",
+        },
+      ],
+    },
+  },
+
   // The demos are the only React surface in the workspace.
   {
     files: ["demos/**/*.{ts,tsx}"],
