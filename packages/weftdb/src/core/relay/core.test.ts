@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { digestCanonicalBytes } from "../../shared/codec/digest.ts";
 import { parseRowUid } from "../../shared/codec/row-uid.ts";
+import { WEFT_PROTOCOL_VERSION } from "../protocol/index.ts";
 import type {
   CreatorRowSeq,
   Epoch,
@@ -64,7 +65,15 @@ function validCreateOp(): MutationOp {
 describe("evalAttempt against a structurally invalid op", () => {
   it("rejects with malformed_op instead of throwing when a required field has the wrong type", () => {
     const badOp = { kind: "set", table: 123, rowUid: null } as unknown as MutationOp;
-    const staged = evalAttempt(emptyState(), scopeState(), [badOp], WRITER, 0 as CreatorRowSeq, CONFIG);
+    const staged = evalAttempt(
+      emptyState(),
+      scopeState(),
+      [badOp],
+      WRITER,
+      0 as CreatorRowSeq,
+      CONFIG,
+      WEFT_PROTOCOL_VERSION,
+    );
     expect(staged.failure).toEqual({
       kind: "rejected",
       disposition: "malformed_op",
@@ -82,19 +91,77 @@ describe("evalAttempt against a structurally invalid op", () => {
       WRITER,
       0 as CreatorRowSeq,
       CONFIG,
+      WEFT_PROTOCOL_VERSION,
     );
     expect(staged.failure).toMatchObject({ kind: "rejected", disposition: "malformed_op", failedOpIndex: 1 });
   });
 
   it("rejects an unrecognized op kind the same way", () => {
     const badOp = { kind: "wipe", table: TABLE, rowUid: ROW_UID } as unknown as MutationOp;
-    const staged = evalAttempt(emptyState(), scopeState(), [badOp], WRITER, 0 as CreatorRowSeq, CONFIG);
+    const staged = evalAttempt(
+      emptyState(),
+      scopeState(),
+      [badOp],
+      WRITER,
+      0 as CreatorRowSeq,
+      CONFIG,
+      WEFT_PROTOCOL_VERSION,
+    );
     expect(staged.failure).toMatchObject({ kind: "rejected", disposition: "malformed_op", failedOpIndex: 0 });
   });
 
   it("still applies a well-formed attempt normally", () => {
-    const staged = evalAttempt(emptyState(), scopeState(), [validCreateOp()], WRITER, 0 as CreatorRowSeq, CONFIG);
+    const staged = evalAttempt(
+      emptyState(),
+      scopeState(),
+      [validCreateOp()],
+      WRITER,
+      0 as CreatorRowSeq,
+      CONFIG,
+      WEFT_PROTOCOL_VERSION,
+    );
     expect(staged.failure).toBeNull();
     expect(staged.dispositions).toEqual([{ kind: "applied", opIndex: 0 }]);
+  });
+});
+
+describe("evalAttempt against an unsupported protocol version", () => {
+  it("rejects with protocol_version_mismatch instead of evaluating ops", () => {
+    const mismatched = (WEFT_PROTOCOL_VERSION + 1) as typeof WEFT_PROTOCOL_VERSION;
+    const staged = evalAttempt(
+      emptyState(),
+      scopeState(),
+      [validCreateOp()],
+      WRITER,
+      0 as CreatorRowSeq,
+      CONFIG,
+      mismatched,
+    );
+    expect(staged.failure).toEqual({
+      kind: "rejected",
+      disposition: "protocol_version_mismatch",
+      failedOpIndex: null,
+      detail: "unsupported_protocol_version",
+    });
+  });
+
+  it("takes priority over a malformed op in the same attempt", () => {
+    const badOp = { kind: "wipe", table: TABLE, rowUid: ROW_UID } as unknown as MutationOp;
+    const mismatched = (WEFT_PROTOCOL_VERSION + 1) as typeof WEFT_PROTOCOL_VERSION;
+    const staged = evalAttempt(emptyState(), scopeState(), [badOp], WRITER, 0 as CreatorRowSeq, CONFIG, mismatched);
+    expect(staged.failure).toMatchObject({ disposition: "protocol_version_mismatch" });
+  });
+
+  it("still applies a well-formed attempt when the version matches", () => {
+    const staged = evalAttempt(
+      emptyState(),
+      scopeState(),
+      [validCreateOp()],
+      WRITER,
+      0 as CreatorRowSeq,
+      CONFIG,
+      WEFT_PROTOCOL_VERSION,
+    );
+    expect(staged.failure).toBeNull();
   });
 });

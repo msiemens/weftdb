@@ -211,7 +211,9 @@ type TerminalRejectCode =
    * chained attempt is the last permitted evaluation and a would-be-retryable
    * result becomes this terminal rejection (§3.10).
    */
-  | "protocol_retry_cap_exceeded";
+  | "protocol_retry_cap_exceeded"
+  /** SPEC §3.22. The semantic attempt names a `protocol_version` this relay build does not support. */
+  | "protocol_version_mismatch";
 
 interface CommittedOutcome {
   readonly kind: "committed";

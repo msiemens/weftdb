@@ -168,7 +168,15 @@ export function relayPushWith(
   const st0 =
     body.kind === "abort"
       ? abortStaged(state, committingWriterPostAck.maxCreatedRowSeq, body.reason)
-      : evalAttempt(state, scope0, body.ops, writerId, committingWriterPostAck.maxCreatedRowSeq, config);
+      : evalAttempt(
+          state,
+          scope0,
+          body.ops,
+          writerId,
+          committingWriterPostAck.maxCreatedRowSeq,
+          config,
+          body.protocolVersion,
+        );
 
   // §3.11 structural ceiling. The slot already holds `rcap` retryable
   // receipts, so this evaluation is the last permitted: a would-be-retryable

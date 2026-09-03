@@ -1512,6 +1512,7 @@ Every other stored attempt outcome is terminal. The permanent rejections are the
 hlc_reuse                    (§2.8, §4.6, §4.11)
 protocol_retry_cap_exceeded  (§3.11)
 malformed_op                 (§3.21)
+protocol_version_mismatch    (§3.22)
 
 universal protocol-rule rejections such as the
 creator-UID rejections of §2.6 and a `set` against
@@ -1939,6 +1940,20 @@ outcome.failed_op_index = index of the first structurally invalid op
 `malformed_op` is therefore a permanent rejection (§3.10): one terminal receipt is stored, `processed_txn_seq` advances, the open-slot binding clears, and no domain field or row register changes. An exact retransmission of the same attempt hash returns the stored receipt rather than re-validating (§3.8); a corrected attempt is a new semantic body under the slot's next `attempt_no`.
 
 `malformed_op` is a wire-shape judgment only. A `table`/`field` name the application schema does not define, or a value the application schema would reject, is not malformed to a relay that does not know the schema (§1.2): a client that intentionally sends such content is the malicious-client case of §1.3, outside the convergence theorem, and is not what this rejection is for.
+
+### 3.22 Unsupported protocol version
+
+The semantic attempt header carries `protocol_version` (§2.4), fixed into the attempt's identity before transmission and hashed with the rest of the body. A `mutation` attempt naming a `protocol_version` other than the one this relay build implements is rejected before any op is read, at the same point as `malformed_op`:
+
+```text
+outcome.disposition     = protocol_version_mismatch
+outcome.failed_op_index = null
+
+```
+
+`protocol_version_mismatch` is a permanent rejection (§3.10): one terminal receipt is stored, `processed_txn_seq` advances, the open-slot binding clears, and no domain field or row register changes. Unlike `epoch_changed` or `schema_generation_changed`, no later handshake on the same build can repair it: `protocol_version` is fixed by the client's compiled wire format, not by relay-side state the client can re-read. A corrected attempt requires the client to run a build that implements a `protocol_version` this relay accepts.
+
+An `abort` attempt is not subject to this check. It carries no `ops` for the relay to misinterpret, so a mismatched `protocol_version` on an abort is harmless: it only closes the writer's own slot.
 
 ---
 

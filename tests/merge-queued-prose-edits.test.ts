@@ -209,7 +209,15 @@ function push(chain: Chain, id: string): AttemptReceipt["outcome"] | null {
   const txn = chain.durable.pendingTransactions[id];
   const body = currentAttempt(txn)?.semanticBody;
   if (body === undefined || body.kind !== "mutation") throw new Error("no mutation body");
-  const staged = evalAttempt(chain.relay, SCOPE, body.ops, txn.writerId, 0 as CreatorRowSeq, RELAY_CONFIG);
+  const staged = evalAttempt(
+    chain.relay,
+    SCOPE,
+    body.ops,
+    txn.writerId,
+    0 as CreatorRowSeq,
+    RELAY_CONFIG,
+    body.protocolVersion,
+  );
   if (staged.failure === null) {
     chain.relay = { ...chain.relay, fields: staged.fields, rows: staged.rows };
     return null;

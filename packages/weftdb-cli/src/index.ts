@@ -29,6 +29,7 @@ import { decodeSnapshotLine, encodeFieldLine, encodeRowLine } from "./snapshot-l
 const LOCK_FILE = "weft.lock.json";
 const MERGE_MODES = ["lww", "diff3", "immutable"] as const;
 const FIELD_TYPES = ["string", "number", "boolean", "json", "date", "enum"] as const;
+const COLLECTION_KINDS = ["collection", "eventLog"] as const;
 
 const USAGE = `usage: weft <command> [options]
 
@@ -206,7 +207,7 @@ function formatIssues(issues: readonly SchemaEvolutionIssue[]): string {
 function relationshipWarnings(schema: SchemaDefinition): readonly string[] {
   const warnings: string[] = [];
   for (const [name, collection] of Object.entries(schema.collections)) {
-    for (const [relationshipName, relationship] of Object.entries(collection.relationships ?? {})) {
+    for (const [relationshipName, relationship] of Object.entries(collection.relationships)) {
       const path = `${name}.${relationshipName}`;
       const target = schema.collections[relationship.table];
       if (target === undefined) {
@@ -255,8 +256,11 @@ function isSchemaLike(value: unknown): boolean {
 
 /**
  * Structural checks a `.json` schema never got from the DSL: field types,
- * merge modes, enum values, `jsonType`, and the reserved `_weft_` prefix.
- * No base fields are required; a collection may declare only what it uses.
+ * merge modes, enum values, `jsonType`, the reserved `_weft_` prefix, the
+ * `kind` discriminant, and relationship shape. No base fields are required;
+ * a collection may declare only what it uses. `relationshipWarnings` checks
+ * relationship resolvability (a joined table or field that does not exist)
+ * separately, as `doctor` warnings.
  */
 export function validateSchema(value: unknown): LoadedSchema {
   const errors: string[] = [];
@@ -272,6 +276,9 @@ export function validateSchema(value: unknown): LoadedSchema {
       errors.push(`${name} must be a collection object`);
       continue;
     }
+    if (!COLLECTION_KINDS.includes(collection["kind"] as (typeof COLLECTION_KINDS)[number])) {
+      errors.push(`${name}.kind must be one of ${COLLECTION_KINDS.join(", ")}`);
+    }
     const fields = collection["fields"];
     if (!isRecord(fields)) {
       errors.push(`${name}.fields must be an object`);
@@ -281,8 +288,34 @@ export function validateSchema(value: unknown): LoadedSchema {
     for (const [fieldName, field] of Object.entries(fields)) {
       errors.push(...fieldErrors(`${name}.${fieldName}`, fieldName, field));
     }
+    const relationships = collection["relationships"];
+    if (!isRecord(relationships)) {
+      errors.push(`${name}.relationships must be an object`);
+      continue;
+    }
+    for (const [relationshipName, relationship] of Object.entries(relationships)) {
+      errors.push(...relationshipErrors(`${name}.${relationshipName}`, relationship));
+    }
   }
   return errors.length === 0 ? { ok: true, schema: value as unknown as SchemaDefinition } : { ok: false, errors };
+}
+
+function relationshipErrors(path: string, relationship: unknown): readonly string[] {
+  if (!isRecord(relationship)) return [`${path} must be a relationship object`];
+  const errors: string[] = [];
+  if (typeof relationship["table"] !== "string" || relationship["table"].length === 0) {
+    errors.push(`${path}.table must be a non-empty string`);
+  }
+  if (typeof relationship["localField"] !== "string" || relationship["localField"].length === 0) {
+    errors.push(`${path}.localField must be a non-empty string`);
+  }
+  if (typeof relationship["foreignField"] !== "string" || relationship["foreignField"].length === 0) {
+    errors.push(`${path}.foreignField must be a non-empty string`);
+  }
+  if (typeof relationship["many"] !== "boolean") {
+    errors.push(`${path}.many must be a boolean`);
+  }
+  return errors;
 }
 
 function fieldErrors(path: string, fieldName: string, field: unknown): readonly string[] {

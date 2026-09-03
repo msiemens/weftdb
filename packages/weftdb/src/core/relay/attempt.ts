@@ -1,4 +1,4 @@
-import { hlcEq, hlcGt, hlcLt, isMutationOp } from "../protocol/index.ts";
+import { hlcEq, hlcGt, hlcLt, isMutationOp, WEFT_PROTOCOL_VERSION } from "../protocol/index.ts";
 import { bytesEqual } from "../shared/index.ts";
 
 import type {
@@ -291,9 +291,15 @@ export function evalAttempt(
   writerId: WriterId,
   maxCreatedRowSeq: CreatorRowSeq,
   config: RelayConfig,
+  protocolVersion: typeof WEFT_PROTOCOL_VERSION,
 ): StagedState {
   const st0 = initStagedState(state, maxCreatedRowSeq);
   const relaySeq = asRelaySeq(scope.relaySeq + 1);
+
+  // §3.22: an unsupported protocol version is rejected before any op content is read.
+  if (protocolVersion !== WEFT_PROTOCOL_VERSION) {
+    return reject(st0, "protocol_version_mismatch", null, "unsupported_protocol_version");
+  }
 
   // §3.21: a structurally invalid op is rejected before any op content is read.
   const malformedIndex = ops.findIndex((op) => !isMutationOp(op));

@@ -119,11 +119,38 @@ describe("diff3 conflict encoding", () => {
     expect(diff3("a\nb\nc", "A\nb\nc", "a\nb\nC")).toEqual({ value: "A\nb\nC", conflicted: false });
   });
 
-  it("falls back to a whole-value conflict when the line counts differ", () => {
-    // Unequal line counts have no line-level correspondence; the whole value conflicts.
+  it("keeps a line unchanged by both sides outside the conflict when line counts differ", () => {
+    // "a" is untouched by either edit, so it anchors the merge instead of
+    // being swept into the conflict along with the rest of the value.
     const result = diff3("a\nb", "a\nb\nc", "a\nB");
     expect(result.conflicted).toBe(true);
-    expect(result.value).toBe("<<<<<<< WEFT_LOCAL\na\nb\nc\n=======\na\nB\n>>>>>>> WEFT_REMOTE");
+    expect(result.value).toBe("a\n<<<<<<< WEFT_LOCAL\nb\nc\n=======\nB\n>>>>>>> WEFT_REMOTE");
+  });
+
+  it("merges a disjoint line-count-changing edit with no conflict", () => {
+    // local only appends a line; remote only edits an unrelated line. Neither
+    // touches what the other changed, so nothing conflicts.
+    const result = diff3("a\nb\nc", "a\nb\nc\nd", "a\nB\nc");
+    expect(result).toEqual({ value: "a\nB\nc\nd", conflicted: false });
+  });
+
+  it("gives two independent conflicting edits their own conflict markers", () => {
+    // local edits line 2 and inserts a line near the end; remote edits line 2
+    // differently and independently edits line 4. Each conflict stays scoped
+    // to its own region instead of collapsing into one block for the value.
+    const base = "a\nb\nc\nd\ne";
+    const local = "a\nLOCAL_B\nc\nd\nlocal-extra\ne";
+    const remote = "a\nREMOTE_B\nc\nREMOTE_D\ne";
+    const result = diff3(base, local, remote);
+    expect(result.conflicted).toBe(true);
+    expect(result.value).toBe(
+      "a\n" +
+        "<<<<<<< WEFT_LOCAL\nLOCAL_B\n=======\nREMOTE_B\n>>>>>>> WEFT_REMOTE\n" +
+        "c\n" +
+        "<<<<<<< WEFT_LOCAL\nd\nlocal-extra\n=======\nREMOTE_D\n>>>>>>> WEFT_REMOTE\n" +
+        "e",
+    );
+    expect(result.value.split("<<<<<<< WEFT_LOCAL").length - 1).toBe(2);
   });
 
   it("does not report a conflict for text that merely resembles a marker", () => {
