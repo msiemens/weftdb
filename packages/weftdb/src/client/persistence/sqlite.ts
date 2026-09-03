@@ -26,7 +26,12 @@
 
 import type { AsyncSqlExecutor, AsyncSqlTransaction, SqlRow, SqlValue } from "../../shared/sql/executor.ts";
 import { splitSql } from "../../shared/sql/ddl.ts";
-import { generateClientAddMissingColumnDdl, generateClientDdl, quoteIdent } from "../../codegen/index.ts";
+import {
+  generateClientAddMissingColumnDdl,
+  generateClientDdl,
+  generateClientIndexDdl,
+  quoteIdent,
+} from "../../codegen/index.ts";
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
 import { isRevisionConflict, RevisionConflictError, type AtomicStore, type DomainTransaction } from "./index.ts";
 import type {
@@ -119,9 +124,13 @@ async function tableColumns(tx: AsyncSqlTransaction, tableName: string): Promise
 }
 
 /**
- * Idempotent DDL: framework tables, generated domain tables, then additive
- * columns via `PRAGMA table_info`. One transaction so a caller never sees a
- * partially migrated schema.
+ * Idempotent DDL: framework tables, generated domain tables, additive
+ * columns via `PRAGMA table_info`, then indexes. Indexes run last and
+ * unconditionally: an `index: true` field added to an existing table gets
+ * its column from the ADD COLUMN phase before `generateClientIndexDdl`
+ * indexes it, and a fresh table already has the column from
+ * `generateClientDdl`. One transaction so a caller never sees a partially
+ * migrated schema.
  */
 export async function installClientSchema(executor: AsyncSqlExecutor, schema: SchemaDefinition): Promise<void> {
   await executor.transaction(async (tx) => {
@@ -149,6 +158,9 @@ export async function installClientSchema(executor: AsyncSqlExecutor, schema: Sc
           parameters: [],
         });
       }
+    }
+    for (const sql of splitSql(generateClientIndexDdl(schema))) {
+      await tx.run({ sql, parameters: [] });
     }
   });
 }

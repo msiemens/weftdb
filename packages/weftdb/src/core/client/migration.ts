@@ -11,7 +11,7 @@
 
 import type { CreatorRowSeq, DeviceTxnSeq, Epoch, Hlc, MutationOp, RowUid, WriterId } from "../protocol/index.ts";
 
-import { emitCorrectedHlc } from "./hlc.ts";
+import { emissionFloor, emitCorrectedHlc } from "./hlc.ts";
 import { ackCandidateFor } from "./sync.ts";
 import {
   lastMutationOps,
@@ -244,7 +244,7 @@ export function recoverAmbiguous(
   if (writerEpoch === null || schemaGeneration === null) return null;
 
   let nextCreatorRowSeq = durable.nextCreatorRowSeq as number;
-  let previous: Hlc | null = durable.observedHlcFloor;
+  let previous: Hlc | null = emissionFloor(durable);
   const rowMap = new Map<string, RowUid>();
 
   const ops: MutationOp[] = intent.ops.map((op) => {

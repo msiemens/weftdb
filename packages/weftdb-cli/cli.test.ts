@@ -12,9 +12,43 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "vitest";
-import { loadSchema, rehydrateSnapshotNdjson, validateSchema } from "weftdb-cli";
+import { encodeSnapshotNdjson, loadSchema, rehydrateSnapshotNdjson, validateSchema } from "weftdb-cli";
 import { generate } from "weftdb/codegen/generate";
 import type { SchemaDefinition } from "weftdb/codegen/dsl";
+import {
+  relayHandshake,
+  relayPush,
+  relaySnapshot,
+  type RelayState,
+  type ScopeState,
+} from "../weftdb/src/core/relay/index.ts";
+import type {
+  AttemptNo,
+  CreatorRowSeq,
+  DeviceTxnSeq,
+  Epoch,
+  HandshakeRequest,
+  InstallationId,
+  PushRequest,
+  RelaySeq,
+  SemanticAttemptBody,
+  SessionId,
+  TombstoneSeq,
+  TxnId,
+  WriterId,
+} from "../weftdb/src/core/protocol/index.ts";
+import {
+  attemptHashOf,
+  canonical,
+  DEFAULT_WORLD_CONFIG,
+  encodeRowUid,
+  INITIAL_SCHEMA_GENERATION,
+  INITIAL_SCHEMA_HASH,
+  INITIAL_SCHEMA_VERSION,
+  LWW_FIELDS,
+  relayConfigFrom,
+  TABLE,
+} from "../../tests/world/world.fixtures.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const CLI = join(ROOT, "packages", "weftdb-cli", "src", "index.ts");
@@ -219,30 +253,24 @@ test("rehydrate materializes snapshot fields into one insert per row", () => {
   const sql = rehydrateSnapshotNdjson(
     [
       JSON.stringify({ type: "header", serverSeq: 1, tombstoneFloorSeq: 0, schemaHash: "hash" }),
-      JSON.stringify({ type: "field", record: { tableName: "tasks", rowId: "task-1", field: "title", value: "it's" } }),
-      JSON.stringify({ type: "field", record: { tableName: "tasks", rowId: "task-1", field: "done", value: null } }),
+      JSON.stringify({ type: "field", table: "tasks", rowUid: "task-1", field: "title", value: "it's" }),
+      JSON.stringify({ type: "field", table: "tasks", rowUid: "task-1", field: "done", value: "false" }),
     ].join("\n"),
   );
 
   assert.deepEqual(statements(sql), [
     `INSERT INTO "tasks" ("_weft_liveness_state", "_weft_row_uid", "done", "title") ` +
-      `VALUES ('live', 'task-1', NULL, 'it''s');`,
+      `VALUES ('live', 'task-1', 'false', 'it''s');`,
   ]);
 });
 
 test("rehydrate keeps a deleted row and says the liveness register buried it", () => {
   const sql = rehydrateSnapshotNdjson(
     [
-      JSON.stringify({ type: "field", record: { tableName: "tasks", rowId: "live-1", field: "title", value: "kept" } }),
-      JSON.stringify({
-        type: "field",
-        record: { tableName: "tasks", rowId: "gone-1", field: "title", value: "buried" },
-      }),
-      JSON.stringify({ type: "row", record: { tableName: "tasks", rowId: "live-1", deletedHlc: null } }),
-      JSON.stringify({
-        type: "row",
-        record: { tableName: "tasks", rowId: "gone-1", deletedHlc: "0000abc0000001device" },
-      }),
+      JSON.stringify({ type: "field", table: "tasks", rowUid: "live-1", field: "title", value: "kept" }),
+      JSON.stringify({ type: "field", table: "tasks", rowUid: "gone-1", field: "title", value: "buried" }),
+      JSON.stringify({ type: "row", table: "tasks", rowUid: "live-1", liveness: "live" }),
+      JSON.stringify({ type: "row", table: "tasks", rowUid: "gone-1", liveness: "deleted" }),
     ].join("\n"),
   );
 
@@ -250,6 +278,167 @@ test("rehydrate keeps a deleted row and says the liveness register buried it", (
     `INSERT INTO "tasks" ("_weft_liveness_state", "_weft_row_uid", "title") VALUES ('live', 'live-1', 'kept');`,
     `INSERT INTO "tasks" ("_weft_liveness_state", "_weft_row_uid", "title") VALUES ('deleted', 'gone-1', 'buried');`,
   ]);
+});
+
+test("export -> rehydrate round-trips a scope built through the normal relay path", () => {
+  const CONFIG = relayConfigFrom(DEFAULT_WORLD_CONFIG);
+  const EPOCH = "E1" as Epoch;
+  const WRITER = "w1" as WriterId;
+  const FIELD = LWW_FIELDS[0];
+  let clockMs = 1_000;
+  const tick = (): number => (clockMs += 1);
+
+  const scope: ScopeState = {
+    scopeId: "roundtrip-scope" as ScopeState["scopeId"],
+    epoch: EPOCH,
+    relaySeq: 0 as RelaySeq,
+    tombstoneFloorSeq: 0 as TombstoneSeq,
+    schemaVersion: INITIAL_SCHEMA_VERSION,
+    schemaHash: INITIAL_SCHEMA_HASH,
+    schemaGeneration: INITIAL_SCHEMA_GENERATION,
+    schemaRegistry: {
+      [String(INITIAL_SCHEMA_VERSION)]: { hash: INITIAL_SCHEMA_HASH, firstGeneration: INITIAL_SCHEMA_GENERATION },
+    },
+    schemaPinned: false,
+    pinnedVersion: null,
+    safeRelayTimeMs: 1_000,
+    gcClockStatus: "ok",
+  };
+  const empty: RelayState = {
+    scopes: { [String(scope.scopeId)]: scope },
+    writers: {},
+    receipts: {},
+    fields: {},
+    rows: {},
+  };
+
+  const handshakeReq: HandshakeRequest = {
+    kind: "handshake",
+    scopeId: scope.scopeId,
+    installationId: "inst-w1" as InstallationId,
+    schemaVersion: scope.schemaVersion,
+    schemaHash: scope.schemaHash,
+    cursorEpoch: null,
+    lastRelaySeq: null,
+    acquireWriterFence: true,
+    writer: {
+      writerId: WRITER,
+      writerEpoch: null,
+      nextDeviceTxnSeq: 1 as DeviceTxnSeq,
+      receiptAckSeq: 0 as DeviceTxnSeq,
+    },
+    retiredWriter: null,
+  };
+  const handshaked = relayHandshake(empty, scope, handshakeReq, "sess-w1" as SessionId, tick());
+  assert.ok(handshaked.response.writer !== null, "setup handshake must acquire a writer");
+  const fence = handshaked.response.writer.writerFence;
+
+  function push(deviceTxnSeq: number, ops: SemanticAttemptBody & { readonly kind: "mutation" }): RelayState {
+    const req: PushRequest = {
+      kind: "push",
+      writerId: WRITER,
+      writerFence: fence,
+      // §3.11: acknowledge every receipt before this one so the unacked
+      // terminal-slot window this setup opens never fills.
+      receiptAckSeq: Math.max(0, deviceTxnSeq - 1) as DeviceTxnSeq,
+      attempt: ops,
+      attemptHash: attemptHashOf(ops),
+    };
+    const outcome = relayPush(state, state.scopes[String(scope.scopeId)], req, CONFIG, tick());
+    assert.strictEqual(outcome.response.kind, "push_receipt", `push ${deviceTxnSeq} must commit`);
+    return outcome.state;
+  }
+
+  let state = handshaked.state;
+  const liveRowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
+  state = push(1, {
+    protocolVersion: 1,
+    writerId: WRITER,
+    deviceTxnSeq: 1 as DeviceTxnSeq,
+    txnId: "txn:w1:1" as TxnId,
+    attemptNo: 0 as AttemptNo,
+    authoredEpoch: EPOCH,
+    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
+    kind: "mutation",
+    ops: [
+      {
+        kind: "create",
+        table: TABLE,
+        rowUid: liveRowUid,
+        creatorRowSeq: 1 as CreatorRowSeq,
+        hlc: { wallMs: tick(), logicalCounter: 0, writerId: WRITER },
+      },
+      {
+        kind: "set",
+        mode: "lww",
+        table: TABLE,
+        rowUid: liveRowUid,
+        field: FIELD,
+        value: canonical("kept"),
+        hlc: { wallMs: clockMs, logicalCounter: 1, writerId: WRITER },
+      },
+    ],
+  });
+
+  const deletedRowUid = encodeRowUid(WRITER, 2 as CreatorRowSeq);
+  state = push(2, {
+    protocolVersion: 1,
+    writerId: WRITER,
+    deviceTxnSeq: 2 as DeviceTxnSeq,
+    txnId: "txn:w1:2" as TxnId,
+    attemptNo: 0 as AttemptNo,
+    authoredEpoch: EPOCH,
+    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
+    kind: "mutation",
+    ops: [
+      {
+        kind: "create",
+        table: TABLE,
+        rowUid: deletedRowUid,
+        creatorRowSeq: 2 as CreatorRowSeq,
+        hlc: { wallMs: tick(), logicalCounter: 0, writerId: WRITER },
+      },
+      {
+        kind: "set",
+        mode: "lww",
+        table: TABLE,
+        rowUid: deletedRowUid,
+        field: FIELD,
+        value: canonical("buried"),
+        hlc: { wallMs: clockMs, logicalCounter: 1, writerId: WRITER },
+      },
+    ],
+  });
+  state = push(3, {
+    protocolVersion: 1,
+    writerId: WRITER,
+    deviceTxnSeq: 3 as DeviceTxnSeq,
+    txnId: "txn:w1:3" as TxnId,
+    attemptNo: 0 as AttemptNo,
+    authoredEpoch: EPOCH,
+    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
+    kind: "mutation",
+    ops: [
+      {
+        kind: "delete",
+        table: TABLE,
+        rowUid: deletedRowUid,
+        hlc: { wallMs: tick(), logicalCounter: 0, writerId: WRITER },
+      },
+    ],
+  });
+
+  const snapshot = relaySnapshot(state, state.scopes[String(scope.scopeId)]);
+  const ndjson = encodeSnapshotNdjson(snapshot);
+  const sql = statements(rehydrateSnapshotNdjson(ndjson));
+
+  assert.deepEqual(
+    new Set(sql),
+    new Set([
+      `INSERT INTO "notes" ("_weft_liveness_state", "_weft_row_uid", "title") VALUES ('live', '${String(liveRowUid)}', 'kept');`,
+      `INSERT INTO "notes" ("_weft_liveness_state", "_weft_row_uid", "title") VALUES ('deleted', '${String(deletedRowUid)}', 'buried');`,
+    ]),
+  );
 });
 
 // ===========================================================================

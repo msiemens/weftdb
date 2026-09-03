@@ -8,6 +8,7 @@ import { S, defineSchema } from "./dsl.ts";
 import {
   generateClientAddMissingColumnDdl,
   generateClientDdl,
+  generateClientIndexDdl,
   generateDatabaseTypes,
   lintAdditiveEvolution,
 } from "./index.ts";
@@ -106,6 +107,30 @@ describe("codegen", () => {
     expect(statements).toContain(
       `ALTER TABLE "todos" ADD COLUMN "_weft_present_title" INTEGER NOT NULL DEFAULT 0 CHECK ("_weft_present_title" IN (0,1));`,
     );
+  });
+
+  it("keeps index DDL out of generateClientDdl and generateClientAddMissingColumnDdl alike", () => {
+    const indexed = defineSchema({
+      todos: S.collection({ title: S.string({ index: true }) }),
+    });
+    expect(generateClientDdl(indexed)).not.toContain("CREATE INDEX");
+    const statements = generateClientAddMissingColumnDdl("todos", indexed.collections["todos"], new Set());
+    expect(statements.every((sql) => !sql.includes("CREATE INDEX"))).toBe(true);
+  });
+
+  it("generateClientIndexDdl covers the fixed liveness index and every index: true field", () => {
+    const indexed = defineSchema({
+      todos: S.collection({
+        title: S.string({ index: true }),
+        notes: S.string(),
+      }),
+    });
+    const ddl = generateClientIndexDdl(indexed);
+    expect(ddl).toContain(
+      'CREATE INDEX IF NOT EXISTS "todos__weft_liveness_state" ON "todos" ("_weft_liveness_state")',
+    );
+    expect(ddl).toContain('CREATE INDEX IF NOT EXISTS "todos_title" ON "todos" ("title")');
+    expect(ddl).not.toContain("todos_notes");
   });
 
   it("builds a schema descriptor whose column names match the DDL", () => {

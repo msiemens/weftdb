@@ -8,6 +8,7 @@ import { expect, test } from "vitest";
 import ts from "typescript";
 import {
   generateClientDdl,
+  generateClientIndexDdl,
   generateDatabaseTypes,
   generateRelationshipHelpers,
   lintAdditiveEvolution,
@@ -36,7 +37,8 @@ test("a field the schema marks indexed gets an index of its own, and no other fi
     todos: S.collection({ title: S.string(), done: S.boolean({ index: true }) }),
   });
 
-  expect(splitSql(generateClientDdl(schema)).filter((statement) => statement.startsWith("CREATE INDEX"))).toEqual([
+  expect(splitSql(generateClientDdl(schema)).some((statement) => statement.startsWith("CREATE INDEX"))).toBe(false);
+  expect(splitSql(generateClientIndexDdl(schema))).toEqual([
     'CREATE INDEX IF NOT EXISTS "todos__weft_liveness_state" ON "todos" ("_weft_liveness_state")',
     'CREATE INDEX IF NOT EXISTS "todos_done" ON "todos" ("done")',
   ]);

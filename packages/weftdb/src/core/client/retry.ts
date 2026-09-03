@@ -494,12 +494,13 @@ function cascadeIntraRecordPending(
 
 /**
  * Exact ancestry matched, so unlike `merge_required` there is nothing to
- * rebase: base and value stand, only the stamp moves. Same slot, new
- * attempt, numbered from the slot binding.
+ * rebase: base and value stand for the restamped op itself, only its stamp
+ * moves. Same slot, new attempt, numbered from the slot binding.
  *
- * Downstream same-record PENDING refs only need the new HLC (`retargetPendingRefs`).
- * `cascadeIntraRecordPending` would rebuild exact-base hashes from predecessor
- * bytes; those bytes did not change.
+ * `cascadeIntraRecordPending` carries that move through the rest of the
+ * body: a later op's own HLC re-emitted where the restamped predecessor now
+ * sorts at or above it (§2.8), and any same-record exact-base ancestor
+ * rebuilt from predecessor bytes that, here, did not change.
  */
 export function retryRestamp(
   durable: ClientDurableState,
@@ -523,21 +524,38 @@ export function retryRestamp(
   const previous =
     durable.lastEmittedHlc === null || hlcLt(durable.lastEmittedHlc, floor) ? floor : durable.lastEmittedHlc;
   const hlc = emitCorrectedHlc(durable, previous, floor.wallMs);
-  const moved = new Map<string, Hlc>([[pendKey(id, outcome.opIndex), hlc]]);
 
-  const ops = body.ops.map((op, i) => {
-    if (i === outcome.opIndex) return { ...op, hlc };
-    const meta = opMetaAt(txn, i);
-    return retargetPendingRefs(op, meta?.baseSource ?? null, moved);
-  });
-  const nextBody = nextMutationBody(body, nextAttemptNo(slot.latestEvaluatedAttemptNo), ops);
+  const ops = body.ops.map((op, i) => (i === outcome.opIndex ? { ...op, hlc } : op));
+  const changed = new Set<number>([outcome.opIndex]);
+  const cascaded = cascadeIntraRecordPending(
+    durable,
+    String(txn.localTxnRecordId),
+    ops,
+    txn.opMetadata,
+    changed,
+    config,
+  );
+
+  const moved = new Map<string, Hlc>();
+  for (let i = 0; i < cascaded.ops.length; i += 1) {
+    const before = body.ops[i];
+    const after = cascaded.ops[i];
+    if (before !== undefined && after !== undefined && !hlcEq(before.hlc, after.hlc)) {
+      moved.set(pendKey(id, i), after.hlc);
+    }
+  }
+
+  const nextBody = nextMutationBody(body, nextAttemptNo(slot.latestEvaluatedAttemptNo), cascaded.ops);
 
   return retargetInterRecordPending(
     withPendingTxn(
       durable,
       id,
-      { ...withAttempt(txn, nextBody, config), rebaseAttempts: txn.rebaseAttempts + 1 },
-      { lastEmittedHlc: hlc },
+      {
+        ...withAttempt({ ...txn, opMetadata: cascaded.opMetadata }, nextBody, config),
+        rebaseAttempts: txn.rebaseAttempts + 1,
+      },
+      { lastEmittedHlc: cascaded.lastHlc ?? hlc },
     ),
     id,
     moved,
@@ -899,6 +917,8 @@ export function repairClockSkew(
   const moved = new Map<string, Hlc>();
   const next: Record<string, PendingTransaction> = { ...durable.pendingTransactions };
   const repaired: string[] = [];
+  // §6.3. Above `observed_hlc_floor`, and not above the rejected provisional
+  // futures `lastEmittedHlc` holds: those are what is being repaired.
   let previous: Hlc | null = durable.observedHlcFloor;
 
   for (const [id, txn] of suffix) {

@@ -202,22 +202,31 @@ function generateTableDdl(tableName: string, collection: CollectionDefinition): 
   return `CREATE TABLE IF NOT EXISTS ${quoteIdent(tableName)} (
   ${quoteIdent("_weft_row_uid")} TEXT NOT NULL,
 ${[...columns, ...internals, `  PRIMARY KEY (${quoteIdent("_weft_row_uid")})`].join(",\n")}
-);
-CREATE INDEX IF NOT EXISTS ${quoteIdent(`${tableName}__weft_liveness_state`)} ON ${quoteIdent(tableName)} (${quoteIdent("_weft_liveness_state")});${indexDdl(tableName, fields)}`;
+);`;
 }
 
 /**
- * Indices for `index: true` fields. Declared `id` is an ordinary field: no
- * index unless requested.
+ * Every index a table's columns warrant: the fixed `_weft_liveness_state`
+ * index, plus one per `index: true` field. `CREATE INDEX IF NOT EXISTS`
+ * throughout, so this runs unconditionally after both `generateClientDdl`
+ * and `generateClientAddMissingColumnDdl`. A column an ADD COLUMN just added
+ * is there by the time its index is created, on a fresh table or an existing
+ * one alike. Declared `id` is an ordinary field: no index unless requested.
  */
-function indexDdl(tableName: string, fields: readonly (readonly [string, FieldDefinition])[]): string {
-  return fields
-    .filter(([, field]) => field.index === true)
-    .map(
-      ([name]) =>
-        `\n\nCREATE INDEX IF NOT EXISTS ${quoteIdent(`${tableName}_${name}`)} ON ${quoteIdent(tableName)} (${quoteIdent(name)});`,
-    )
-    .join("");
+export function generateClientIndexDdl(schema: SchemaDefinition): string {
+  const statements = Object.entries(schema.collections).flatMap(([tableName, collection]) => {
+    const fields = Object.entries(collection.fields);
+    return [
+      `CREATE INDEX IF NOT EXISTS ${quoteIdent(`${tableName}__weft_liveness_state`)} ON ${quoteIdent(tableName)} (${quoteIdent("_weft_liveness_state")});`,
+      ...fields
+        .filter(([, field]) => field.index === true)
+        .map(
+          ([name]) =>
+            `CREATE INDEX IF NOT EXISTS ${quoteIdent(`${tableName}_${name}`)} ON ${quoteIdent(tableName)} (${quoteIdent(name)});`,
+        ),
+    ];
+  });
+  return `${statements.join("\n\n")}\n`;
 }
 
 /**

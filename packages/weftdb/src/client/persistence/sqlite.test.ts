@@ -608,3 +608,39 @@ describe("materialization diff", () => {
     expect(row?.["title"]).toBe("Via Hook");
   });
 });
+
+describe("installClientSchema migration", () => {
+  it("adds and indexes a brand-new index: true field on an existing table, without throwing", async () => {
+    const before = defineSchema({
+      [TABLE]: S.collection({
+        id: S.string(),
+        title: S.string(),
+        tag: S.string({ nullable: true }),
+        body: S.string({ merge: "diff3" }),
+      }),
+    });
+    // `priority` did not exist on the table `before` was installed against.
+    // The column and its index both have to be new for this to exercise
+    // §3's ordering: an index on a column ADD COLUMN has not run yet.
+    const after = defineSchema({
+      [TABLE]: S.collection({
+        id: S.string(),
+        title: S.string(),
+        tag: S.string({ nullable: true }),
+        body: S.string({ merge: "diff3" }),
+        priority: S.number({ nullable: true, index: true }),
+      }),
+    });
+
+    const { executor } = freshStore();
+    await installClientSchema(executor, before);
+    await expect(installClientSchema(executor, after)).resolves.not.toThrow();
+
+    const indexes = await executor.all({
+      sql: `PRAGMA index_list(${JSON.stringify(TABLE)})`,
+      parameters: [],
+      decode: (row) => String(row["name"]),
+    });
+    expect(indexes).toContain(`${TABLE}_priority`);
+  });
+});

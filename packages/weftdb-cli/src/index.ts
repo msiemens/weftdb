@@ -13,10 +13,18 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { generateClientDdl, lintAdditiveEvolution, quoteIdent, type SchemaEvolutionIssue } from "weftdb/codegen";
+import {
+  generateClientDdl,
+  generateClientIndexDdl,
+  lintAdditiveEvolution,
+  quoteIdent,
+  type SchemaEvolutionIssue,
+} from "weftdb/codegen";
 import { generate } from "weftdb/codegen/generate";
 import { schemaHash, type SchemaDefinition } from "weftdb/codegen/dsl";
 import { generateRelayDdl } from "weftdb/relay/persistence/ddl";
+import type { SnapshotResponse } from "weftdb/core/protocol";
+import { decodeSnapshotLine, encodeFieldLine, encodeRowLine } from "./snapshot-line.ts";
 
 const LOCK_FILE = "weft.lock.json";
 const MERGE_MODES = ["lww", "diff3", "immutable"] as const;
@@ -48,7 +56,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       case "hash":
         return await emit(args, `${String(schemaHash(await mustLoadSchema(args)))}\n`);
       case "client-ddl":
-        return await emit(args, generateClientDdl(await mustLoadSchema(args)));
+        return await emit(args, fullClientDdl(await mustLoadSchema(args)));
       case "generate":
         return await runGenerate(args);
       case "doctor":
@@ -101,9 +109,19 @@ async function runGenerate(args: readonly string[]): Promise<void> {
   }
   await write(
     resolve(outDir, "client.sql"),
-    `-- weft schema ${String(schema.schemaVersion)} ${String(schemaHash(schema))}\n${generateClientDdl(schema)}`,
+    `-- weft schema ${String(schema.schemaVersion)} ${String(schemaHash(schema))}\n${fullClientDdl(schema)}`,
   );
   await write(resolve(outDir, LOCK_FILE), `${JSON.stringify(schema, null, 2)}\n`);
+}
+
+/**
+ * `generateClientDdl`'s CREATE TABLE statements plus `generateClientIndexDdl`'s
+ * indexes. `installClientSchema` runs the two as separate phases so a
+ * migration can add a column before indexing it; a one-shot dump for a
+ * reader or a fresh `client.sql` has no such ordering to preserve.
+ */
+function fullClientDdl(schema: SchemaDefinition): string {
+  return `${generateClientDdl(schema)}\n${generateClientIndexDdl(schema)}`;
 }
 
 async function write(path: string, contents: string): Promise<void> {
@@ -332,15 +350,19 @@ export async function exportSnapshotNdjson(databasePath: string, scopeId: string
     const state = loadRelayState(raw);
     const scope = Object.values(state.scopes).find((s) => String(s.scopeId) === scopeId);
     if (scope === undefined) throw new Error(`scope ${scopeId} is not in ${databasePath}`);
-    const snapshot = relaySnapshot(state, scope);
-    const lines = [
-      ...snapshot.rows.map((record) => JSON.stringify({ type: "row", record })),
-      ...snapshot.fields.map((record) => JSON.stringify({ type: "field", record })),
-    ];
-    return `${lines.join("\n")}\n`;
+    return encodeSnapshotNdjson(relaySnapshot(state, scope));
   } finally {
     raw.close();
   }
+}
+
+/** The NDJSON-encoding half of `exportSnapshotNdjson`, split out so it is testable without a database. */
+export function encodeSnapshotNdjson(snapshot: Pick<SnapshotResponse, "rows" | "fields">): string {
+  const lines = [
+    ...snapshot.rows.map((record) => JSON.stringify(encodeRowLine(record))),
+    ...snapshot.fields.map((record) => JSON.stringify(encodeFieldLine(record))),
+  ];
+  return `${lines.join("\n")}\n`;
 }
 
 // ===========================================================================
@@ -369,25 +391,21 @@ export function rehydrateSnapshotNdjson(input: string): string {
 
   for (const line of input.split("\n")) {
     if (line.trim().length === 0) continue;
-    const parsed = JSON.parse(line) as unknown;
-    if (!isRecord(parsed) || !isRecord(parsed["record"])) continue;
-    const record = parsed["record"];
-    const table = requiredString(record, "tableName");
-    const rowUid = requiredString(record, "rowId");
+    const decoded = decodeSnapshotLine(line);
+    if (decoded === null) continue;
 
-    if (parsed["type"] === "row") {
-      if (record["deletedHlc"] != null) {
-        const set = deleted.get(table) ?? new Set<string>();
-        set.add(rowUid);
-        deleted.set(table, set);
+    if (decoded.type === "row") {
+      if (decoded.liveness === "deleted") {
+        const set = deleted.get(decoded.table) ?? new Set<string>();
+        set.add(decoded.rowUid);
+        deleted.set(decoded.table, set);
       }
       continue;
     }
-    if (parsed["type"] !== "field") continue;
-    const rows = rowsOf(table);
-    const row = rows.get(rowUid) ?? new Map<string, unknown>([["_weft_row_uid", rowUid]]);
-    row.set(requiredString(record, "field"), record["value"] ?? null);
-    rows.set(rowUid, row);
+    const rows = rowsOf(decoded.table);
+    const row = rows.get(decoded.rowUid) ?? new Map<string, unknown>([["_weft_row_uid", decoded.rowUid]]);
+    row.set(decoded.field, decoded.value);
+    rows.set(decoded.rowUid, row);
   }
 
   const statements = ["-- rehydrated from a weft snapshot; see cli.ts for what this is and is not"];
@@ -438,12 +456,6 @@ function requiredArg(args: readonly string[], name: string): string {
 
 function optionalArg(args: readonly string[], name: string): string | undefined {
   return args.includes(name) ? requiredArg(args, name) : undefined;
-}
-
-function requiredString(record: Readonly<Record<string, unknown>>, key: string): string {
-  const value = record[key];
-  if (typeof value !== "string") throw new Error(`snapshot record ${key} must be a string`);
-  return value;
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

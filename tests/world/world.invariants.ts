@@ -1074,6 +1074,30 @@ const inv_pending_refs_consistent = inv("inv_pending_refs_consistent [§2.13, §
 });
 
 /**
+ * §2.8 / §2.11. Within one attempt, an op's HLC is strictly greater than the
+ * preceding op's in that same body. A repair that restamps one op must carry
+ * every later op in the body forward with it, not just the ones that name it.
+ */
+const inv_pending_ops_hlc_increasing = inv("inv_pending_ops_hlc_increasing [§2.8, §2.11]", (w, name) => {
+  for (const [clientKey, client] of entries(w.clients)) {
+    for (const [key, txn] of entries(client.durable.pendingTransactions)) {
+      if (!isOpen(txn)) continue;
+      const body = latestBody(txn);
+      if (body === null || body.kind !== "mutation") continue;
+      for (let i = 1; i < body.ops.length; i += 1) {
+        if (compareHlc(body.ops[i].hlc, body.ops[i - 1].hlc) <= 0) {
+          return fail(
+            name,
+            `client ${clientKey} txn ${key}: op ${i} has HLC ${JSON.stringify(body.ops[i].hlc)}, not strictly above op ${i - 1}'s ${JSON.stringify(body.ops[i - 1].hlc)}`,
+          );
+        }
+      }
+    }
+  }
+  return ok();
+});
+
+/**
  * §8.24. A local transaction is never automatically split into some ops
  * pending, some quarantined, some discarded.
  *
@@ -1871,6 +1895,7 @@ export function clientInvariants(config: WorldConfig): readonly WorldInvariant[]
     inv_slot_state_coherent,
     inv_no_writer_sequence_hole,
     inv_pending_refs_consistent,
+    inv_pending_ops_hlc_increasing,
     inv_no_split_transaction,
     inv_below_floor_needs_snapshot,
     inv_cursor_bound,
@@ -1920,6 +1945,7 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     inv_slot_state_coherent,
     inv_no_writer_sequence_hole,
     inv_pending_refs_consistent,
+    inv_pending_ops_hlc_increasing,
     inv_no_split_transaction,
     inv_below_floor_needs_snapshot,
     inv_cursor_bound,
@@ -1959,6 +1985,7 @@ export const INVARIANTS_FOR_TESTING = {
   inv_slot_state_coherent,
   inv_no_writer_sequence_hole,
   inv_pending_refs_consistent,
+  inv_pending_ops_hlc_increasing,
   inv_no_split_transaction,
   inv_below_floor_needs_snapshot,
   inv_cursor_bound,
