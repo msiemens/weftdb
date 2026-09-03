@@ -851,6 +851,7 @@ module weft_types {
     lastPullSafeTime: int,
 
     activePull: int,
+    activePush: int,
     activeSnap: int,
 
     snapTargetEpoch: int,

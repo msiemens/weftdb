@@ -469,7 +469,7 @@ module weft {
     txns: Map(), ackSeq: Map(),
     observedFloorHlc: NO_HLC, lastEmittedHlc: NO_HLC, blockedClock: false,
     knownServerSeq: 0, lastPullSafeTime: safeTime,
-    activePull: 0, activeSnap: 0,
+    activePull: 0, activePush: 0, activeSnap: 0,
     snapTargetEpoch: -1, snapTargetGen: -1, mustResync: false,
 
     schemaGen: if (wid != 0) 1 else 0,
@@ -575,7 +575,7 @@ module weft {
           else schemaHandshake(relay, c.schemaVersion, c.schemaHash).err,
 
         knownServerSeq: max(c.knownServerSeq, relay.serverSeq),
-        activePull: 0, activeSnap: 0,
+        activePull: 0, activePush: 0, activeSnap: 0,
         snapTargetEpoch: -1, snapTargetGen: -1 }),
       ghost' = { ...bumpFence(ghost, relay, c.writerId, fenced),
                  nextSession: ghost.nextSession + 1,
@@ -990,6 +990,39 @@ module weft {
   action clientSend(cid: str): bool =
     clientSendSlot(cid, earliestOpen(clients.get(cid)))
 
+  // §5.1: one push carrier per client, matching `free("push")`
+  // (core/client/sync.ts:571) - the earliest slot, and only it, may be
+  // outstanding at a time.
+  action clientSendSlotGated(cid: str, d: int): bool = {
+    val c = clients.get(cid)
+    val t = if (c.txns.has(d)) c.txns.get(d)
+            else noTxn
+    all {
+      c.active, not(c.paused), c.fence > 0, d != 0, c.txns.has(d),
+      txIsOpen(t.state), t.classification == "",
+
+      t.body.writerId == c.writerId,
+
+      c.activePush == 0,
+
+      clients' = clients.set(cid, { ...c, activePush: ghost.nextRequest }),
+      net' = { ...net, pushes: net.pushes.union(Set({
+        sessionId: c.sessionId, requestId: ghost.nextRequest, from: cid,
+        fence: c.fence, hash: t.hashId, body: t.body,
+
+        ackSeq: ackCandidateFor(c, c.writerId) })) },
+      ghost' = { ...ghost, nextRequest: ghost.nextRequest + 1,
+
+        thm: { ...ghost.thm,
+          oldWriterTransmitted: ghost.thm.oldWriterTransmitted
+            or t.body.writerId != c.writerId } },
+      noRelay,
+    }
+  }
+
+  action clientSendGated(cid: str): bool =
+    clientSendSlotGated(cid, earliestOpen(clients.get(cid)))
+
   pure val NO_PUSH: PushReq = {
     sessionId: -1, requestId: -1, from: "", fence: -1, hash: -1, body: NO_BODY,
     ackSeq: 0 }
@@ -1267,9 +1300,9 @@ module weft {
       txIsOpen(t.state),
       clients' = clients.set(cid,
         if (not(r.ok))
-          { ...c, txns: c.txns.set(key, { ...t, lastErr: r.err }) }
+          { ...c, activePush: 0, txns: c.txns.set(key, { ...t, lastErr: r.err }) }
         else
-          { ...c,
+          { ...c, activePush: 0,
             txns: c.txns.set(key, { ...t,
               hasOutcome: true, outcome: r.receipt.outcome,
               outcomeBlob: r.receipt.blob, lastErr: "",
@@ -1860,6 +1893,25 @@ module weft {
     }
   }
 
+  // §5.1: one snapshot carrier per client, matching `free("snapshot")`
+  // (core/client/sync.ts:546).
+  action clientSnapshotGated(cid: str): bool = {
+    val c = clients.get(cid)
+    all {
+      c.active, c.sessionId != 0, c.activeSnap == 0,
+      net' = { ...net, snaps: net.snaps.union(Set({
+        sessionId: c.sessionId, requestId: ghost.nextRequest,
+        from: cid,
+        targetEpoch: relay.epoch, targetGen: relay.schemaGen })) },
+      clients' = clients.set(cid, { ...c,
+        activeSnap: ghost.nextRequest,
+
+        snapTargetEpoch: relay.epoch, snapTargetGen: relay.schemaGen }),
+      ghost' = { ...ghost, nextRequest: ghost.nextRequest + 1 },
+      noRelay,
+    }
+  }
+
   action relayHandleSnapMsg(q: SnapReq): bool = all {
     q != NO_SNAP,
     net.snaps.contains(q),
@@ -2241,7 +2293,7 @@ module weft {
     val c = clients.get(cid)
     all {
       c.active,
-      clients' = clients.set(cid, { ...c, sessionId: 0, activePull: 0, activeSnap: 0 }),
+      clients' = clients.set(cid, { ...c, sessionId: 0, activePull: 0, activePush: 0, activeSnap: 0 }),
       noRelay, noNet, noGhost,
     }
   }
@@ -2656,7 +2708,7 @@ module weft {
       clientTxnCreate(cid),
       clientTxnSet(cid),
       clientTxnSetPending(cid),
-      clientSend(cid),
+      clientSendGated(cid),
       clientAdmitPushResp(cid),
       clientRetryMerge(cid),
       clientRestamp(cid),
@@ -2822,10 +2874,10 @@ module weft {
       clientHandshake(cid), clientSchemaHandshake(cid), clientSetPaused(cid),
       clientTxnCreate(cid), clientTxnSet(cid), clientTxnSetPending(cid),
       clientTxnDelete(cid), clientTxnRestore(cid), clientTxnMulti(cid),
-      clientSend(cid), clientAdmitPushResp(cid),
+      clientSendGated(cid), clientAdmitPushResp(cid),
       clientRetryMerge(cid), clientRestamp(cid), clientAbortSlot(cid),
       clientPullGated(cid), clientApplyPull(cid),
-      clientSnapshot(cid), clientApplySnap(cid), clientAck(cid),
+      clientSnapshotGated(cid), clientApplySnap(cid), clientAck(cid),
       clientGcTxn(cid),
       relayHandlePush, relayHandlePull, relayHandleSnap,
       relayTick, relayGcStep, relayNotify,
