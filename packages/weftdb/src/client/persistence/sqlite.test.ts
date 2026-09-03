@@ -22,7 +22,7 @@ import {
   canonical,
   initialDurableState,
   encodeRowUid,
-} from "../../tests/world.fixtures.ts";
+} from "../../../../../tests/world/world.fixtures.ts";
 import type {
   CanonicalBytes,
   CreatorRowSeq,

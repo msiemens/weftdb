@@ -24,7 +24,7 @@ import {
   demoAuthoringConfig,
   initialDurableState,
   encodeRowUid,
-} from "../../tests/world.fixtures.ts";
+} from "../../../../../tests/world/world.fixtures.ts";
 import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
 import { defineSchema, S } from "../../schema.ts";
 import type { CreatorRowSeq, FieldName, Hlc, RowUid, WriterId } from "../../core/protocol/index.ts";

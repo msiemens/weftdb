@@ -59,12 +59,16 @@ their output before accepting the work. The brief alone is not sufficient.
 Tell every agent to regenerate the demo artifacts before doing anything else:
 
 ```
-pnpm --filter weftdb-demo-todo --filter weftdb-demo-chat --filter weftdb-demo-issues run generate
+pnpm codegen
 ```
 
 A worktree checks out tracked files only, so without this the demo suites fail and `typecheck` and
 `eslint` report errors an agent then has to reason around and explain in its report. Every one of
 those reports so far has spent paragraphs on it.
+
+`pnpm codegen` runs all four generators. The demos are not the only one: `codegen/fixtures/`,
+`examples/browser/` and `tests/e2e/playwright/fixture/` each generate into an untracked
+`generated/`, and `typecheck` compiles all three.
 
 Tell every agent to write temporary files (scripts, query files, intermediate output) to
 `$CLAUDE_JOB_DIR/tmp`, never to `/tmp`. Parallel jobs share `/tmp` and clobber each other's files.
@@ -83,6 +87,21 @@ instructions treats the redirect as one and continues with its original task. St
 new one.
 
 ## Tests
+
+A test lives with what it tests:
+
+| Subject                                  | Where                                        |
+| ---------------------------------------- | -------------------------------------------- |
+| one module                               | beside it, `packages/weftdb/src/<module>/`   |
+| the library across modules               | `tests/`                                     |
+| a package other than `weftdb`            | that package, or its demo under `demos/`     |
+| a browser                                | `tests/e2e/playwright/`                      |
+
+`tests/world/` and `tests/quint/` hold harnesses, not tests. `src/` is what the package ships, so
+nothing but the library and its colocated unit tests belongs there.
+
+`pool: "forks"` in `vitest.config.ts` is for the files that spawn a child process, named there in one
+list. SQLite bindings run under threads throughout and are not a reason to fork.
 
 Verify every new test discriminates: break the code it covers, confirm the test goes red, restore the
 code. Report which tests you verified and what you broke. A test that passes against broken code
@@ -108,9 +127,16 @@ These defects shipped past a full green run because Node and a browser differ:
 Where a test fake can model the browser's weaker guarantee, write it that way. That catches this
 class of defect without a browser.
 
-Run anything browser-facing in a browser. There is no harness for this yet, so it means building a
-demo and driving it headless over the DevTools Protocol by hand. `TODO.md` records what a standing
-harness would need to cover.
+Run anything browser-facing in a browser:
+
+```
+pnpm test:e2e:browser
+```
+
+Eight Playwright specs against real Chromium, in `tests/e2e/playwright/`. `shared-worker` and
+`refresh-quarantine` cover port lifecycle and close events, `multi-client` covers the seam, and any
+real page load covers bundling, so all four classes above have a standing check. Run it for a change
+to storage, the worker boundary, the transport, or a driver.
 
 ## Verification
 
@@ -129,10 +155,13 @@ the sentence that is grammatical, on topic, and carries nothing for a reader to 
 Most generated artifacts are ignored by `.gitignore`'s `generated` rule; `client.sql` and
 `mutators.ts` are tracked only because they predate it. So a fresh checkout or worktree is missing
 `client.ts`, `database.ts`, `hooks.ts` and `weft.lock.json`, and the demo suites fail until they are
-built. Regenerate after a fresh checkout, and whenever schema or codegen output changes:
+built. The demos are not the only generator: `codegen/fixtures/generated/`,
+`examples/browser/generated/` and `tests/e2e/playwright/fixture/generated/` are untracked too, and
+`typecheck` compiles all three. Regenerate after a fresh checkout, and whenever schema or codegen
+output changes:
 
 ```
-pnpm --filter weftdb-demo-todo --filter weftdb-demo-chat --filter weftdb-demo-issues run generate
+pnpm codegen
 ```
 
 ## Files that are not yours

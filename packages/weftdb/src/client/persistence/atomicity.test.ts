@@ -34,7 +34,13 @@ import {
 } from "../../core/client/index.ts";
 import type { MessageTransport } from "../../shared/transport.ts";
 import type { ClientEnvelope, RelayEnvelope, Revision, RowUid, TimerId } from "../../core/protocol/index.ts";
-import { CLIENT_IDS, SCOPE_ID, TABLE, initialDurableState, encodeRowUid } from "../../tests/world.fixtures.ts";
+import {
+  CLIENT_IDS,
+  SCOPE_ID,
+  TABLE,
+  initialDurableState,
+  encodeRowUid,
+} from "../../../../../tests/world/world.fixtures.ts";
 import type { CanonicalBytes, CreatorRowSeq, FieldName, Hlc, RelaySeq, WriterId } from "../../core/protocol/index.ts";
 
 const definition = defineSchema({

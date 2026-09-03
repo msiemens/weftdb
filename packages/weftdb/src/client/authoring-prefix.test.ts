@@ -15,7 +15,7 @@ import {
   demoAuthoringConfig,
   initialDurableState,
   encodeRowUid,
-} from "../tests/world.fixtures.ts";
+} from "../../../../tests/world/world.fixtures.ts";
 
 const HLC = { wallMs: 1, logicalCounter: 0, writerId: "w-remote" } as unknown as Hlc;
 

@@ -57,7 +57,7 @@ jobs:
             # Each round is a fresh process, so every property draws from a new seed. A failure
             # ends the job immediately: the counterexample and its seed are in the log above, and
             # nothing is learned by drawing over a known failure.
-            pnpm exec vitest run tests/property-*.test.ts tests/exhaustive-model.test.ts || exit 1
+            pnpm exec vitest run tests/world/world.test.ts tests/*.test.ts || exit 1
           done
           echo "completed ${round} rounds without a counterexample"
 

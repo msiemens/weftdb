@@ -41,7 +41,7 @@ import type {
   SessionId,
   TimerId,
 } from "../core/protocol/index.ts";
-import { CLIENT_IDS, initialDurableState } from "../tests/world.fixtures.ts";
+import { CLIENT_IDS, initialDurableState } from "../../../../tests/world/world.fixtures.ts";
 
 const bump = (revision: Revision): Revision => ((revision as number) + 1) as Revision;
 

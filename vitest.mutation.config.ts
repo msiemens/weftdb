@@ -57,12 +57,20 @@ export default defineConfig({
   test: {
     root: ".",
     include: [
-      "packages/weftdb/src/tests/*.test.ts",
+      "tests/*.test.ts",
+      "tests/world/world.test.ts",
+      "tests/quint/quint-replay.test.ts",
       "packages/weftdb/src/relay/http/handler.test.ts",
       "packages/weftdb/src/relay/socket/hub.test.ts",
-      "tests/relay-runtime.test.ts",
     ],
-    exclude: ["**/node_modules/**"],
+    exclude: [
+      "**/node_modules/**",
+      "tests/client-runtime.test.ts",
+      "tests/client-store-agreement.test.ts",
+      "tests/codegen.test.ts",
+      "tests/relay-serve.test.ts",
+      "tests/relay-store-agreement.test.ts",
+    ],
     testTimeout: 300_000,
     hookTimeout: 300_000,
   },

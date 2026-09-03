@@ -37,7 +37,7 @@ import type {
   WriterId,
 } from "../../core/protocol/index.ts";
 import type { SqlExecutor } from "../../shared/sql/executor.ts";
-import { canonical } from "../../tests/world.fixtures.ts";
+import { canonical } from "../../../../../tests/world/world.fixtures.ts";
 
 const SCOPE = "scope-1" as ScopeId;
 const WRITER = "writer-1" as WriterId;

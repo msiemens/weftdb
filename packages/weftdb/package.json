@@ -6,8 +6,6 @@
   "scripts": {
     "test": "vitest run --root src",
     "typecheck": "tsc --noEmit -p src/tsconfig.json",
-    "fuzz": "tsx src/tests/world.fuzz.ts",
-    "search": "tsx src/tests/world.search.ts",
     "example:generate": "tsx src/examples/browser/generate.ts",
     "example": "pnpm example:generate && vite --config src/examples/browser/vite.config.ts",
     "example:relay": "WEFT_TOKENS=dev-token:dev-user:example-scope tsx src/relay/main.ts"
