@@ -5,6 +5,7 @@ import type {
   AttemptNo,
   AttemptReceipt,
   CanonicalBytes,
+  CheckpointId,
   ClientEnvelope,
   ClientId,
   CreatorRowSeq,
@@ -165,7 +166,7 @@ export interface RelayProtocol {
 }
 
 export interface RelayBackup {
-  readonly id: string;
+  readonly id: CheckpointId;
   readonly state: RelayState;
 }
 

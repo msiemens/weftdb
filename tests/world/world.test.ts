@@ -1784,11 +1784,11 @@ describe("world command coverage", () => {
     assert.match(gc.traceNotes.join("\n"), /^gc scope-1/m);
 
     // checkpoint_relay / restore_relay
-    const cr = model.step(gc.state, { kind: "checkpoint_relay", backupId: "bk0" });
+    const cr = model.step(gc.state, { kind: "checkpoint_relay", backupId: "bk0" as never });
     assert.ok(cr.state.relayBackups.bk0);
     const rr = model.step(cr.state, {
       kind: "restore_relay",
-      backupId: "bk0",
+      backupId: "bk0" as never,
       newEpochByScope: { [String(SCOPE_ID)]: "E1/1" as Epoch },
     });
     assert.strictEqual(String(rr.state.relay.scopes[String(SCOPE_ID)].epoch), "E1/1");
@@ -1797,7 +1797,7 @@ describe("world command coverage", () => {
     // A restore that mints no epoch is representable, and says so.
     const rrBad = model.step(cr.state, {
       kind: "restore_relay",
-      backupId: "bk0",
+      backupId: "bk0" as never,
       newEpochByScope: {},
     });
     assert.match(rrBad.traceNotes.join("\n"), /NOT minted/);

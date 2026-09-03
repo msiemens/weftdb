@@ -510,12 +510,12 @@ export function enabledCommands(world: WorldState, draw: Draw): readonly Choice<
     });
   }
 
-  const backupId = `bk${draw.c % 2}`;
+  const backupId = `bk${draw.c % 2}` as CheckpointId;
   out.push({ weight: 5, build: () => ({ kind: "checkpoint_relay", backupId }) });
 
   const backups = Object.keys(world.relayBackups).sort();
   if (backups.length > 0) {
-    const chosen = pickFrom(backups, draw.c);
+    const chosen = pickFrom(backups, draw.c) as CheckpointId;
     out.push({
       weight: 4,
       build: () => ({

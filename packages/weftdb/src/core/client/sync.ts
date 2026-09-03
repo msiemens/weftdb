@@ -443,6 +443,68 @@ function retireWriterDue(durable: ClientDurableState): boolean {
   );
 }
 
+/**
+ * §3.13(1) / §6.2(1) pause suppresses transmission only here: a scan that
+ * also blocked its own handshake and status reads could never finish.
+ *
+ * §3.17 stops ordinary transmission once the writer has diverged. The
+ * rewind abort is the exception: it has to reach the relay before retire.
+ */
+function pushSlotDue(state: ClientState): PendingTransaction | null {
+  const { durable, ephemeral } = state;
+  if (transmissionPaused(ephemeral)) return null;
+  if (durable.writerFence === null) return null;
+  const diverged = migrationWarranted(durable);
+  const rewindAbort = diverged ? rewindAbortInFlight(durable) : null;
+  if (rewindAbort !== null) return rewindAbort;
+  if (diverged) return null;
+  if (!atPushPhase(state)) return null;
+  return earliestTransmittableSlot(durable);
+}
+
+/**
+ * §5.6: the cycle reaches PUSH through PULL, so a slot that became
+ * transmittable after the last push is held by `atPushPhase` alone. §4.9
+ * repair leaves one and clears the `retryable` state clause 1 reads, so
+ * without this the repaired attempt waits out clause 3's interval.
+ */
+function pushHeldByPhase(durable: ClientDurableState, ephemeral: EphemeralState): boolean {
+  return (
+    !transmissionPaused(ephemeral) &&
+    carrierOf(ephemeral, "push") === null &&
+    durable.writerFence !== null &&
+    !migrationWarranted(durable) &&
+    earliestTransmittableSlot(durable) !== null
+  );
+}
+
+/**
+ * §5.6 ends "PULL CURRENT STATE → repeat" with no wait. Pull when this
+ * client is behind the handshake-reported head, or when §5.5 needs the
+ * cursor moved. Caught up with nothing outstanding, idle until the timer.
+ *
+ * The timer clause is required. Evidence only refreshes by talking to
+ * the relay, which this gate prevents, so a caught-up idle client would
+ * otherwise go deaf to peer writes. §5.22's notification shortens the
+ * wait; it cannot replace it (best-effort, `http` has no channel, a
+ * same-session reconnect refreshes nothing).
+ */
+function pullDue(state: ClientState, nowMs: number, config: ClientSyncConfig): boolean {
+  const { durable, ephemeral } = state;
+  const head = ephemeral.knownRelayHead;
+  const since = ephemeral.lastPullAtMs;
+  return (
+    pullWouldSettleWork(durable) ||
+    pushHeldByPhase(durable, ephemeral) ||
+    head === null ||
+    durable.lastRelaySeq < head ||
+    since === null ||
+    ephemeral.advanceNotified ||
+    ephemeral.pullRequested ||
+    nowMs - since >= config.pollIntervalMs
+  );
+}
+
 type SyncDecision =
   | { readonly kind: "idle"; readonly reason: string }
   | {
@@ -562,20 +624,9 @@ export function planNextRequest(
     };
   }
 
-  // §3.13(1) / §6.2(1) pause suppresses transmission only here: a scan that
-  // also blocked its own handshake and status reads could never finish.
-  //
-  // §3.17 stops ordinary transmission once the writer has diverged. The
-  // rewind abort is the exception: it has to reach the relay before retire.
   const fence = durable.writerFence;
-  const rewindAbort = migrationWarranted(durable) ? rewindAbortInFlight(durable) : null;
-  if (
-    !transmissionPaused(ephemeral) &&
-    free("push") &&
-    fence !== null &&
-    (rewindAbort !== null || (!migrationWarranted(durable) && atPushPhase(state)))
-  ) {
-    const slot = rewindAbort ?? earliestTransmittableSlot(durable);
+  if (free("push") && fence !== null) {
+    const slot = pushSlotDue(state);
     if (slot !== null) {
       const request = pushRequest(durable, slot, fence);
       if (request !== null) {
@@ -598,38 +649,7 @@ export function planNextRequest(
   // admitted pull has advanced the cursor to `outcomeRelaySeq`.
   if (!free("pull")) return { kind: "idle", reason: "a pull is already outstanding" };
 
-  // §5.6 ends "PULL CURRENT STATE → repeat" with no wait. Pull when this
-  // client is behind the handshake-reported head, or when §5.5 needs the
-  // cursor moved. Caught up with nothing outstanding, idle until the timer.
-  //
-  // The timer clause is required. Evidence only refreshes by talking to
-  // the relay, which this gate prevents, so a caught-up idle client would
-  // otherwise go deaf to peer writes. §5.22's notification shortens the
-  // wait; it cannot replace it (best-effort, `http` has no channel, a
-  // same-session reconnect refreshes nothing).
-  // §5.6: the cycle reaches PUSH through PULL, so a slot that became
-  // transmittable after the last push is held by `atPushPhase` alone. §4.9
-  // repair leaves one and clears the `retryable` state clause 1 reads, so
-  // without this the repaired attempt waits out clause 3's interval.
-  const pushHeldByPhase =
-    !transmissionPaused(ephemeral) &&
-    free("push") &&
-    fence !== null &&
-    !migrationWarranted(durable) &&
-    earliestTransmittableSlot(durable) !== null;
-
-  const head = ephemeral.knownRelayHead;
-  const since = ephemeral.lastPullAtMs;
-  const due =
-    pullWouldSettleWork(durable) ||
-    pushHeldByPhase ||
-    head === null ||
-    durable.lastRelaySeq < head ||
-    since === null ||
-    ephemeral.advanceNotified ||
-    ephemeral.pullRequested ||
-    nowMs - since >= config.pollIntervalMs;
-  if (!due) {
+  if (!pullDue(state, nowMs, config)) {
     return { kind: "idle", reason: "caught up, nothing to settle, polled recently" };
   }
 

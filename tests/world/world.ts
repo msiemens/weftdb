@@ -170,11 +170,11 @@ export type WorldCommand<LocalMutation = never> =
     }
   | {
       readonly kind: "checkpoint_relay";
-      readonly backupId: string;
+      readonly backupId: CheckpointId;
     }
   | {
       readonly kind: "restore_relay";
-      readonly backupId: string;
+      readonly backupId: CheckpointId;
       /** Restore must mint these fresh epochs before later network input (§5.16). */
       readonly newEpochByScope: Readonly<Record<string, Epoch>>;
     }
@@ -883,20 +883,21 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         return {
           state: {
             ...world,
-            relayBackups: withEntry(world.relayBackups, command.backupId, backup),
+            relayBackups: withEntry(world.relayBackups, String(command.backupId), backup),
           },
           traceNotes: [
-            `checkpoint_relay ${command.backupId} (${Object.keys(world.relay.rows).length} rows, ${Object.keys(world.relay.receipts).length} receipts)`,
+            `checkpoint_relay ${String(command.backupId)} (${Object.keys(world.relay.rows).length} rows, ${Object.keys(world.relay.receipts).length} receipts)`,
           ],
         };
       }
 
       // ---------------------------------------------------------------
       case "restore_relay": {
-        if (!hasEntry(world.relayBackups, command.backupId)) {
-          return noop(world, `restore_relay: no backup ${command.backupId} (no-op)`);
+        const bkey = String(command.backupId);
+        if (!hasEntry(world.relayBackups, bkey)) {
+          return noop(world, `restore_relay: no backup ${bkey} (no-op)`);
         }
-        const restored = world.relayBackups[command.backupId].state;
+        const restored = world.relayBackups[bkey].state;
         const scopes: Mutable<(typeof restored.scopes)[string]> = {};
         const minted: string[] = [];
         const unminted: string[] = [];
@@ -920,7 +921,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
             relay: { ...restored, scopes },
           },
           traceNotes: [
-            `restore_relay ${command.backupId}; epochs minted [${minted.join(", ")}]${unminted.length > 0 ? `; NOT minted for [${unminted.join(", ")}] (§5.16 violated by this command)` : ""}; in-flight pre-restore messages retained (§8.20)`,
+            `restore_relay ${bkey}; epochs minted [${minted.join(", ")}]${unminted.length > 0 ? `; NOT minted for [${unminted.join(", ")}] (§5.16 violated by this command)` : ""}; in-flight pre-restore messages retained (§8.20)`,
           ],
         };
       }
@@ -1062,9 +1063,9 @@ export function formatCommand<LocalMutation>(command: WorldCommand<LocalMutation
     case "clone_client":
       return `clone_client(${String(command.sourceClientId)} -> ${String(command.newClientId)})`;
     case "checkpoint_relay":
-      return `checkpoint_relay(${command.backupId})`;
+      return `checkpoint_relay(${String(command.backupId)})`;
     case "restore_relay":
-      return `restore_relay(${command.backupId}, epochs=${JSON.stringify(command.newEpochByScope)})`;
+      return `restore_relay(${String(command.backupId)}, epochs=${JSON.stringify(command.newEpochByScope)})`;
     case "schema_rollback":
       return `schema_rollback(${String(command.scopeId)}, v${String(command.schemaVersion)})`;
     case "upgrade_client_schema":
