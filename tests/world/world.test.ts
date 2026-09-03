@@ -1132,6 +1132,40 @@ describe("invariant negatives", () => {
     fires(INVARIANTS_FOR_TESTING.inv_pending_refs_consistent, w, "no longer equals the HLC");
   });
 
+  test("inv_relay_base_is_newest [§2.13]", () => {
+    const base = freshWorld();
+    const clientKey = Object.keys(base.clients).sort()[0];
+    const client = base.clients[clientKey];
+    const field = EXACT_FIELDS[0];
+    const rowAddress = { table: TABLE, rowUid: ROW_UID };
+    const synced: ClientState = {
+      ...client,
+      durable: {
+        ...client.durable,
+        shadow: {
+          ...client.durable.shadow,
+          rows: { ...client.durable.shadow.rows, [rowKey(rowAddress)]: liveRow() },
+          fields: {
+            ...client.durable.shadow.fields,
+            [fieldKey({ ...rowAddress, field })]: fieldRecord({
+              field,
+              value: canonical("A"),
+              hlc: { wallMs: 5, logicalCounter: 0, writerId: "w-remote" as WriterId },
+            }),
+          },
+        },
+      },
+    };
+
+    // §4.10: T1 writes A -> B and stays unresolved; T2 is authored while T1's
+    // B is the newest live version, ahead of the shadow's still-unmoved A.
+    const t1 = authorLocally(synced, { kind: "exact_edit", targetIndex: 0, field, value: "B" }, base.nowMs);
+    const t2 = authorLocally(t1, { kind: "exact_edit", targetIndex: 0, field, value: "C" }, base.nowMs + 1);
+
+    const w: WorldState = { ...base, clients: { ...base.clients, [clientKey]: t2 } };
+    holds(INVARIANTS_FOR_TESTING.inv_relay_base_is_newest, w);
+  });
+
   test("inv_below_floor_needs_snapshot [§5.7]", () => {
     const base = freshWorld();
     const clientKey = Object.keys(base.clients).sort()[0];

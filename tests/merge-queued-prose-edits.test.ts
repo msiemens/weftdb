@@ -85,9 +85,8 @@ const CONFIG: ClientAuthoringConfig = {
 };
 
 /**
- * The client holds the row but no version of the field, which is the shape
- * §2.13 gives a second queued edit `base_source = PENDING` in. Its `RELAY` arm
- * outranks the unresolved-set arm wherever the shadow holds the field.
+ * The client holds the row but no version of the field, so T1's own ancestor
+ * is ABSENT and T2's §2.13 comparison has only one live candidate: T1's set.
  */
 function clientWithRowOnly(): ClientDurableState {
   const durable = initialDurableState(CLIENT_IDS[0]);
@@ -105,6 +104,35 @@ function clientWithRowOnly(): ClientDurableState {
         } as never,
       },
       fields: {},
+    },
+  };
+}
+
+const HLC_A = stamp(5, 0);
+const SYNCED_VALUE = canonical("A");
+
+/**
+ * The client holds a synced version of the field (A), so T1's ancestor is
+ * RELAY at A. T2's §2.13 comparison then has two live candidates: the
+ * unmoved shadow at A and T1's still-unresolved set at B.
+ */
+function clientWithFieldSynced(): ClientDurableState {
+  const durable = clientWithRowOnly();
+  return {
+    ...durable,
+    shadow: {
+      ...durable.shadow,
+      fields: {
+        [fieldKeyOf(ADDRESS)]: {
+          scopeId: SCOPE_ID,
+          table: TABLE,
+          rowUid: ROW_UID,
+          field: FIELD,
+          value: SYNCED_VALUE,
+          hlc: HLC_A,
+          relaySeq: 1 as RelaySeq,
+        },
+      },
     },
   };
 }
@@ -305,5 +333,37 @@ describe("§2.13 the retarget the rebase is entitled to", () => {
       opIndex: 0,
     });
     expect(chain.durable.overlay.fields[fieldKeyOf(ADDRESS)]).toBeDefined();
+  });
+});
+
+describe("§2.13 the newest live version wins the comparison, not the shadow by default", () => {
+  it("names T1's queued B, not the synced A the shadow still shows", () => {
+    const first = authorLocalMutation(clientWithFieldSynced(), editIntent("B"), CONFIG, NOW_MS);
+    if (first === null) throw new Error("T1 authoring refused");
+    const t1Id = String(first.commit.localTxnRecordId);
+    const t1Op = opOf(first.durable, t1Id);
+    if (t1Op.kind !== "set" || t1Op.mode !== "exact_base" || t1Op.base.kind !== "present") {
+      throw new Error("T1 is not an exact-base set with a present base");
+    }
+    expect(t1Op.base.hlc).toEqual(HLC_A);
+
+    const second = authorLocalMutation(first.durable, editIntent("C"), CONFIG, NOW_MS + 1);
+    if (second === null) throw new Error("T2 authoring refused");
+    const t2Id = String(second.commit.localTxnRecordId);
+    const t2Op = opOf(second.durable, t2Id);
+    const t2Meta = second.durable.pendingTransactions[t2Id].opMetadata[0];
+    if (t2Op.kind !== "set" || t2Op.mode !== "exact_base" || t2Op.base.kind !== "present") {
+      throw new Error("T2 is not an exact-base set with a present base");
+    }
+
+    expect(t2Op.base.hlc).toEqual(t1Op.hlc);
+    expect(t2Meta.baseSource).toEqual({
+      kind: "pending",
+      localTxnRecordId: first.commit.localTxnRecordId,
+      opIndex: 0,
+    });
+    expect(t2Meta.baseValue).not.toBeNull();
+    if (t2Meta.baseValue === null) throw new Error("unreachable");
+    expect(text(t2Meta.baseValue)).toBe("B");
   });
 });

@@ -297,19 +297,28 @@ module weft {
         val exact = EXACT_FIELDS.contains(d.field)
         val fromPrefix = acc.lastField.has(k)
         val presentShadow = c.shadowFields.has(k)
+        val pfs = pendingFieldWrites(c).filter(x => x.key == k)
+        val pf = pfs.fold(NO_PEND_FIELD, (a, x) => if (hlcLt(a.hlc, x.hlc)) x else a)
+        val pendingPresent = pf.dseq != 0
+        val shadowWins =
+          presentShadow and
+          (not(pendingPresent) or hlcLt(pf.hlc, c.shadowFields.get(k).hlc))
         val base =
           if (not(exact)) BLww
           else if (fromPrefix)
             BPresent({ hlc: acc.lastField.get(k).hlc,
                        hash: valHash(acc.lastField.get(k).value) })
-          else if (presentShadow)
+          else if (shadowWins)
             BPresent({ hlc: c.shadowFields.get(k).hlc,
                        hash: valHash(c.shadowFields.get(k).value) })
+          else if (pendingPresent)
+            BPresent({ hlc: pf.hlc, hash: valHash(pf.value) })
           else BAbsent
         val bsrc =
           if (not(exact)) SRC_RELAY
           else if (fromPrefix) srcPending(localId, acc.lastField.get(k).opIdx)
-          else if (presentShadow) SRC_RELAY
+          else if (shadowWins) SRC_RELAY
+          else if (pendingPresent) srcPending(pf.dseq, pf.opIdx)
           else SRC_ABSENT
         val op = OpSet({ row: row, field: d.field, value: d.value, hlc: h,
                          base: base })

@@ -1098,6 +1098,73 @@ const inv_pending_ops_hlc_increasing = inv("inv_pending_ops_hlc_increasing [§2.
 });
 
 /**
+ * §2.13. `base_source = RELAY` declares the field's newest live version as of
+ * this op's own HLC. A still-unresolved local `set` of the same field,
+ * authored earlier than this op yet naming a later version than the one
+ * RELAY declares, is a live version that already existed when this op was
+ * authored and that RELAY missed: §2.13 requires the reference to be
+ * PENDING, naming that op, not RELAY.
+ *
+ * "Authored earlier" is read off the candidate's own HLC against this op's:
+ * one writer's emitted HLCs strictly increase across its own local ops
+ * (§2.8, §2.11), so a smaller HLC on a still-unresolved set stamped by the
+ * same writer is exactly a set that writer authored first. Comparison is
+ * scoped to ops stamped by the op's own writer: §2.1 restarts a new
+ * writer's sequence, so an HLC stamped under a different writer orders
+ * against this one only by wall time, not by which was authored first.
+ *
+ * Scoped to a transaction §4.9 has never rebased. A rebase's own RELAY tag
+ * names the version the receipt just reported, which §4.9 (not this
+ * ordering) governs, and which is current knowledge no still-unresolved
+ * local set can predate.
+ */
+const inv_relay_base_is_newest = inv("inv_relay_base_is_newest [§2.13]", (w, name) => {
+  for (const [clientKey, client] of entries(w.clients)) {
+    const records = client.durable.pendingTransactions;
+    const open = entries(records).filter(([, txn]) => isOpen(txn));
+
+    for (const [key, txn] of open) {
+      if (txn.rebaseAttempts > 0) continue;
+      const body = latestBody(txn);
+      if (body === null || body.kind !== "mutation") continue;
+      const where = `client ${clientKey} txn ${key}`;
+
+      for (const meta of txn.opMetadata) {
+        if (meta.baseSource === null || meta.baseSource.kind !== "relay") continue;
+        const op = body.ops[meta.opIndex];
+        if (op === undefined || op.kind !== "set" || op.mode !== "exact_base" || op.base.kind !== "present") {
+          continue;
+        }
+        const wanted = fieldKey({ table: op.table, rowUid: op.rowUid, field: op.field });
+
+        for (const [otherKey, other] of open) {
+          const otherBody = latestBody(other);
+          if (otherBody === null || otherBody.kind !== "mutation") continue;
+
+          for (let i = 0; i < otherBody.ops.length; i += 1) {
+            const candidate = otherBody.ops[i];
+            if (otherKey === key && i === meta.opIndex) continue;
+            if (candidate.kind !== "set") continue;
+            if (fieldKey({ table: candidate.table, rowUid: candidate.rowUid, field: candidate.field }) !== wanted) {
+              continue;
+            }
+            if (candidate.hlc.writerId !== op.hlc.writerId) continue;
+            if (compareHlc(candidate.hlc, op.hlc) >= 0) continue;
+            if (compareHlc(candidate.hlc, op.base.hlc) > 0) {
+              return fail(
+                name,
+                `${where} op ${meta.opIndex}: baseSource is RELAY at ${JSON.stringify(op.base.hlc)}, but client ${clientKey} txn ${otherKey} op ${i} is an earlier-authored still-unresolved local set of the same field at the later HLC ${JSON.stringify(candidate.hlc)}`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+  return ok();
+});
+
+/**
  * §8.24. A local transaction is never automatically split into some ops
  * pending, some quarantined, some discarded.
  *
@@ -1896,6 +1963,7 @@ export function clientInvariants(config: WorldConfig): readonly WorldInvariant[]
     inv_no_writer_sequence_hole,
     inv_pending_refs_consistent,
     inv_pending_ops_hlc_increasing,
+    inv_relay_base_is_newest,
     inv_no_split_transaction,
     inv_below_floor_needs_snapshot,
     inv_cursor_bound,
@@ -1946,6 +2014,7 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     inv_no_writer_sequence_hole,
     inv_pending_refs_consistent,
     inv_pending_ops_hlc_increasing,
+    inv_relay_base_is_newest,
     inv_no_split_transaction,
     inv_below_floor_needs_snapshot,
     inv_cursor_bound,
@@ -1986,6 +2055,7 @@ export const INVARIANTS_FOR_TESTING = {
   inv_no_writer_sequence_hole,
   inv_pending_refs_consistent,
   inv_pending_ops_hlc_increasing,
+  inv_relay_base_is_newest,
   inv_no_split_transaction,
   inv_below_floor_needs_snapshot,
   inv_cursor_bound,

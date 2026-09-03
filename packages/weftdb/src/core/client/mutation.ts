@@ -173,14 +173,15 @@ function shadowBase(
 }
 
 /**
- * Inter-record exact-base ancestor from still-unresolved local writes of this
- * field, or from the pending create that opened the row.
+ * Every still-unresolved local write of this field that is a candidate
+ * exact-base ancestor: a `set` of the field, or the pending create that
+ * opened the row.
  *
- * A pending `set` of the field is the current local version, including an LWW
- * write of it: `present` at that op's HLC, PENDING naming it. Several can
- * coexist; latest HLC wins — `local_txn_record_id` order is not causal (§2.8).
- * A create with no field write is not a version: ancestor is ABSENT and
- * PENDING names the create so §2.13 retains it.
+ * A pending `set` of the field is a live version, including an LWW write of
+ * it: `present` at that op's HLC, PENDING naming it. Several can coexist;
+ * the caller picks the one with the latest HLC, since `local_txn_record_id`
+ * order is not causal (§2.8). A create with no field write is not a version:
+ * ancestor is ABSENT and PENDING names the create so §2.13 retains it.
  *
  * Same-record PENDING is `base_source` only (§2.13).
  */
@@ -239,6 +240,52 @@ function pendingFieldSource(
     return { base: { kind: "absent" }, baseValue: null, baseSource: createSrc };
   }
   return null;
+}
+
+/**
+ * §2.13 exact-base ancestor for a field write that is not the intra-attempt
+ * prefix: the newest live version of the field, whichever of the relay
+ * shadow (RELAY) or a still-unresolved local `set` (PENDING) carries the
+ * greater HLC. §4.10: a queued transaction keeps its own ancestor even when
+ * a same-field predecessor it is not authored against later moves.
+ *
+ * Falls back to a still-unresolved local `create` of the row (PENDING naming
+ * the create, ancestor ABSENT) when neither candidate exists, then to ABSENT
+ * with no dependency.
+ */
+function fieldAncestor(
+  fromShadow: { readonly base: ExactFieldBase; readonly baseValue: CanonicalBytes | null },
+  pending: {
+    readonly base: ExactFieldBase;
+    readonly baseValue: CanonicalBytes | null;
+    readonly baseSource: PendingValueSource;
+  } | null,
+): {
+  readonly base: ExactFieldBase;
+  readonly baseValue: CanonicalBytes | null;
+  readonly baseSource: PendingValueSource;
+} {
+  const shadowCandidate =
+    fromShadow.base.kind === "present"
+      ? {
+          hlc: fromShadow.base.hlc,
+          base: fromShadow.base,
+          baseValue: fromShadow.baseValue,
+          baseSource: { kind: "relay" as const },
+        }
+      : null;
+  const pendingCandidate =
+    pending !== null && pending.base.kind === "present"
+      ? { hlc: pending.base.hlc, base: pending.base, baseValue: pending.baseValue, baseSource: pending.baseSource }
+      : null;
+
+  if (shadowCandidate !== null && pendingCandidate !== null) {
+    return hlcLt(shadowCandidate.hlc, pendingCandidate.hlc) ? pendingCandidate : shadowCandidate;
+  }
+  if (shadowCandidate !== null) return shadowCandidate;
+  if (pendingCandidate !== null) return pendingCandidate;
+  if (pending !== null) return pending;
+  return { base: { kind: "absent" }, baseValue: null, baseSource: { kind: "absent" } };
 }
 
 /**
@@ -382,26 +429,21 @@ function buildOps(
         base = { kind: "present", hlc: prior.hlc, hash: prior.hash };
         baseValue = prior.value;
         baseSource = pendingSelf(localTxnRecordId, prior.opIndex);
+      } else if (source.target.kind === "created") {
+        // Opening exact-base set in the same body as the create: the field
+        // has never been written, so the ancestor is ABSENT, and PENDING
+        // names the create so §2.13 retains it.
+        base = { kind: "absent" };
+        baseValue = null;
+        baseSource = pendingSelf(localTxnRecordId, source.target.opIndex);
       } else {
-        const fromShadow = shadowBase(durable, address, config.digest);
-        base = fromShadow.base;
-        baseValue = fromShadow.baseValue;
-        baseSource = { kind: "relay" };
-        if (fromShadow.base.kind === "absent") {
-          if (source.target.kind === "created") {
-            // Opening exact-base set in the same body as the create: the
-            // field has never been written, so the ancestor is ABSENT, and
-            // PENDING names the create so §2.13 retains it.
-            baseSource = pendingSelf(localTxnRecordId, source.target.opIndex);
-          } else {
-            const pending = pendingFieldSource(durable, address, config.digest);
-            if (pending !== null) {
-              base = pending.base;
-              baseValue = pending.baseValue;
-              baseSource = pending.baseSource;
-            }
-          }
-        }
+        const resolved = fieldAncestor(
+          shadowBase(durable, address, config.digest),
+          pendingFieldSource(durable, address, config.digest),
+        );
+        base = resolved.base;
+        baseValue = resolved.baseValue;
+        baseSource = resolved.baseSource;
       }
       ops.push({
         kind: "set",

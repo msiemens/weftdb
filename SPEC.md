@@ -857,16 +857,15 @@ this body already wrote the field
     → PENDING(this record, that op)
     → present at that op's HLC
 
-else the relay shadow holds the field
-    → RELAY
-    → present at the shadow version
-
-else a still-unresolved local `set` of the field exists
-    (including an LWW write of it)
-    → PENDING(that record, that op)
-    → present at that op's HLC
-    → several can coexist; latest HLC wins
-    → local_txn_record_id order is not causal (§2.8)
+else the newest of:
+    the relay shadow, if it holds the field
+        → RELAY, present at the shadow version
+    every still-unresolved local `set` of the field
+        (including an LWW write of it)
+        → PENDING(that record, that op), present at that op's HLC
+        → several can coexist
+        → local_txn_record_id order is not causal (§2.8)
+    → compared by HLC; the greater wins regardless of which side it is
 
 else a still-unresolved local `create` of the row exists
     → ABSENT
@@ -877,7 +876,7 @@ else
     → ABSENT
 ```
 
-The first arm is intra-attempt prefix. The unresolved-`set` arm is §4.10: a different queued transaction.
+The first arm is intra-attempt prefix. The comparison arm is §4.10: a shadow version and a queued transaction's version compete on HLC alone, so a stale shadow does not win merely for being the shadow, and a queued transaction's ancestor does not move just because the shadow later catches up past it.
 
 #### No expected-register operand
 
