@@ -371,13 +371,19 @@ function probeMessageId() {
 // Shrinking evidence
 // ===========================================================================
 
+/** A genesis client's `local_mutation`, its handshake request, the response, then the push. */
+const GENESIS_MINIMUM_COMMANDS = 4;
+
 describe("shrinking", () => {
   /**
-   * Injected defect that needs two local transactions, so the minimum is two
-   * commands. If shrinking only removed trailing commands or only simplified
-   * draw values, this would still report a long sequence.
+   * Injected defect that needs two local transactions. A grounded client
+   * reaches that in two commands. §2.12 holds a genesis client's writes until
+   * a handshake completes, so `c3` needs its request and response delivered
+   * first and cannot go below four. Which client the search lands on is not
+   * fixed, so both minima count. If shrinking only removed trailing commands
+   * or only simplified draw values, this would still report a long sequence.
    */
-  test("a two-command defect shrinks to a two-command counterexample", () => {
+  test("a two-command defect shrinks to a minimal counterexample", () => {
     const saboteur = createWorldModel<DemoMutation>({
       // §7.13 authoring lives in the client core. Sabotaging the world's
       // mutation model would only change application intent, and the core
@@ -414,10 +420,9 @@ describe("shrinking", () => {
     const found = shrinkCounterexample(saboteur, 300);
     assert.ok(found !== null, "the injected defect was never found");
     const shrunk = found.draws;
-    assert.strictEqual(
-      shrunk.length,
-      2,
-      `expected a minimal 2-command counterexample, got ${shrunk.length}:\n${found.report}`,
+    assert.ok(
+      shrunk.length <= GENESIS_MINIMUM_COMMANDS,
+      `expected at most ${GENESIS_MINIMUM_COMMANDS} commands, got ${shrunk.length}:\n${found.report}`,
     );
 
     // The replayed counterexample must be readable. Raw shrunk draw
