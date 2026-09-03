@@ -12,6 +12,7 @@ import { reactiveSqlQuery, type LocalRow, type ReactiveSqlQuery } from "../query
 import type { RowSource } from "../query/index.ts";
 import type { CompiledQuery } from "../query/index.ts";
 import { MutationError, type ChangeSet } from "../api.ts";
+import { createSerialQueue, type SerialQueue } from "../shared/serial-queue.ts";
 import {
   SCHEMA_MISMATCH_ERROR_NAME,
   type Endpoint,
@@ -80,6 +81,12 @@ export class SharedDatabase {
    * not leaked.
    */
   #txnOwner: HostConnection | null = null;
+  /**
+   * `#broadcast` is fire-and-forget from `observeChanges` and from
+   * `#broadcastStatusIfChanged`, so overlapping calls are tail-chained to
+   * keep a slower earlier broadcast from overwriting a faster later one.
+   */
+  readonly #broadcastQueue: SerialQueue = createSerialQueue();
 
   constructor(options: SharedDatabaseOptions) {
     this.#host = options.host;
@@ -90,7 +97,7 @@ export class SharedDatabase {
     // Seed so the first post-request check after a no-op does not broadcast.
     this.#lastStatusJson = JSON.stringify(options.host.status());
     this.#unobserve = options.host.observeChanges((change) => {
-      void this.#broadcast(change);
+      void this.#broadcastQueue.run(() => this.#broadcast(change));
     });
     const debug = options.host.debug;
     this.#unobserveWire =
@@ -381,7 +388,7 @@ export class SharedDatabase {
   #broadcastStatusIfChanged(): void {
     const json = JSON.stringify(this.#host.status());
     if (json === this.#lastStatusJson) return;
-    void this.#broadcast(null);
+    void this.#broadcastQueue.run(() => this.#broadcast(null));
   }
 
   #pushWire(event: WorkerWirePush["event"]): void {

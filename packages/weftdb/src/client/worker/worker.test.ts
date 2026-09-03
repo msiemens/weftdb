@@ -59,6 +59,34 @@ function row(tableName: TableName, rowUid: RowUid, rev: number, title: string): 
   return { tableName, rowUid, rev, liveness: "live", fields: new Map([["title" as never, title]]) };
 }
 
+/**
+ * `select`'s delay is consumed in call order, one entry per call, so a test
+ * can make one `#broadcast` slower than the one triggered after it.
+ */
+class DelayedRowSource implements RowSource {
+  readonly table = new Map<RowUid, LocalRow>();
+  readonly #delaysMs: number[];
+
+  constructor(delaysMs: readonly number[]) {
+    this.#delaysMs = [...delaysMs];
+  }
+
+  async select(query: { readonly tableName: TableName }): Promise<readonly RowUid[]> {
+    const delayMs = this.#delaysMs.shift() ?? 0;
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    return [...this.table.values()].filter((row) => row.tableName === query.tableName).map((row) => row.rowUid);
+  }
+
+  fetch(_tableName: TableName, rowUids: readonly RowUid[]): Promise<ReadonlyMap<RowUid, LocalRow>> {
+    const out = new Map<RowUid, LocalRow>();
+    for (const id of rowUids) {
+      const found = this.table.get(id);
+      if (found !== undefined) out.set(id, found);
+    }
+    return Promise.resolve(out);
+  }
+}
+
 const TABLE = "todos" as TableName;
 const QUERY: CompiledQuery = {
   sql: `select _weft_row_uid from todos where _weft_liveness_state = 'live'`,
@@ -240,6 +268,34 @@ describe("router, database, and mirror", () => {
     fixture.host.fireChange(fakeChangeSet());
     await waitForTick();
     expect(tab.rows.get(`${TABLE}\0row-1`)).toBeUndefined();
+
+    tab.dispose();
+  });
+
+  it("tail-chains overlapping broadcasts instead of racing", async () => {
+    const rowSource = new DelayedRowSource([0, 30, 0]);
+    const host = new FakeDatabaseHost();
+    const router = new DatabaseRouter({
+      openDatabase: (): Promise<OpenedDatabase> =>
+        Promise.resolve({ host, rows: rowSource, schemaHash: SCHEMA_HASH, close: () => Promise.resolve() }),
+    });
+
+    const tab = connectTab(router);
+    await tab.hydrate();
+    const query = reactiveSqlQuery({ tableName: TABLE, query: QUERY });
+    // Consumes the first (0ms) delay; the two changes below get the other two.
+    await tab.watch(query);
+
+    const seen: number[] = [];
+    tab.observeChanges((change) => seen.push(change.revision));
+
+    // The first change is slow (30ms); the second, triggered right after, is
+    // fast (0ms). Without serialization the second's push would arrive first.
+    host.fireChange(fakeChangeSet({ revision: 1 as never }));
+    host.fireChange(fakeChangeSet({ revision: 2 as never }));
+
+    await waitFor(() => seen.length === 2);
+    expect(seen).toEqual([1, 2]);
 
     tab.dispose();
   });

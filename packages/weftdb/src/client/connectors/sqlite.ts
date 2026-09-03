@@ -126,12 +126,42 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
         ...(openOptions.onError === undefined ? {} : { onError: openOptions.onError }),
       });
 
-      const cache = new RowCache(options.executor, schema);
-      await cache.prime();
-      // §5.9 delivery is after the durable commit, so this cannot see unpersisted state.
-      const feed = runtime.observe((notice) => {
-        void cache.apply(diffChanges(notice));
-      });
+      // A caller that never reads `query` (e.g. the SharedWorker host, which
+      // only takes `host`/`rows`) must not pay for a table scan or an
+      // ongoing diff-and-apply subscription. `ensureCache` defers both until
+      // the first real access through `query`.
+      let cache: RowCache | null = null;
+      let cacheContext: QueryContext | null = null;
+      let cacheReady: Promise<void> | null = null;
+      let feed: { unsubscribe: () => void } | null = null;
+
+      const ensureCache = (): QueryContext => {
+        if (cache !== null && cacheContext !== null) return cacheContext;
+        const created = new RowCache(options.executor, schema);
+        const context = created.context();
+        cache = created;
+        cacheContext = context;
+        cacheReady = created.prime().then(() => {
+          // §5.9 delivery is after the durable commit, so this cannot see unpersisted state.
+          feed = runtime.observe((notice) => {
+            void created.apply(diffChanges(notice));
+          });
+        });
+        return context;
+      };
+
+      const query: QueryContext = {
+        get engine() {
+          return ensureCache().engine;
+        },
+        get rows() {
+          return ensureCache().rows;
+        },
+        select: (q) => ensureCache().select(q),
+        watch: (q) => ensureCache().watch(q),
+        unwatch: (q) => cacheContext?.unwatch(q),
+        once: (q) => ensureCache().once(q),
+      };
 
       return {
         host: localHost(
@@ -139,14 +169,15 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
           schema,
           prepared.log === null ? undefined : { debug: createLocalDebug(runtime, schema, prepared.log, nowMs) },
         ),
-        query: cache.context(),
+        query,
         // Same executor and schema as the local cache so worker and in-process
         // queries decode rows identically.
         rows: sqliteRowSource(options.executor, schema),
         dispose: async () => {
-          feed.unsubscribe();
+          if (cacheReady !== null) await cacheReady;
+          feed?.unsubscribe();
           await runtime.stop();
-          await cache.dispose();
+          if (cache !== null) await cache.dispose();
           asClosable(dialed)?.close();
           lock.release();
         },

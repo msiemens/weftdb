@@ -9,7 +9,7 @@
  *
  * Runs against `node:sqlite` through `asyncSqlExecutor`.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { ChangeSet, ChangedRow } from "../api.ts";
 import type { FieldName, Revision, RowUid, ScopeId, TableName } from "../../core/protocol/index.ts";
@@ -20,7 +20,11 @@ import { defineSchema, S } from "../../codegen/dsl.ts";
 import { installClientSchema } from "../persistence/sqlite.ts";
 import { reactiveSqlQuery, type ReactiveSqlQuery } from "../query/index.ts";
 import { LIVENESS_STATE_COLUMN } from "../query/index.ts";
-import { RowCache } from "./sqlite.ts";
+import { RowCache, sqlite } from "./sqlite.ts";
+import { configureClient } from "../open.ts";
+import type { RelayTransport } from "../transport/relay.ts";
+import type { MessageTransport } from "../../shared/transport.ts";
+import type { DatabaseIdentity } from "../storage/database-key.ts";
 
 const NOTES = "notes" as TableName;
 const TAGS = "tags" as TableName;
@@ -31,6 +35,53 @@ const definition = defineSchema({
 });
 
 const schema = buildSchemaDescriptor(definition, { scopeId: "scope-1" as ScopeId });
+
+/** Type-level face of `definition`, for `configureClient`'s `S extends SchemaShape`. */
+type Shape = {
+  readonly notes: { readonly row: { readonly title: string; readonly pinned: boolean } };
+  readonly tags: { readonly row: { readonly label: string } };
+};
+
+/** A fresh identity per `sqlite()` open, because the runtime lock is process-wide. */
+let scopeCounter = 0;
+function freshIdentity(): DatabaseIdentity {
+  scopeCounter += 1;
+  return { namespace: "test", scopeId: `scope-${String(scopeCounter)}` };
+}
+
+function schemaFor(id: DatabaseIdentity) {
+  return buildSchemaDescriptor(definition, { scopeId: id.scopeId as ScopeId });
+}
+
+function silentTransport(): MessageTransport {
+  return {
+    send: () => Promise.resolve(),
+    subscribe: () => () => {},
+  };
+}
+
+function silentRelay(): RelayTransport {
+  return () => silentTransport();
+}
+
+function memoryExecutor() {
+  return asyncSqlExecutor(openSqliteExecutor(":memory:"));
+}
+
+/** Records every `all()` statement's SQL text, so a full-table scan is detectable. */
+function recordingExecutor(inner: AsyncSqlExecutor): { readonly executor: AsyncSqlExecutor; readonly sqls: string[] } {
+  const sqls: string[] = [];
+  return {
+    executor: {
+      ...inner,
+      all: <Decoded>(statement: SqlStatement<Decoded>) => {
+        sqls.push(statement.sql);
+        return inner.all(statement);
+      },
+    },
+    sqls,
+  };
+}
 
 /** Query emitted by a generated live-notes hook. */
 function liveNotes(): ReactiveSqlQuery {
@@ -333,5 +384,78 @@ describe("RowCache.apply failure isolation", () => {
     await cache.apply(changeSet([changedRow(NOTES, "note-2", { visibleFields: ["title" as FieldName] })]));
 
     expect(rendered(context, query)).toEqual(["note-2"]);
+  });
+});
+
+describe("sqlite() connector: lazy `query`", () => {
+  it("never scans a table when only `host`/`rows` are used", async () => {
+    const id = freshIdentity();
+    const record = recordingExecutor(memoryExecutor());
+    const connector = sqlite({ executor: record.executor, definition, relay: silentRelay() });
+    const opened = await connector(id, schemaFor(id), {});
+    await opened.host.start();
+
+    expect(opened.host.status()).toBeDefined();
+    expect(record.sqls.some((sql) => sql.includes('FROM "notes"'))).toBe(false);
+    expect(record.sqls.some((sql) => sql.includes('FROM "tags"'))).toBe(false);
+
+    await opened.dispose();
+  });
+
+  it("disposes cleanly when `query` was never touched", async () => {
+    const id = freshIdentity();
+    const connector = sqlite({ executor: memoryExecutor(), definition, relay: silentRelay() });
+    const opened = await connector(id, schemaFor(id), {});
+
+    await expect(opened.dispose()).resolves.toBeUndefined();
+  });
+
+  it("scans on first `watch` and reads correctly primed rows", async () => {
+    const id = freshIdentity();
+    const executor = memoryExecutor();
+    await installClientSchema(executor, definition);
+    await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
+
+    const record = recordingExecutor(executor);
+    const connector = sqlite({ executor: record.executor, definition, relay: silentRelay() });
+    const opened = await connector(id, schemaFor(id), {});
+    expect(record.sqls.some((sql) => sql.includes('FROM "notes"'))).toBe(false);
+
+    const query = liveNotes();
+    await opened.query.watch(query);
+
+    expect(record.sqls.some((sql) => sql.includes('FROM "notes"'))).toBe(true);
+    expect(rendered(opened.query, query)).toEqual(["note-1"]);
+
+    await opened.dispose();
+  });
+});
+
+describe("sqlite() connector: `query` touched by an in-process caller", () => {
+  it("primes transparently, then stays live across a real commit", async () => {
+    const id = freshIdentity();
+    const client = configureClient<Shape>({
+      schema: () => schemaFor(id),
+      storage: sqlite({ executor: memoryExecutor(), definition, relay: silentRelay() }),
+      namespace: `test-${id.scopeId}`,
+    });
+    const db = await client.open(id.scopeId);
+    await db.start();
+
+    const first = await db.create("notes", { title: "first", pinned: false });
+    const firstUid = first.rowUid;
+    if (firstUid === null) throw new Error("expected a physical rowUid");
+    const query = liveNotes();
+    await db.query.watch(query);
+    expect(rendered(db.query, query)).toEqual([firstUid]);
+
+    const second = await db.create("notes", { title: "second", pinned: false });
+    const secondUid = second.rowUid;
+    if (secondUid === null) throw new Error("expected a physical rowUid");
+    await vi.waitFor(() => {
+      expect(rendered(db.query, query)).toEqual([firstUid, secondUid].sort());
+    });
+
+    await db.close();
   });
 });
