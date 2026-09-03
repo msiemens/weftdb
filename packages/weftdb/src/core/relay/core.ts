@@ -219,10 +219,10 @@ const failStaged = (st: StagedState, failure: StagedFailure): StagedState => ({ 
 
 const reject = (
   st: StagedState,
-  code: RejectedOutcome["code"],
+  disposition: RejectedOutcome["disposition"],
   opIndex: number | null,
   detail: string | null,
-): StagedState => failStaged(st, { kind: "rejected", code, failedOpIndex: opIndex, detail });
+): StagedState => failStaged(st, { kind: "rejected", disposition, failedOpIndex: opIndex, detail });
 
 const disposed = (st: StagedState, d: OpDisposition): readonly OpDisposition[] => [...st.dispositions, d];
 
@@ -630,14 +630,14 @@ export function applyAckWatermark(
  * state (correct) or a stale pre-lock snapshot (§8.1 violation) and the
  * difference is observable.
  */
-export interface Auth {
+export interface WriterAuthority {
   readonly known: boolean;
   readonly writer: WriterState | null;
   readonly epoch: Epoch;
   readonly schemaGeneration: SchemaGeneration;
 }
 
-export function authOf(state: RelayState, scope: ScopeState, writerId: WriterId): Auth {
+export function authOf(state: RelayState, scope: ScopeState, writerId: WriterId): WriterAuthority {
   const writer = state.writers[writerKey(scope.scopeId, writerId)] ?? null;
   return {
     known: writer !== null,
@@ -654,11 +654,11 @@ export interface PushOutcome {
 
 const pushError = (
   state: RelayState,
-  code: Extract<PushResponse, { kind: "push_protocol_error" }>["code"],
+  disposition: Extract<PushResponse, { kind: "push_protocol_error" }>["disposition"],
   detail: string | null = null,
 ): PushOutcome => ({
   state,
-  response: { kind: "push_protocol_error", code, detail },
+  response: { kind: "push_protocol_error", disposition, detail },
 });
 
 /**
@@ -678,7 +678,7 @@ export function relayPush(
 export function relayPushWith(
   state0: RelayState,
   scope0: ScopeState,
-  auth: Auth,
+  auth: WriterAuthority,
   recheckReceipts: boolean,
   req: PushRequest,
   config: RelayConfig,
@@ -833,9 +833,9 @@ export function relayPull(state: RelayState, scope: ScopeState, req: PullRequest
   const throughSeq = scope.relaySeq;
   const tombstoneFloorSeq = scope.tombstoneFloorSeq;
 
-  const refuse = (refusal: PullRefusalCode): PullResponse => ({
+  const refuse = (disposition: PullRefusalCode): PullResponse => ({
     kind: "pull",
-    refusal,
+    disposition,
     epoch: scope.epoch,
     schemaGeneration: scope.schemaGeneration,
     fromSeq: req.fromSeq,
@@ -866,7 +866,7 @@ export function relayPull(state: RelayState, scope: ScopeState, req: PullRequest
 
   return {
     kind: "pull",
-    refusal: null,
+    disposition: null,
     epoch: scope.epoch,
     schemaGeneration: scope.schemaGeneration,
     fromSeq: req.fromSeq,
@@ -1298,13 +1298,13 @@ export function relayRetireWriter(
   if (w === undefined || w.fence !== req.writerFence || w.epoch !== scope.epoch) {
     return {
       state,
-      response: { kind: "retire_writer", status: "stale_writer_fence", writerId: req.writerId },
+      response: { kind: "retire_writer", disposition: "stale_writer_fence", writerId: req.writerId },
     };
   }
   if (w.status === "retired") {
     return {
       state,
-      response: { kind: "retire_writer", status: "already_retired", writerId: req.writerId },
+      response: { kind: "retire_writer", disposition: "already_retired", writerId: req.writerId },
     };
   }
   return {
@@ -1312,7 +1312,7 @@ export function relayRetireWriter(
       ...state,
       writers: { ...state.writers, [wk]: { ...w, status: "retired", lastSeenRelayMs: nowMs } },
     },
-    response: { kind: "retire_writer", status: "retired", writerId: req.writerId },
+    response: { kind: "retire_writer", disposition: "retired", writerId: req.writerId },
   };
 }
 
@@ -1331,13 +1331,13 @@ export function relayTxnStatus(state: RelayState, scope: ScopeState, req: TxnSta
   // §3.18 an old writer is automatically invalid in a new epoch; with no
   // matching retained receipt the historical question is unanswerable.
   if (w === undefined || w.epoch !== scope.epoch) {
-    return { ...base, status: "unknown_after_epoch_reset" };
+    return { ...base, disposition: "unknown_after_epoch_reset" };
   }
   if (w.fence !== req.writerFence) {
     // §3.13 step 2/3: the read must happen under the freshly acquired fence.
-    return { ...base, status: "stale_writer_fence" };
+    return { ...base, disposition: "stale_writer_fence" };
   }
-  if (w.status === "retired") return { ...base, status: "writer_retired" }; // §3.7
+  if (w.status === "retired") return { ...base, disposition: "writer_retired" }; // §3.7
 
   const prefix = receiptPrefix(scope.scopeId, req.writerId);
   const slotReceipts = Object.entries(state.receipts)
@@ -1346,24 +1346,24 @@ export function relayTxnStatus(state: RelayState, scope: ScopeState, req: TxnSta
 
   // Latest retained receipt for the slot answers directly.
   const terminal = slotReceipts.find((r) => r.terminal);
-  if (terminal !== undefined) return { ...base, status: "terminal_receipt", receipt: terminal };
+  if (terminal !== undefined) return { ...base, disposition: "terminal_receipt", receipt: terminal };
   const retryable = slotReceipts.reduce<AttemptReceipt | null>(
     (acc, r) => (acc === null || r.attemptNo > acc.attemptNo ? r : acc),
     null,
   );
-  if (retryable !== null) return { ...base, status: "retryable_receipt", receipt: retryable };
+  if (retryable !== null) return { ...base, disposition: "retryable_receipt", receipt: retryable };
 
   // §3.15 the slot is terminal but the detailed receipt has been GC'd.
   if (req.deviceTxnSeq <= w.processedTxnSeq) {
-    return { ...base, status: "terminal_receipt_gone" };
+    return { ...base, disposition: "terminal_receipt_gone" };
   }
   // §3.14 the slot is bound to a different logical transaction.
   if (w.openSlot !== null && req.deviceTxnSeq === w.processedTxnSeq + 1) {
-    return { ...base, status: "writer_state_diverged" };
+    return { ...base, disposition: "writer_state_diverged" };
   }
   // §3.13 no matching receipt, no foreign/bound identity, slot not terminal,
   // read under a fence above every transmission fence.
-  return { ...base, status: "not_processed", observedFence: w.fence };
+  return { ...base, disposition: "not_processed", observedFence: w.fence };
 }
 
 // =====================================================================
@@ -1463,7 +1463,7 @@ export function createRelayProtocol(config: RelayConfig): RelayProtocol {
                   requestId: envelope.requestId,
                   body: {
                     kind: "push_protocol_error",
-                    code: "scope_forbidden",
+                    disposition: "scope_forbidden",
                     detail: null,
                   } satisfies SessionRelayBody,
                 }),

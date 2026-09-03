@@ -89,3 +89,8 @@ function formatValue(value: string | number | boolean | null): string {
 
 /** Default logger: `WEFT_LOG` (or `info`) and above, one line per call on stderr. */
 export const stderrLogger: Logger = createLogger();
+
+/** A caught value's message for a log field; never a stack trace or field value. */
+export function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

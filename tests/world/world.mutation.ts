@@ -16,10 +16,10 @@
 import {
   authOf,
   relayPushWith,
-  type Auth,
   type RelayConfig,
   type RelayState,
   type ScopeState,
+  type WriterAuthority,
   type WriterState,
 } from "../../packages/weftdb/src/core/relay/index.ts";
 import type {
@@ -349,7 +349,7 @@ interface MutationPlan {
   /** The state the commit actually runs against. */
   readonly relayB: RelayState;
   /** Authority snapshot taken before the change. */
-  readonly auth: Auth;
+  readonly auth: WriterAuthority;
   /** Scope handed to the commit; stale only in the sequence-allocation case. */
   readonly scope: ScopeState;
   readonly request: PushRequest;
@@ -653,7 +653,7 @@ export function runMutation(
     refused: outcome.response.kind !== "push_receipt",
     responseKind:
       outcome.response.kind === "push_protocol_error"
-        ? `push_protocol_error:${outcome.response.code}`
+        ? `push_protocol_error:${outcome.response.disposition}`
         : outcome.response.kind,
     caughtBy,
   };

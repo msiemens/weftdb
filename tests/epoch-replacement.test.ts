@@ -216,7 +216,7 @@ describe("§3.13 a status read that reports an epoch reset", () => {
         requestId: REQUEST,
         body: {
           kind: "txn_status",
-          status: "unknown_after_epoch_reset",
+          disposition: "unknown_after_epoch_reset",
           writerId: WRITER,
           deviceTxnSeq: 1 as DeviceTxnSeq,
         },
@@ -246,7 +246,7 @@ describe("§3.13 a status read that reports an epoch reset", () => {
         requestId: REQUEST,
         body: {
           kind: "txn_status",
-          status: "unknown_after_epoch_reset",
+          disposition: "unknown_after_epoch_reset",
           writerId: WRITER,
           deviceTxnSeq: 1 as DeviceTxnSeq,
         },

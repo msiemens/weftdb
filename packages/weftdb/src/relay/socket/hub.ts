@@ -21,7 +21,7 @@ import type { ClientEnvelope, ClientId, RelayEnvelope, ScopeId } from "../../cor
 import type { Authenticator, RelayResponseSink, RelayRuntime } from "../runtime.ts";
 import { AuthenticationError } from "../auth/jwt.ts";
 import { decodeClientEnvelope, envelopeScope, responseOutcome, toWireJson } from "../http/handler.ts";
-import { stderrLogger, type Logger } from "../log.ts";
+import { describeError, stderrLogger, type Logger } from "../log.ts";
 import {
   CLOSE,
   decodeFrame,
@@ -466,10 +466,6 @@ function refuseAfterUpgrade(socket: Duplex, key: string, detail: string): boolea
   socket.write(encodeClose(POLICY_VIOLATION, reason));
   socket.end();
   return false;
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** Best-effort `kind` from a value that failed to decode as a `ClientEnvelope`. */

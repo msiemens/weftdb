@@ -591,7 +591,7 @@ export async function openRawSession(exchange: EnvelopeExchange, scopeId: string
       if (reply.kind !== "session_envelope" || reply.body.kind !== "pull") {
         throw new Error("the relay answered a pull with something else");
       }
-      if (reply.body.refusal !== null) throw new Error(`the relay refused a pull: ${reply.body.refusal}`);
+      if (reply.body.disposition !== null) throw new Error(`the relay refused a pull: ${reply.body.disposition}`);
       return reply.body;
     },
     snapshot: async () => {

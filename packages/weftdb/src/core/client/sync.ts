@@ -41,7 +41,7 @@ import {
   type StatusScan,
 } from "./types.ts";
 
-import { currentAttempt, isSettled } from "./core.ts";
+import { currentAttempt, firstPendingBySeq, isSettled } from "./core.ts";
 
 // =====================================================================
 // Configuration
@@ -104,17 +104,15 @@ const MAX_REQUESTS_PER_WAKE = 6;
  * sent.
  */
 export function earliestTransmittableSlot(durable: ClientDurableState): PendingTransaction | null {
-  let best: PendingTransaction | null = null;
-  for (const txn of Object.values(durable.pendingTransactions)) {
-    if (txn.slotState.kind !== "unprocessed") continue;
-    if (txn.recoveryClassification !== null) continue;
-    if (txn.writerId !== durable.writerId) continue;
+  return firstPendingBySeq(durable, (_id, txn) => {
+    if (txn.slotState.kind !== "unprocessed") return null;
+    if (txn.recoveryClassification !== null) return null;
+    if (txn.writerId !== durable.writerId) return null;
     const attempt = currentAttempt(txn);
-    if (attempt === null) continue;
-    if (txn.withdrawnTo !== null && attempt.semanticBody.kind !== "abort") continue;
-    if (best === null || txn.deviceTxnSeq < best.deviceTxnSeq) best = txn;
-  }
-  return best;
+    if (attempt === null) return null;
+    if (txn.withdrawnTo !== null && attempt.semanticBody.kind !== "abort") return null;
+    return txn;
+  });
 }
 
 /**
@@ -123,23 +121,21 @@ export function earliestTransmittableSlot(durable: ClientDurableState): PendingT
  * this: retirement cannot create another state transition.
  */
 function rewindAbortInFlight(durable: ClientDurableState): PendingTransaction | null {
-  let best: PendingTransaction | null = null;
-  for (const txn of Object.values(durable.pendingTransactions)) {
-    if (txn.writerId !== durable.writerId) continue;
-    if (txn.slotState.kind !== "unprocessed") continue;
+  return firstPendingBySeq(durable, (_id, txn) => {
+    if (txn.writerId !== durable.writerId) return null;
+    if (txn.slotState.kind !== "unprocessed") return null;
     const body = currentAttempt(txn)?.semanticBody;
-    if (body === undefined || body.kind !== "abort") continue;
-    if (best === null || txn.deviceTxnSeq < best.deviceTxnSeq) best = txn;
-  }
-  return best;
+    return body !== undefined && body.kind === "abort" ? txn : null;
+  });
 }
 
 function hasBoundRetryable(durable: ClientDurableState): boolean {
-  for (const txn of Object.values(durable.pendingTransactions)) {
-    if (txn.writerId !== durable.writerId || isSettled(txn)) continue;
-    if (txn.slotState.kind === "retryable") return true;
-  }
-  return false;
+  return (
+    firstPendingBySeq(durable, (_id, txn) => {
+      if (txn.writerId !== durable.writerId || isSettled(txn)) return null;
+      return txn.slotState.kind === "retryable" ? txn : null;
+    }) !== null
+  );
 }
 
 /** §3.11's map, read for one writer. Absent is zero, which acknowledges nothing. */

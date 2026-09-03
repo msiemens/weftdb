@@ -6,10 +6,12 @@
 import { randomUUID } from "node:crypto";
 import type { AuthContext } from "../../core/relay/index.ts";
 import type { ClientEnvelope, ClientId, RelayEnvelope, ScopeId } from "../../core/protocol/index.ts";
-import type { Authenticator, RelayResponseSink, RelayRuntime } from "../runtime.ts";
+import { envelopeScope, type Authenticator, type RelayResponseSink, type RelayRuntime } from "../runtime.ts";
 import { AuthenticationError } from "../auth/jwt.ts";
 import { fromWireJson, toWireJson } from "../../shared/codec/envelope-json.ts";
-import { stderrLogger, type Logger } from "../log.ts";
+import { describeError, stderrLogger, type Logger } from "../log.ts";
+
+export { envelopeScope };
 
 // Re-exported so the socket hub can use the shared codec without importing `shared/codec`.
 export { fromWireJson, toWireJson };
@@ -51,17 +53,8 @@ export function authContext(subject: string, scopes: readonly string[]): AuthCon
 }
 
 /**
- * Best-effort scope for diagnostics. `decodeClientEnvelope` only checks
- * `kind`/`requestId`, so this must not throw: it runs before `handle` and
- * outside any `try`/`catch`.
- */
-export function envelopeScope(envelope: ClientEnvelope): ScopeId | undefined {
-  return envelope.kind === "handshake_envelope" ? envelope.body?.scopeId : envelope.scopeId;
-}
-
-/**
- * Safe-to-log outcome for a `RelayEnvelope`: disposition, receipt kind, or
- * status/code. Never field values or canonical bytes.
+ * Safe-to-log outcome for a `RelayEnvelope`: disposition, or receipt kind.
+ * Never field values or canonical bytes.
  */
 export function responseOutcome(envelope: RelayEnvelope): string {
   if (envelope.kind === "handshake_envelope") return envelope.body.disposition;
@@ -73,26 +66,22 @@ export function responseOutcome(envelope: RelayEnvelope): string {
     case "push_receipt":
       return body.receipt.outcome.kind;
     case "push_protocol_error":
-      return body.code;
+      return body.disposition;
     case "attempt_identity_conflict":
       return "attempt_identity_conflict";
     case "txn_status":
-      return body.status;
+      return body.disposition;
     case "pull":
-      return body.refusal ?? "ok";
+      return body.disposition ?? "ok";
     case "snapshot":
       return "ok";
     case "retire_writer":
-      return body.status;
+      return body.disposition;
   }
 }
 
 function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export interface RelayHttpHandlerOptions {

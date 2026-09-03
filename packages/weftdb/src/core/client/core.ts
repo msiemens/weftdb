@@ -119,6 +119,24 @@ export function currentAttempt(txn: PendingTransaction): PersistedAttempt | null
 }
 
 /**
+ * §3.11/§4.9 process pending slots in `deviceTxnSeq` order. The first
+ * non-null result of `fn`, tried smallest sequence first.
+ */
+export function firstPendingBySeq<T>(
+  durable: ClientDurableState,
+  fn: (id: string, txn: PendingTransaction) => T | null,
+): T | null {
+  const ordered = Object.entries(durable.pendingTransactions).sort(
+    (a, b) => (a[1].deviceTxnSeq as number) - (b[1].deviceTxnSeq as number),
+  );
+  for (const [id, txn] of ordered) {
+    const result = fn(id, txn);
+    if (result !== null) return result;
+  }
+  return null;
+}
+
+/**
  * §2.13 dependency provenance for one op. Lookup is by `opIndex`, not array
  * position, because the two arrays are not assumed aligned.
  */
@@ -314,6 +332,38 @@ export const overlayRowEntry = (record: RowRecord): OverlayRowValue => ({
 });
 
 /**
+ * Overlay entries a batch of ops writes, merged onto `overlay`. §2.12: a
+ * `create`/`delete`/`restore` owns the row's visible liveness; a `set` owns
+ * one field's value.
+ */
+export function overlayFromOps(overlay: ApplicationOverlay, ops: readonly MutationOp[]): ApplicationOverlay {
+  const fields = { ...overlay.fields };
+  const rows = { ...overlay.rows };
+  for (const op of ops) {
+    const row = { table: op.table, rowUid: op.rowUid };
+    switch (op.kind) {
+      case "create":
+        rows[rowKeyOf(row)] = { ...row, liveness: "live" };
+        break;
+      case "set":
+        fields[fieldKeyOf({ ...row, field: op.field })] = {
+          ...row,
+          field: op.field,
+          value: op.value,
+        };
+        break;
+      case "delete":
+        rows[rowKeyOf(row)] = { ...row, liveness: "deleted" };
+        break;
+      case "restore":
+        rows[rowKeyOf(row)] = { ...row, liveness: "live" };
+        break;
+    }
+  }
+  return { fields, rows };
+}
+
+/**
  * Overlay from the new shadow. Unowned keys take the authoritative value;
  * owned keys keep the client's (read-your-own-writes) until settlement (§5.5).
  * Fields and rows follow the same rule. §2.12 puts domain and `_weft_relay_*`
@@ -457,7 +507,7 @@ function quarantineReasonFor(receipt: AttemptReceipt): QuarantinedIntent["reason
     }
   }
   if (receipt.outcome.kind !== "rejected") return "other";
-  switch (receipt.outcome.code) {
+  switch (receipt.outcome.disposition) {
     case "missing_row":
       return "missing_row";
     case "protocol_retry_cap_exceeded":
@@ -752,7 +802,7 @@ export function classifyFromTxnStatus(
   response: Extract<TxnStatusResponse, { kind: "txn_status" }>,
   txn: PendingTransaction,
 ): RecoveryClassification | null {
-  switch (response.status) {
+  switch (response.disposition) {
     case "not_processed":
       return "proven_unprocessed";
 
@@ -1041,7 +1091,7 @@ function admitPull(
   carrier: ActiveCarrier,
   body: Extract<SessionRelayBody, { kind: "pull" }>,
 ): ClientTransition {
-  if (body.refusal !== null) {
+  if (body.disposition !== null) {
     // Pull-admission refusals, and the one recovery that discharges each:
     //
     //   cursor_below_tombstone_floor  §5.7. A hard purge was missed, so only a
@@ -1059,10 +1109,10 @@ function admitPull(
     //                                 §7.5 handshake is the only place a
     //                                 generation is established.
     const needsSnapshot =
-      body.refusal === "cursor_below_tombstone_floor" ||
-      body.refusal === "cursor_ahead" ||
-      body.refusal === "epoch_mismatch";
-    const needsHandshake = body.refusal === "epoch_mismatch" || body.refusal === "schema_generation_changed";
+      body.disposition === "cursor_below_tombstone_floor" ||
+      body.disposition === "cursor_ahead" ||
+      body.disposition === "epoch_mismatch";
+    const needsHandshake = body.disposition === "epoch_mismatch" || body.disposition === "schema_generation_changed";
     const durable: ClientDurableState = {
       ...state.durable,
       revision: bumpRevision(state.durable.revision),
@@ -1240,7 +1290,7 @@ function admitPushResponse(
   // connection's authority, so re-sending under the fence it still holds
   // can never succeed. Drop the fence and the session so the next handshake
   // re-acquires under §3.6. `admitRetireWriter` uses the same answer.
-  if (body.kind === "push_protocol_error" && body.code === "stale_writer_fence") {
+  if (body.kind === "push_protocol_error" && body.disposition === "stale_writer_fence") {
     return {
       state: restartSession({
         durable: {
@@ -1258,7 +1308,7 @@ function admitPushResponse(
   // since `push_protocol_error` itself carries no writer/slot identity.
   // `retryStaleSchemaGeneration` re-stamps it once a later handshake has
   // granted a newer generation than the one this attempt was authored with.
-  if (body.kind === "push_protocol_error" && body.code === "schema_generation_changed") {
+  if (body.kind === "push_protocol_error" && body.disposition === "schema_generation_changed") {
     const generation = closed.durable.schemaGeneration;
     const config = ctx.authoring;
     if (generation === null || config === undefined || carrier.kind !== "push") return untouched;
@@ -1366,7 +1416,7 @@ function admitTxnStatus(
   const [id, txn] = found;
 
   // The read must have happened under this procedure's fence.
-  if (body.status === "stale_writer_fence") {
+  if (body.disposition === "stale_writer_fence") {
     return { state: restartStatusScan(closed), effects: [], durableChanged: false };
   }
 
@@ -1386,7 +1436,7 @@ function admitTxnStatus(
   // the attempt and §3.19 chains the abort from it, so the abort names the
   // abandoned epoch too. `replaceEpoch` inboxes this record and opens a
   // replacement writer once the snapshot arrives.
-  if (body.status === "unknown_after_epoch_reset" && slotStillOpen(state.durable, txn)) {
+  if (body.disposition === "unknown_after_epoch_reset" && slotStillOpen(state.durable, txn)) {
     return { state: advanced, effects: [], durableChanged: false };
   }
 
@@ -1446,7 +1496,7 @@ function admitRetireWriter(
   ctx: AuthoringContext,
 ): ClientTransition {
   const closed = closeCarrier(state, "retire_writer");
-  if (body.status === "stale_writer_fence") {
+  if (body.disposition === "stale_writer_fence") {
     return {
       state: {
         durable: { ...closed.durable, revision: bumpRevision(closed.durable.revision), writerFence: null },
@@ -1712,14 +1762,7 @@ function applyLocalMutation(
  * earliest open one.
  */
 function sweepWithdrawnSlots(durable: ClientDurableState, authoring: ClientAuthoringConfig): ClientDurableState | null {
-  const ids = Object.entries(durable.pendingTransactions)
-    .sort((a, b) => (a[1].deviceTxnSeq as number) - (b[1].deviceTxnSeq as number))
-    .map(([id]) => id);
-  for (const id of ids) {
-    const next = abortWithdrawnSlot(durable, id, durable.pendingTransactions[id], authoring);
-    if (next !== null) return next;
-  }
-  return null;
+  return firstPendingBySeq(durable, (id, txn) => abortWithdrawnSlot(durable, id, txn, authoring));
 }
 
 /**
@@ -1727,14 +1770,7 @@ function sweepWithdrawnSlots(durable: ClientDurableState, authoring: ClientAutho
  * a bounded step.
  */
 function sweepDoomedSlots(durable: ClientDurableState, authoring: ClientAuthoringConfig): ClientDurableState | null {
-  const ids = Object.entries(durable.pendingTransactions)
-    .sort((a, b) => (a[1].deviceTxnSeq as number) - (b[1].deviceTxnSeq as number))
-    .map(([id]) => id);
-  for (const id of ids) {
-    const next = abortDoomedSlot(durable, id, durable.pendingTransactions[id], authoring);
-    if (next !== null) return next;
-  }
-  return null;
+  return firstPendingBySeq(durable, (id, txn) => abortDoomedSlot(durable, id, txn, authoring));
 }
 
 /**

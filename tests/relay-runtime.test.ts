@@ -441,7 +441,7 @@ describe("the serialized write boundary", () => {
     };
     const reply = sessionBody(await relay.send(pushEnvelope({ writerFence: 1 as WriterFence })));
 
-    expect(reply).toEqual({ kind: "push_protocol_error", code: "stale_writer_fence", detail: null });
+    expect(reply).toEqual({ kind: "push_protocol_error", disposition: "stale_writer_fence", detail: null });
     const state = await relay.state();
     expect(Object.keys(state.receipts)).toEqual([]);
     expect(scopeOf(state)?.relaySeq).toBe(0);
@@ -585,7 +585,7 @@ describe("writer fencing", () => {
         }),
       ),
     );
-    expect(refused).toEqual({ kind: "push_protocol_error", code: "stale_writer_fence", detail: null });
+    expect(refused).toEqual({ kind: "push_protocol_error", disposition: "stale_writer_fence", detail: null });
     expect(await relay.state()).toEqual(beforeStale);
   });
 
@@ -619,7 +619,7 @@ describe("writer sequencing", () => {
         }),
       ),
     );
-    expect(ahead).toEqual({ kind: "push_protocol_error", code: "missing_predecessor", detail: null });
+    expect(ahead).toEqual({ kind: "push_protocol_error", disposition: "missing_predecessor", detail: null });
     expect(await relay.state()).toEqual(before);
 
     await relay.send(pushEnvelope());
@@ -653,13 +653,13 @@ describe("pull below the tombstone floor", () => {
     const refused = sessionBody(await relay.send(pullEnvelope(0)));
     expect(refused.kind).toBe("pull");
     if (refused.kind !== "pull") throw new Error("unreachable");
-    expect(refused.refusal).toBe("cursor_below_tombstone_floor");
+    expect(refused.disposition).toBe("cursor_below_tombstone_floor");
     expect(refused.fieldChanges).toEqual([]);
     expect(refused.rowChanges).toEqual([]);
 
     const admitted = sessionBody(await relay.send(pullEnvelope(floor)));
     if (admitted.kind !== "pull") throw new Error("unreachable");
-    expect(admitted.refusal).toBeNull();
+    expect(admitted.disposition).toBeNull();
 
     const snapshot = sessionBody(await relay.send(snapshotEnvelope()));
     if (snapshot.kind !== "snapshot") throw new Error("unreachable");
@@ -754,7 +754,7 @@ describe("authentication", () => {
     expect(await relay.state()).toEqual(emptyRelayState());
 
     const forbidden = sessionBody(await relay.send(sessionEnvelope(pullBody(), UNHELD_SCOPE)));
-    expect(forbidden).toEqual({ kind: "push_protocol_error", code: "scope_forbidden", detail: null });
+    expect(forbidden).toEqual({ kind: "push_protocol_error", disposition: "scope_forbidden", detail: null });
     expect(await relay.state()).toEqual(emptyRelayState());
   });
 });
@@ -843,7 +843,7 @@ describe("the two LinearizableStore implementations", () => {
 
     const pulled = sessionBody(await restarted.send(pullEnvelope(0)));
     if (pulled.kind !== "pull") throw new Error("unreachable");
-    expect(pulled.refusal).toBeNull();
+    expect(pulled.disposition).toBeNull();
     expect(pulled.rowChanges.map((row) => row.rowUid)).toEqual([ROW_UID]);
     expect(pulled.fieldChanges).toHaveLength(3);
   });

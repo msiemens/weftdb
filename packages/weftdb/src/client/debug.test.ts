@@ -74,9 +74,9 @@ describe("summarizeEnvelope", () => {
     expect(summarized.summary).toEqual({ fromSeq: 7 });
   });
 
-  it("names a push_protocol_error code", () => {
+  it("names a push_protocol_error disposition", () => {
     const summarized = summarizeEnvelope("in", pushErrorIn(), 14);
-    expect(summarized.summary).toEqual({ code: "stale_writer_fence" });
+    expect(summarized.summary).toEqual({ disposition: "stale_writer_fence" });
   });
 
   it("reports a push's operations, with values decoded", () => {
@@ -300,7 +300,7 @@ function pullIn(): RelayEnvelope {
     requestId: "r3",
     body: {
       kind: "pull",
-      refusal: null,
+      disposition: null,
       epoch: "E1",
       schemaGeneration: 1,
       fromSeq: 7,
@@ -362,7 +362,7 @@ function pushErrorIn(): RelayEnvelope {
     scopeId: "scope",
     sessionId: "s1",
     requestId: "r2",
-    body: { kind: "push_protocol_error", code: "stale_writer_fence", detail: null },
+    body: { kind: "push_protocol_error", disposition: "stale_writer_fence", detail: null },
   } as RelayEnvelope;
 }
 

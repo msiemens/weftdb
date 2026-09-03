@@ -371,18 +371,18 @@ function bodySummary(body: EnvelopeBody): DebugWireEvent["summary"] {
         attemptNo: body.attemptNo,
       };
     case "push_protocol_error":
-      return { code: body.code };
+      return { disposition: body.disposition };
     case "pull":
       // The cut the response is for, and how much came back in it. The
       // changes themselves are in `records`.
-      return "refusal" in body
+      return "disposition" in body
         ? {
             fromSeq: body.fromSeq,
             throughSeq: body.throughSeq,
             fields: body.fieldChanges.length,
             rows: body.rowChanges.length,
             tombstoneFloorSeq: body.tombstoneFloorSeq,
-            refusal: body.refusal,
+            disposition: body.disposition,
           }
         : { fromSeq: body.fromSeq };
     case "snapshot":
@@ -403,9 +403,13 @@ function bodySummary(body: EnvelopeBody): DebugWireEvent["summary"] {
             cursorEpoch: body.cursorEpoch,
           };
     case "txn_status":
-      return "status" in body ? { status: body.status } : { writerId: body.writerId, deviceTxnSeq: body.deviceTxnSeq };
+      return "disposition" in body
+        ? { disposition: body.disposition }
+        : { writerId: body.writerId, deviceTxnSeq: body.deviceTxnSeq };
     case "retire_writer":
-      return "status" in body ? { status: body.status, writerId: body.writerId } : { writerId: body.writerId };
+      return "disposition" in body
+        ? { disposition: body.disposition, writerId: body.writerId }
+        : { writerId: body.writerId };
   }
 }
 
@@ -414,7 +418,7 @@ function bodyRecords(body: EnvelopeBody, codecs: CodecLookup): readonly DebugWir
     case "push":
       return body.attempt.kind === "mutation" ? body.attempt.ops.map((op) => pushRecord(op, codecs)) : [];
     case "pull":
-      return "refusal" in body
+      return "disposition" in body
         ? [...body.fieldChanges.map((change) => fieldRecord(change, codecs)), ...body.rowChanges.map(rowRecord)]
         : [];
     case "snapshot":

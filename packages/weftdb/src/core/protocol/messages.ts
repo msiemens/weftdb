@@ -229,7 +229,7 @@ interface CommittedOutcome {
 
 export interface RejectedOutcome {
   readonly kind: "rejected";
-  readonly code: TerminalRejectCode;
+  readonly disposition: TerminalRejectCode;
   readonly failedOpIndex: number | null;
   readonly detail: string | null;
 }
@@ -315,7 +315,7 @@ export type PushResponse =
        * receipt, no `processed_txn_seq` advance, no synchronized-state
        * mutation; the open-slot binding is unchanged.
        */
-      readonly code:
+      readonly disposition:
         | "stale_writer_fence"
         | "epoch_changed"
         | "schema_generation_changed"
@@ -345,25 +345,26 @@ export interface TxnStatusRequest {
 export type TxnStatusResponse =
   | {
       readonly kind: "txn_status";
-      readonly status: "not_processed";
+      readonly disposition: "not_processed";
       readonly writerId: WriterId;
       readonly deviceTxnSeq: DeviceTxnSeq;
       readonly observedFence: WriterFence;
     }
   | {
       readonly kind: "txn_status";
-      readonly status: "terminal_receipt" | "retryable_receipt";
+      readonly disposition: "terminal_receipt" | "retryable_receipt";
       readonly receipt: AttemptReceipt;
     }
   | {
       readonly kind: "txn_status";
-      readonly status: "terminal_receipt_gone";
+      readonly disposition: "terminal_receipt_gone";
       readonly writerId: WriterId;
       readonly deviceTxnSeq: DeviceTxnSeq;
     }
   | {
       readonly kind: "txn_status";
-      readonly status: "writer_state_diverged" | "writer_retired" | "unknown_after_epoch_reset" | "stale_writer_fence";
+      readonly disposition:
+        "writer_state_diverged" | "writer_retired" | "unknown_after_epoch_reset" | "stale_writer_fence";
       readonly writerId: WriterId;
       readonly deviceTxnSeq: DeviceTxnSeq;
     };
@@ -398,7 +399,7 @@ export type PullRefusalCode =
 export interface PullResponse {
   readonly kind: "pull";
   /** Null when admitted. A refusal has empty record lists. */
-  readonly refusal: PullRefusalCode | null;
+  readonly disposition: PullRefusalCode | null;
   readonly epoch: Epoch;
   readonly schemaGeneration: SchemaGeneration;
   readonly fromSeq: RelaySeq;
@@ -439,12 +440,12 @@ export interface RetireWriterRequest {
 export type RetireWriterResponse =
   | {
       readonly kind: "retire_writer";
-      readonly status: "retired";
+      readonly disposition: "retired";
       readonly writerId: WriterId;
     }
   | {
       readonly kind: "retire_writer";
-      readonly status: "stale_writer_fence" | "already_retired";
+      readonly disposition: "stale_writer_fence" | "already_retired";
       readonly writerId: WriterId;
     };
 

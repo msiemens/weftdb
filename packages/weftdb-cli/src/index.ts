@@ -13,7 +13,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { generateClientDdl, lintAdditiveEvolution, type SchemaEvolutionIssue } from "weftdb/codegen";
+import { generateClientDdl, lintAdditiveEvolution, quoteIdent, type SchemaEvolutionIssue } from "weftdb/codegen";
 import { generate } from "weftdb/codegen/generate";
 import { schemaHash, type SchemaDefinition } from "weftdb/codegen/dsl";
 import { generateRelayDdl } from "weftdb/relay/persistence/ddl";
@@ -469,10 +469,6 @@ function sqlLiteral(value: unknown): string {
   if (typeof value === "boolean") return value ? "1" : "0";
   const text = typeof value === "string" ? value : JSON.stringify(value);
   return `'${text.replaceAll("'", "''")}'`;
-}
-
-function quoteIdent(value: string): string {
-  return `"${value.replaceAll('"', '""')}"`;
 }
 
 function isEntryPoint(entry: string | undefined, moduleUrl: string): boolean {

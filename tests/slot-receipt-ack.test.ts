@@ -234,7 +234,7 @@ describe("§3.11 acknowledgement carried by a handshake", () => {
       { kind: "retire_writer", writerId: WRITER, writerFence: fence },
       NOW_MS,
     );
-    assert.strictEqual(retired.response.status, "retired");
+    assert.strictEqual(retired.response.disposition, "retired");
 
     // §3.7 refuses this writer another fence, so acquisition cannot be the
     // carrier here and the push path is closed to it entirely (§2.12).
@@ -268,7 +268,7 @@ describe("§3.11 acknowledgement carried by a handshake", () => {
       { kind: "retire_writer", writerId: WRITER, writerFence: fence },
       NOW_MS,
     );
-    assert.strictEqual(retired.response.status, "retired");
+    assert.strictEqual(retired.response.disposition, "retired");
 
     // The client has rotated, so its handshake names the replacement as its
     // writer. §2.12 forbids a push under the old one, so `retiredWriter` is
@@ -337,7 +337,9 @@ describe("§3.11 acknowledgement carried by a handshake", () => {
 
     const blocked = push(state, 3, fence, 0);
     assert.strictEqual(blocked.response.kind, "push_protocol_error");
-    assert.ok(blocked.response.kind === "push_protocol_error" && blocked.response.code === "receipt_window_full");
+    assert.ok(
+      blocked.response.kind === "push_protocol_error" && blocked.response.disposition === "receipt_window_full",
+    );
 
     const acknowledged = shake(state, true, 2);
     assert.ok(acknowledged.response.writer !== null);

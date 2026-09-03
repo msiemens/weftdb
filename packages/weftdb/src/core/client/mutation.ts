@@ -45,6 +45,7 @@ import {
   freshMutationBody,
   freshSlotState,
   isSettled,
+  overlayFromOps,
   rowKeyOf,
 } from "./core.ts";
 import {
@@ -270,8 +271,6 @@ interface BuiltOps {
   readonly opMetadata: readonly PendingTransaction["opMetadata"][number][];
   readonly createdRowUids: readonly RowUid[];
   readonly nextCreatorRowSeq: number;
-  readonly overlayFields: readonly OverlayFieldValue[];
-  readonly overlayRows: readonly OverlayRowValue[];
 }
 
 /** Same-record §2.13 PENDING. Lives and dies with this body. */
@@ -309,8 +308,6 @@ function buildOps(
   const opMetadata: PendingTransaction["opMetadata"][number][] = [];
   const createdRowUids: RowUid[] = [];
   const createdHere = new Map<number, ResolvedRow>();
-  const overlayFields: OverlayFieldValue[] = [];
-  const overlayRows: OverlayRowValue[] = [];
   let nextCreatorRowSeq = durable.nextCreatorRowSeq as number;
   // §4.7 intra-attempt: later ops read the prefix 0..i-1, not the
   // pre-attempt shadow, when this body already wrote that field.
@@ -350,7 +347,6 @@ function buildOps(
       });
       createdHere.set(i, { row });
       createdRowUids.push(rowUid);
-      overlayRows.push({ ...row, liveness: "live" });
       continue;
     }
 
@@ -370,10 +366,6 @@ function buildOps(
         opIndex: i,
         baseValue: null,
         baseSource: null,
-      });
-      overlayRows.push({
-        ...target.row,
-        liveness: source.kind === "delete" ? "deleted" : "live",
       });
       continue;
     }
@@ -444,7 +436,6 @@ function buildOps(
       value: source.value,
       opIndex: i,
     });
-    overlayFields.push({ ...address, value: source.value });
   }
 
   return {
@@ -452,8 +443,6 @@ function buildOps(
     opMetadata,
     createdRowUids,
     nextCreatorRowSeq,
-    overlayFields,
-    overlayRows,
   };
 }
 
@@ -564,7 +553,7 @@ export function authorLocalMutation(
       nextDeviceTxnSeq: ((durable.nextDeviceTxnSeq as number) + 1) as DeviceTxnSeq,
       nextCreatorRowSeq: built.nextCreatorRowSeq as CreatorRowSeq,
       lastEmittedHlc: built.ops[built.ops.length - 1].hlc,
-      overlay: withOverlay(durable.overlay, built.overlayFields, built.overlayRows),
+      overlay: overlayFromOps(durable.overlay, built.ops),
       pendingTransactions: {
         ...durable.pendingTransactions,
         [String(localTxnRecordId)]: authored,

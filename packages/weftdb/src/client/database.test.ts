@@ -14,20 +14,22 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../core/client/index.ts";
-import type { RowUid, TableName } from "../core/protocol/index.ts";
+import type { RowUid, ScopeId, TableName } from "../core/protocol/index.ts";
 import { S, defineSchema } from "../codegen/dsl.ts";
 import { buildSchemaDescriptor } from "../codegen/runtime.ts";
 import { reactiveSqlQuery, LIVENESS_STATE_COLUMN, type CompiledQuery, type ReactiveSqlQuery } from "./query/index.ts";
 import type { ChangeSet, IntentHandle, IntentStatus, QuarantineEntry, SyncStatus, ClientTransaction } from "./api.ts";
-import { configureClient, type Connector, type DatabaseHost } from "./database.ts";
+import { configureClient, diffChanges, type Connector, type DatabaseHost } from "./database.ts";
 import type {
   ClientTxnApplyResult,
   ClientTxnBeginResult,
   ClientTxnCommitResult,
   ClientTxnPreviewRow,
+  LocalChangeNotice,
 } from "./runtime.ts";
 import type { WeftDatabase } from "./api.ts";
 import type { SchemaShape } from "./schema.ts";
+import { initialDurableState } from "./bootstrap.ts";
 
 interface AppSchema extends SchemaShape {
   items: { row: { readonly title: string; readonly projectId: string } };
@@ -174,6 +176,29 @@ function whereQuery(sql: string): ReactiveSqlQuery {
     },
   });
 }
+
+describe("diffChanges", () => {
+  it("memoizes by notice, so two subscribers of one commit reuse one diff", () => {
+    const scopeId = "scope-diff" as ScopeId;
+    const schema = buildSchemaDescriptor(definition, { scopeId });
+    const durable = initialDurableState(schema, { scopeId });
+    const notice: LocalChangeNotice = {
+      revision: durable.revision,
+      previous: durable,
+      next: durable,
+      event: { kind: "pull" } as unknown as LocalChangeNotice["event"],
+    };
+
+    const first = diffChanges(notice);
+    const second = diffChanges(notice);
+    expect(second).toBe(first);
+
+    const otherNotice: LocalChangeNotice = { ...notice };
+    const third = diffChanges(otherNotice);
+    expect(third).not.toBe(first);
+    expect(third).toEqual(first);
+  });
+});
 
 describe("ClientTransaction.delete bulk form", () => {
   it("deletes every row the where query matches, inside one transaction", async () => {

@@ -123,7 +123,7 @@ function summarize(r: AttemptReceipt): ReceiptSummary {
   const o = r.outcome;
   const detail =
     o.kind === "rejected"
-      ? `${o.code}/${String(o.failedOpIndex)}`
+      ? `${o.disposition}/${String(o.failedOpIndex)}`
       : o.kind === "aborted"
         ? o.reason
         : o.kind === "committed"
@@ -407,7 +407,7 @@ function txnStatusResponseOf(envelope: RelayEnvelope): TxnStatusResp | null {
  * local transaction's identity.
  */
 function expectedClassification(response: TxnStatusResp, txn: PendingTransaction): RecoveryClassification | null {
-  switch (response.status) {
+  switch (response.disposition) {
     case "not_processed":
       return "proven_unprocessed";
     case "terminal_receipt":
@@ -453,10 +453,10 @@ function expectedDisposition(
   currentWriterId: string,
   currentEpoch: string,
 ): ExpectedDisposition {
-  if (response.status === "stale_writer_fence") return { kind: "unchanged" };
+  if (response.disposition === "stale_writer_fence") return { kind: "unchanged" };
   // §3.18 owns epoch replacement for a slot still open under the old writer;
   // this procedure defers to it rather than classifying here.
-  if (response.status === "unknown_after_epoch_reset" && slotStillOpenOf(currentWriterId, txn)) {
+  if (response.disposition === "unknown_after_epoch_reset" && slotStillOpenOf(currentWriterId, txn)) {
     return { kind: "unchanged" };
   }
   const classification = expectedClassification(response, txn);
@@ -1467,13 +1467,13 @@ export function stepHistory<LocalMutation>(
         const response =
           reply === undefined || reply.direction !== "relay_to_client" ? null : txnStatusResponseOf(reply.envelope);
         if (response !== null) {
-          if (fenceStale && response.status !== "stale_writer_fence") {
+          if (fenceStale && response.disposition !== "stale_writer_fence") {
             add(
               "hist_status_scan_needs_fresh_fence [§3.13, §8.5]",
-              `writer ${statusReq.writerId} was read at fence ${statusReq.writerFence} while the relay held ${String(writerBefore?.fence)}, but the response was '${response.status}' instead of stale_writer_fence`,
+              `writer ${statusReq.writerId} was read at fence ${statusReq.writerFence} while the relay held ${String(writerBefore?.fence)}, but the response was '${response.disposition}' instead of stale_writer_fence`,
             );
           }
-          if (epochCurrent && !fenceStale && response.status === "stale_writer_fence") {
+          if (epochCurrent && !fenceStale && response.disposition === "stale_writer_fence") {
             add(
               "hist_status_scan_needs_fresh_fence [§3.13, §8.5]",
               `writer ${statusReq.writerId} was read under its current fence ${statusReq.writerFence}, but the response was stale_writer_fence`,
@@ -1536,7 +1536,7 @@ export function stepHistory<LocalMutation>(
               if (pendingAfter === undefined || pendingAfter.recoveryClassification !== txn.recoveryClassification) {
                 add(
                   "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
-                  `txn ${id} should not have been classified under status '${response.status}', but is ${pendingAfter === undefined ? "removed" : `classified ${JSON.stringify(pendingAfter.recoveryClassification)}`}`,
+                  `txn ${id} should not have been classified under status '${response.disposition}', but is ${pendingAfter === undefined ? "removed" : `classified ${JSON.stringify(pendingAfter.recoveryClassification)}`}`,
                 );
               }
             } else if (disposition.kind === "reclassified") {
@@ -1547,7 +1547,7 @@ export function stepHistory<LocalMutation>(
               if (!same) {
                 add(
                   "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
-                  `txn ${id} under status '${response.status}' should be classified '${disposition.classification}', but is ${pendingAfter === undefined ? "removed" : `classified ${JSON.stringify(pendingAfter.recoveryClassification)}`}`,
+                  `txn ${id} under status '${response.disposition}' should be classified '${disposition.classification}', but is ${pendingAfter === undefined ? "removed" : `classified ${JSON.stringify(pendingAfter.recoveryClassification)}`}`,
                 );
               }
             } else {
@@ -1559,7 +1559,7 @@ export function stepHistory<LocalMutation>(
               if (!correctlyQuarantined) {
                 add(
                   "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
-                  `txn ${id} under status '${response.status}' should be quarantined lineage_uncertain/${disposition.classification}, but ${
+                  `txn ${id} under status '${response.disposition}' should be quarantined lineage_uncertain/${disposition.classification}, but ${
                     pendingAfter !== undefined
                       ? "is still pending"
                       : quarantineAfter === undefined

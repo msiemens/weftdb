@@ -111,7 +111,7 @@ function rejectedReceipt(body: SemanticAttemptBody): AttemptReceipt {
     attemptHash: attemptHashOf(body),
     outcomeEpoch: INITIAL_EPOCH,
     terminal: true,
-    outcome: { kind: "rejected", code: "missing_row", failedOpIndex: 0, detail: null },
+    outcome: { kind: "rejected", disposition: "missing_row", failedOpIndex: 0, detail: null },
     outcomeRelaySeq: 1 as RelaySeq,
   };
 }

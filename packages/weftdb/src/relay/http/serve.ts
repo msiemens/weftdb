@@ -10,7 +10,6 @@ import {
   DEFAULT_RELAY_LIMITS,
   type AuthContext,
   type RelayConfig,
-  type RelayState,
 } from "../../core/relay/index.ts";
 import type { Epoch, ScopeId, SessionId } from "../../core/protocol/index.ts";
 import { digestCanonicalBytes } from "../../shared/codec/digest.ts";
@@ -20,9 +19,10 @@ import { RelayRuntime, type Authenticator, type SessionIdMinter } from "../runti
 import { authContext, createRelayHttpHandler, staticTokenAuthenticator } from "./handler.ts";
 import { RelaySocketHub } from "../socket/hub.ts";
 import { jwtAuthenticator, type JwtAlgorithm, type JwtAuthenticatorOptions } from "../auth/jwt.ts";
+import { emptyRelayState } from "../persistence/state.ts";
 import { InMemoryLinearizableStore } from "../persistence/in-memory.ts";
 import { installRelaySchema, SqliteRelayStore } from "../persistence/sqlite.ts";
-import { stderrLogger, type Logger } from "../log.ts";
+import { describeError, stderrLogger, type Logger } from "../log.ts";
 
 // ===========================================================================
 // Node ↔ Request/Response adaptation
@@ -104,10 +104,6 @@ function addressOf(http: Server, host: string): string {
   const address = http.address();
   if (address === null || typeof address === "string") return `http://${host}`;
   return `http://${host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host}:${address.port}`;
-}
-
-function emptyRelayState(): RelayState {
-  return { scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {} };
 }
 
 // ===========================================================================
@@ -290,10 +286,6 @@ function startGcTimer(
   }, interval);
   (timer as { unref?: () => void }).unref?.();
   return timer;
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 // ===========================================================================

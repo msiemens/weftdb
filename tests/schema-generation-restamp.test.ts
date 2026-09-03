@@ -374,7 +374,7 @@ function drain(
       client = admitted.state;
       log.push(
         outcome.response.kind === "push_protocol_error"
-          ? `push:${outcome.response.code}`
+          ? `push:${outcome.response.disposition}`
           : `push:${outcome.response.kind}`,
       );
       for (const e of admitted.effects) if (e.kind === "send") queue.push(e.envelope);
@@ -395,7 +395,7 @@ function drain(
         },
       });
       client = admitted.state;
-      log.push(`pull:${response.refusal ?? "ok"}`);
+      log.push(`pull:${response.disposition ?? "ok"}`);
       for (const e of admitted.effects) if (e.kind === "send") queue.push(e.envelope);
       continue;
     }

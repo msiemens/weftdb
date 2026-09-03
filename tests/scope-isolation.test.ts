@@ -334,8 +334,8 @@ function assertScopeNeverLeaks(active: ScopeId): void {
     writerFence: base.fences[`${String(active)}:${MAIN}`],
     deviceTxnSeq: 1 as DeviceTxnSeq,
   });
-  assert.strictEqual(mainStatus.status, "terminal_receipt");
-  assert.ok(mainStatus.status === "terminal_receipt");
+  assert.strictEqual(mainStatus.disposition, "terminal_receipt");
+  assert.ok(mainStatus.disposition === "terminal_receipt");
   assert.strictEqual(String(mainStatus.receipt.writerId), String(MAIN));
   assert.strictEqual(String(mainStatus.receipt.scopeId), String(active));
 
@@ -345,7 +345,7 @@ function assertScopeNeverLeaks(active: ScopeId): void {
     writerFence: base.fences[`${String(active)}:${PREFIX_COLLIDER}`],
     deviceTxnSeq: 1 as DeviceTxnSeq,
   });
-  assert.ok(colliderStatus.status === "terminal_receipt");
+  assert.ok(colliderStatus.disposition === "terminal_receipt");
   assert.strictEqual(String(colliderStatus.receipt.writerId), String(PREFIX_COLLIDER));
 
   const partner = partnerOf(active);
@@ -355,7 +355,7 @@ function assertScopeNeverLeaks(active: ScopeId): void {
     writerFence: base.fences[`${String(active)}:${partner}`],
     deviceTxnSeq: 1 as DeviceTxnSeq,
   });
-  assert.ok(partnerStatus.status === "terminal_receipt");
+  assert.ok(partnerStatus.disposition === "terminal_receipt");
   assert.strictEqual(String(partnerStatus.receipt.writerId), String(partner));
   assert.strictEqual(
     String(partnerStatus.receipt.scopeId),
@@ -424,7 +424,7 @@ function assertScopeNeverLeaks(active: ScopeId): void {
     schemaGeneration: h.scope.schemaGeneration,
     fromSeq: Number(h.scope.tombstoneFloorSeq) as RelaySeq,
   });
-  assert.strictEqual(pulled.refusal, null);
+  assert.strictEqual(pulled.disposition, null);
   assert.ok(
     pulled.fieldChanges.length > 0 && pulled.rowChanges.length > 0,
     "the workload must have produced changes to pull",

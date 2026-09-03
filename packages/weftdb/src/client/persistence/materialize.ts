@@ -373,6 +373,34 @@ export interface DomainPreviewRow {
   readonly liveness: LivenessState;
 }
 
+interface PresenceDecodedField {
+  readonly field: FieldName;
+  readonly column: string;
+}
+
+/**
+ * §2.10: `_weft_present_<column>` decides presence; `valueOf` shapes the
+ * domain column only then. `fallbackOf`'s read-time default applies only on
+ * absence, so persisting it would misattribute it to local intent (§8.21).
+ */
+export function decodeFieldsWithPresence<F extends PresenceDecodedField>(
+  raw: Readonly<Record<string, unknown>>,
+  fields: readonly F[],
+  valueOf: (field: F, raw: Readonly<Record<string, unknown>>) => unknown,
+  fallbackOf: (field: F) => unknown,
+): Map<FieldName, unknown> {
+  const decoded = new Map<FieldName, unknown>();
+  for (const field of fields) {
+    if (Number(raw[`_weft_present_${field.column}`]) === 1) {
+      decoded.set(field.field, valueOf(field, raw));
+      continue;
+    }
+    const fallback = fallbackOf(field);
+    if (fallback !== undefined) decoded.set(field.field, fallback);
+  }
+  return decoded;
+}
+
 /**
  * Writes domain columns on the ambient SQL transaction so later `tx` reads
  * see earlier ops (connection isolation, not overlay). Undo records let a
@@ -476,16 +504,15 @@ export async function fetchDomainPreviewRow(
     decode: (row: SqlRow) => row,
   });
   if (raw === undefined) return null;
-  const fields = new Map<FieldName, unknown>();
-  for (const field of descriptor.fields) {
-    // §2.10: presence, not nullness, distinguishes a stored null from absence.
-    if (Number(raw[`_weft_present_${field.column}`]) === 1) {
+  const fields = decodeFieldsWithPresence(
+    raw,
+    descriptor.fields,
+    (field, raw) => {
       const value = raw[field.column];
-      fields.set(field.field, field.storage === "boolean" ? value === 1 : value);
-      continue;
-    }
-    if (field.fallback !== undefined) fields.set(field.field, field.fallback);
-  }
+      return field.storage === "boolean" ? value === 1 : value;
+    },
+    (field) => field.fallback,
+  );
   return {
     fields,
     liveness: String(raw["_weft_liveness_state"] ?? "live") as LivenessState,

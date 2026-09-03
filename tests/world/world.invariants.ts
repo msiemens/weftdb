@@ -504,14 +504,14 @@ const inv_conflicts_are_terminal = inv("inv_conflicts_are_terminal [§3.10]", (w
   for (const r of values(w.relay.receipts)) {
     if (r.outcome.kind !== "rejected") continue;
     if (!r.terminal) {
-      return fail(name, `rejected receipt ${receiptSlot(r)} (${r.outcome.code}) is not terminal`);
+      return fail(name, `rejected receipt ${receiptSlot(r)} (${r.outcome.disposition}) is not terminal`);
     }
     const writer = findWriter(w.relay, r.scopeId, r.writerId);
     if (writer === null) continue;
     if (Number(r.deviceTxnSeq) > Number(writer.processedTxnSeq)) {
       return fail(
         name,
-        `rejected receipt ${receiptSlot(r)} (${r.outcome.code}) did not advance processedTxnSeq (${String(writer.processedTxnSeq)})`,
+        `rejected receipt ${receiptSlot(r)} (${r.outcome.disposition}) did not advance processedTxnSeq (${String(writer.processedTxnSeq)})`,
       );
     }
   }

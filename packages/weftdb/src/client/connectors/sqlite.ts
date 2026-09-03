@@ -6,7 +6,7 @@
  * `ReadonlyMap<string, LocalRow>` is maintained from `observeChanges`.
  */
 
-import type { FieldName, RowUid, TableName, LivenessState } from "../../core/protocol/index.ts";
+import type { RowUid, TableName, LivenessState } from "../../core/protocol/index.ts";
 import type { AsyncSqlExecutor, SqlRow, SqlValue } from "../../shared/sql/executor.ts";
 import { KEY_SEP } from "../../core/shared/index.ts";
 import type { RelayTransport } from "../transport/relay.ts";
@@ -15,6 +15,7 @@ import { SqliteClientStore, installClientSchema } from "../persistence/sqlite.ts
 import {
   applyDomainPreview,
   createMaterializationHook,
+  decodeFieldsWithPresence,
   fetchDomainPreviewRow,
   revertDomainPreview,
   selectPreviewRowUids,
@@ -126,7 +127,7 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
       await cache.prime();
       // §5.9 delivery is after the durable commit, so this cannot see unpersisted state.
       const feed = runtime.observe((notice) => {
-        void cache.apply(diffChanges(notice.previous, notice.next, notice.event, notice.revision));
+        void cache.apply(diffChanges(notice));
       });
 
       return {
@@ -198,19 +199,12 @@ function decodeRow(
   table: TableName,
   raw: Readonly<Record<string, unknown>>,
 ): LocalRow {
-  const fields = new Map<FieldName, unknown>();
-  for (const field of descriptor.fields) {
-    // §2.10: `_weft_present_<field>` is what tells a stored NULL apart from
-    // absence; the domain column alone cannot.
-    if (Number(raw[`_weft_present_${field.column}`]) === 1) {
-      fields.set(field.field, raw[field.column]);
-      continue;
-    }
-    // Apply defaults only on read: persisting them would turn §2.10 absence into
-    // overlay state not owned by local intent (§8.21).
-    const fallback = (field as { readonly fallback?: unknown }).fallback;
-    if (fallback !== undefined) fields.set(field.field, fallback);
-  }
+  const fields = decodeFieldsWithPresence(
+    raw,
+    descriptor.fields,
+    (field, raw) => raw[field.column],
+    (field) => (field as { readonly fallback?: unknown }).fallback,
+  );
   const liveness = raw[LIVENESS_COLUMN];
   return {
     tableName: table,

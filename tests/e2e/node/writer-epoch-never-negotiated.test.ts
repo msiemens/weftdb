@@ -32,9 +32,9 @@ import {
 import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 function pushRejection(
-  events: readonly { readonly bodyKind: string; readonly summary: { readonly code?: unknown } }[],
+  events: readonly { readonly bodyKind: string; readonly summary: { readonly disposition?: unknown } }[],
 ) {
-  return events.find((e) => e.bodyKind === "push_protocol_error")?.summary.code ?? null;
+  return events.find((e) => e.bodyKind === "push_protocol_error")?.summary.disposition ?? null;
 }
 
 describe("ordinary client epoch negotiation", () => {

@@ -23,7 +23,7 @@ import type {
 
 import { hlcEq, hlcLt } from "../protocol/index.ts";
 import { emitCorrectedHlc } from "./hlc.ts";
-import { currentAttempt, fieldKeyOf, isSettled, opMetaAt, rowKeyOf } from "./core.ts";
+import { currentAttempt, fieldKeyOf, firstPendingBySeq, isSettled, opMetaAt, rowKeyOf } from "./core.ts";
 import {
   bumpRevision,
   pendKey,
@@ -644,13 +644,11 @@ function dropPendingFromInboxBound(durable: ClientDurableState): ClientDurableSt
 }
 
 function boundRetryableOf(durable: ClientDurableState): readonly [string, PendingTransaction] | null {
-  let best: readonly [string, PendingTransaction] | null = null;
-  for (const [id, txn] of Object.entries(durable.pendingTransactions)) {
-    if (txn.writerId !== durable.writerId || isSettled(txn)) continue;
-    if (txn.slotState.kind !== "retryable") continue;
-    if (best === null || txn.deviceTxnSeq < best[1].deviceTxnSeq) best = [id, txn];
-  }
-  return best;
+  return firstPendingBySeq(durable, (id, txn) => {
+    if (txn.writerId !== durable.writerId || isSettled(txn)) return null;
+    if (txn.slotState.kind !== "retryable") return null;
+    return [id, txn] as const;
+  });
 }
 
 /**

@@ -818,7 +818,7 @@ describe("invariant negatives", () => {
           terminal: false,
           outcome: {
             kind: "rejected",
-            code: "missing_row",
+            disposition: "missing_row",
             failedOpIndex: 0,
             detail: null,
           },
@@ -3952,21 +3952,21 @@ describe("§7.1 adversary channel", () => {
     ).state;
   }
 
-  /** The relay's answer to the most recent `client_to_relay` message, by kind/code. */
+  /** The relay's answer to the most recent `client_to_relay` message, by kind/disposition. */
   function pushOutcomeAfter(
     world: WorldState,
     clientId: ClientId,
-  ): { readonly kind: string; readonly code: string | null } | null {
+  ): { readonly kind: string; readonly disposition: string | null } | null {
     for (let i = world.network.length - 1; i >= 0; i -= 1) {
       const message = world.network[i];
       if (message.direction !== "relay_to_client") continue;
       if (String(message.clientId) !== String(clientId)) continue;
       if (message.envelope.kind !== "session_envelope") continue;
       const body = message.envelope.body;
-      if (body.kind === "push_protocol_error") return { kind: body.kind, code: body.code };
+      if (body.kind === "push_protocol_error") return { kind: body.kind, disposition: body.disposition };
       if (body.kind === "push_receipt") {
         const outcome = body.receipt.outcome;
-        return { kind: outcome.kind, code: outcome.kind === "rejected" ? outcome.code : null };
+        return { kind: outcome.kind, disposition: outcome.kind === "rejected" ? outcome.disposition : null };
       }
     }
     return null;
@@ -4041,7 +4041,7 @@ describe("§7.1 adversary channel", () => {
     });
     const envelope = craftPushEnvelope(f.sessionId, "adv-req:row-uid" as RequestId, request);
     const after = inject(f.world, f.clientId, envelope, "adv:row-uid");
-    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", code: "row_uid_collision" });
+    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", disposition: "row_uid_collision" });
   });
 
   test("hlc_reuse: an LWW set reasserts a stored HLC with a different value", () => {
@@ -4070,7 +4070,7 @@ describe("§7.1 adversary channel", () => {
     });
     const envelope = craftPushEnvelope(f.sessionId, "adv-req:hlc-reuse" as RequestId, request);
     const after = inject(seeded.world, f.clientId, envelope, "adv:hlc-reuse");
-    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", code: "hlc_reuse" });
+    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", disposition: "hlc_reuse" });
   });
 
   /**
@@ -4116,7 +4116,7 @@ describe("§7.1 adversary channel", () => {
 
     // Attempt 0 opens the slot: retryableCount 1.
     let world = pushAt(seeded.world, 0, "adv-req:slot-open");
-    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", code: null });
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", disposition: null });
     const openedWriter = findWriter(world.relay, SCOPE_ID, f.writerId);
     assert.ok(openedWriter?.openSlot !== null && openedWriter !== null, "stamp_too_low did not open a retryable slot");
 
@@ -4141,7 +4141,7 @@ describe("§7.1 adversary channel", () => {
     );
     assert.deepEqual(pushOutcomeAfter(afterConflict, f.clientId), {
       kind: "push_protocol_error",
-      code: "slot_identity_conflict",
+      disposition: "slot_identity_conflict",
     });
 
     // invalid_attempt_progression: the slot's own txn_id, an attempt number
@@ -4165,15 +4165,15 @@ describe("§7.1 adversary channel", () => {
     );
     assert.deepEqual(pushOutcomeAfter(afterProgression, f.clientId), {
       kind: "push_protocol_error",
-      code: "invalid_attempt_progression",
+      disposition: "invalid_attempt_progression",
     });
 
     // Two more legitimate-progression retryable attempts drive
     // retryableCount to the relay's ceiling (R = 3).
     world = pushAt(world, 1, "adv-req:slot-retry-1");
-    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", code: null });
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", disposition: null });
     world = pushAt(world, 2, "adv-req:slot-retry-2");
-    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", code: null });
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "stamp_too_low", disposition: null });
     const atCeiling = findWriter(world.relay, SCOPE_ID, f.writerId);
     assert.equal(atCeiling?.openSlot?.retryableCount, DEFAULT_WORLD_CONFIG.maxRetryableReceiptsPerSlot);
 
@@ -4181,7 +4181,10 @@ describe("§7.1 adversary channel", () => {
     // successor attempt, which would ordinarily stamp_too_low again; at the
     // ceiling the relay terminalizes it instead.
     world = pushAt(world, 3, "adv-req:slot-ceiling");
-    assert.deepEqual(pushOutcomeAfter(world, f.clientId), { kind: "rejected", code: "protocol_retry_cap_exceeded" });
+    assert.deepEqual(pushOutcomeAfter(world, f.clientId), {
+      kind: "rejected",
+      disposition: "protocol_retry_cap_exceeded",
+    });
   });
 });
 
@@ -4834,7 +4837,7 @@ describe("§1.4 duplicate after §3.17 migration", () => {
     if (envelope.kind !== "session_envelope") return;
     assert.equal(envelope.body.kind, "push_protocol_error");
     if (envelope.body.kind !== "push_protocol_error") return;
-    assert.equal(envelope.body.code, "writer_retired");
+    assert.equal(envelope.body.disposition, "writer_retired");
 
     // And the §3.7/§3.4 theorems agree, through the ordinary fold.
     const observed = stepHistory(

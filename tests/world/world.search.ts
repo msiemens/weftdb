@@ -126,7 +126,7 @@ export const BEYOND_SWEEP_TARGETS: Readonly<Record<string, SearchTarget>> = {
     level: retryableDepth,
     hit: (w) =>
       Object.values(w.relay.receipts).some(
-        (r) => r.outcome.kind === "rejected" && r.outcome.code === "protocol_retry_cap_exceeded",
+        (r) => r.outcome.kind === "rejected" && r.outcome.disposition === "protocol_retry_cap_exceeded",
       ),
   },
 };

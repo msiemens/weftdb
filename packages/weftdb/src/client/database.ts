@@ -26,6 +26,7 @@ import type {
   ClientTxnBeginResult,
   ClientTxnCommitResult,
   ClientTxnPreviewRow,
+  LocalChangeNotice,
 } from "./runtime.ts";
 import type { CompiledQuery, MaterializedRow, QueryContext, ReactiveSqlQuery, RowSource } from "./query/index.ts";
 import { DEFAULT_NAMESPACE, weftDatabaseKey, type DatabaseIdentity } from "./storage/database-key.ts";
@@ -302,7 +303,7 @@ export function localHost<DomainTx>(
     intentStatus: async (handle) => projectIntent(runtime, handle, schema),
     observeChanges: (listener) => {
       const subscription = runtime.observe((notice) => {
-        listener(diffChanges(notice.previous, notice.next, notice.event, notice.revision));
+        listener(diffChanges(notice));
       });
       return () => subscription.unsubscribe();
     },
@@ -1028,6 +1029,8 @@ function opViews(
 
 // Change sets: diff previous vs next durable state
 
+const diffCache = new WeakMap<LocalChangeNotice, import("./api.ts").ChangeSet>();
+
 /**
  * Diffs previous against next when `notify_local_observers` fires.
  * Exported for connectors; not part of the application surface.
@@ -1035,7 +1038,15 @@ function opViews(
  * §8.21: a pull under an owning overlay changes `_weft_relay_*` and not the
  * domain column. Ordinary queries must not invalidate; a conflict view must.
  */
-export function diffChanges(
+export function diffChanges(notice: LocalChangeNotice): import("./api.ts").ChangeSet {
+  const cached = diffCache.get(notice);
+  if (cached !== undefined) return cached;
+  const computed = computeChangeSet(notice.previous, notice.next, notice.event, notice.revision);
+  diffCache.set(notice, computed);
+  return computed;
+}
+
+function computeChangeSet(
   previous: ClientState["durable"],
   next: ClientState["durable"],
   event: { readonly kind: string },

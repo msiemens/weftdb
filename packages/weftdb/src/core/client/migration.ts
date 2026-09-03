@@ -15,11 +15,11 @@ import { emitCorrectedHlc } from "./hlc.ts";
 import { ackCandidateFor } from "./sync.ts";
 import {
   lastMutationOps,
-  fieldKeyOf,
   freshAttempts,
   freshMutationBody,
   freshSlotState,
   isSettled,
+  overlayFromOps,
   rowKeyOf,
 } from "./core.ts";
 import {
@@ -220,36 +220,6 @@ function recoveredOp(
     case "restore":
       return { kind: "restore", table: op.table, rowUid, hlc };
   }
-}
-
-function overlayFromOps(
-  overlay: ClientDurableState["overlay"],
-  ops: readonly MutationOp[],
-): ClientDurableState["overlay"] {
-  const fields = { ...overlay.fields };
-  const rows = { ...overlay.rows };
-  for (const op of ops) {
-    const row = { table: op.table, rowUid: op.rowUid };
-    switch (op.kind) {
-      case "create":
-        rows[rowKeyOf(row)] = { ...row, liveness: "live" };
-        break;
-      case "set":
-        fields[fieldKeyOf({ ...row, field: op.field })] = {
-          ...row,
-          field: op.field,
-          value: op.value,
-        };
-        break;
-      case "delete":
-        rows[rowKeyOf(row)] = { ...row, liveness: "deleted" };
-        break;
-      case "restore":
-        rows[rowKeyOf(row)] = { ...row, liveness: "live" };
-        break;
-    }
-  }
-  return { fields, rows };
 }
 
 /**

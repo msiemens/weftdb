@@ -186,8 +186,10 @@ function outcomeOf(rng: () => number, writerId: WriterId, scopeId: ScopeId): Att
       ],
     };
   }
-  if (kind === 1) return { kind: "rejected", code: "missing_row", failedOpIndex: 1, detail: "no such row" };
-  if (kind === 2) return { kind: "rejected", code: "protocol_retry_cap_exceeded", failedOpIndex: null, detail: null };
+  if (kind === 1) return { kind: "rejected", disposition: "missing_row", failedOpIndex: 1, detail: "no such row" };
+  if (kind === 2) {
+    return { kind: "rejected", disposition: "protocol_retry_cap_exceeded", failedOpIndex: null, detail: null };
+  }
   if (kind === 3) return { kind: "aborted", reason: `abandoned-${Math.floor(rng() * 1000)}` };
   if (kind === 4) {
     return {
