@@ -6,7 +6,8 @@
  * public API without anyone choosing that.
  */
 
-export { configureClient, WeftOpenError, type ClientConfig, type OpenOptions, type WeftClient } from "./database.ts";
+export { configureClient, WeftOpenError, type WeftClient } from "./open.ts";
+export type { ClientConfig, OpenOptions } from "./host.ts";
 
 // `nodeSqlite` is omitted: re-exporting it would pull `node:sqlite` into every
 // browser bundle. Import it from `client/storage/node`.

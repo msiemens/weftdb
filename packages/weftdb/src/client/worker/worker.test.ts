@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import { MutationError, type ChangeSet, type IntentHandle, type QuarantineEntry } from "../api.ts";
-import { WeftOpenError } from "../database.ts";
+import { WeftOpenError } from "../open.ts";
 import type { DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import type { CompiledQuery } from "../query/index.ts";
 import type { LocalRow } from "../query/index.ts";

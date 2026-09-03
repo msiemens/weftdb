@@ -198,6 +198,17 @@ export class RelaySocketHub {
     this.#keepalive = undefined;
   }
 
+  /** Removes a connection's `#scopeIndex` entries after `#connections` drops it. */
+  #untrack(connection: Connection): void {
+    for (const scope of connection.auth.authorizedScopes) {
+      const set = this.#scopeIndex.get(scope);
+      if (set === undefined) continue;
+      set.delete(connection);
+      if (set.size === 0) this.#scopeIndex.delete(scope);
+    }
+    this.#stopKeepalive();
+  }
+
   #attach(connection: Connection, head: Buffer): void {
     this.#connections.set(connection.id, connection);
     for (const scope of connection.auth.authorizedScopes) {
@@ -236,13 +247,7 @@ export class RelaySocketHub {
           reason: "socket closed",
         });
       }
-      for (const scope of connection.auth.authorizedScopes) {
-        const set = this.#scopeIndex.get(scope);
-        if (set === undefined) continue;
-        set.delete(connection);
-        if (set.size === 0) this.#scopeIndex.delete(scope);
-      }
-      this.#stopKeepalive();
+      this.#untrack(connection);
     };
     connection.socket.on("close", forget);
     connection.socket.on("end", forget);
@@ -418,13 +423,7 @@ export class RelaySocketHub {
       reason,
     });
     this.#connections.delete(connection.id);
-    for (const scope of connection.auth.authorizedScopes) {
-      const set = this.#scopeIndex.get(scope);
-      if (set === undefined) continue;
-      set.delete(connection);
-      if (set.size === 0) this.#scopeIndex.delete(scope);
-    }
-    this.#stopKeepalive();
+    this.#untrack(connection);
     try {
       connection.socket.write(encodeClose(code, reason));
     } catch (error) {

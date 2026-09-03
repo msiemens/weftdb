@@ -18,7 +18,8 @@ import {
 import type { RelayEnvelope, SchemaHash, TimerId } from "../../packages/weftdb/src/core/protocol/index.ts";
 import { CLIENT_IDS, SCOPE_ID, initialDurableState } from "../world/world.fixtures.ts";
 import { ClientRuntime, type TimerScheduler } from "../../packages/weftdb/src/client/runtime.ts";
-import { localHost, type DatabaseHost } from "../../packages/weftdb/src/client/database.ts";
+import { localHost } from "../../packages/weftdb/src/client/status.ts";
+import type { DatabaseHost } from "../../packages/weftdb/src/client/host.ts";
 import { defineSchema, S } from "../../packages/weftdb/src/codegen/dsl.ts";
 import { buildSchemaDescriptor } from "../../packages/weftdb/src/codegen/runtime.ts";
 import { DatabaseRouter, type OpenedDatabase } from "../../packages/weftdb/src/client/worker/router.ts";

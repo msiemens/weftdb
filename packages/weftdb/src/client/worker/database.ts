@@ -6,7 +6,7 @@
  * per-query watch refcounts, and turning one `observeChanges` into one
  * delta broadcast.
  */
-import type { DatabaseHost } from "../database.ts";
+import type { DatabaseHost } from "../host.ts";
 import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import { reactiveSqlQuery, type LocalRow, type ReactiveSqlQuery } from "../query/index.ts";
 import type { RowSource } from "../query/index.ts";

@@ -8,16 +8,15 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { RowUid, ScopeId, TableName } from "../core/protocol/index.ts";
+import type { RowUid, TableName } from "../core/protocol/index.ts";
 import { S, defineSchema } from "../codegen/dsl.ts";
 import { buildSchemaDescriptor } from "../codegen/runtime.ts";
 import { reactiveSqlQuery, LIVENESS_STATE_COLUMN, type ReactiveSqlQuery } from "./query/index.ts";
 import type { ClientTransaction } from "./api.ts";
-import { configureClient, diffChanges, type Connector } from "./database.ts";
-import type { LocalChangeNotice } from "./runtime.ts";
+import { configureClient } from "./open.ts";
+import type { Connector } from "./host.ts";
 import type { WeftDatabase } from "./api.ts";
 import type { SchemaShape } from "./schema.ts";
-import { initialDurableState } from "./bootstrap.ts";
 import { FakeDatabaseHost } from "../../../../tests/client-contracts/database-host.ts";
 
 interface AppSchema extends SchemaShape {
@@ -66,29 +65,6 @@ function whereQuery(sql: string): ReactiveSqlQuery {
   });
 }
 
-describe("diffChanges", () => {
-  it("memoizes by notice, so two subscribers of one commit reuse one diff", () => {
-    const scopeId = "scope-diff" as ScopeId;
-    const schema = buildSchemaDescriptor(definition, { scopeId });
-    const durable = initialDurableState(schema, { scopeId });
-    const notice: LocalChangeNotice = {
-      revision: durable.revision,
-      previous: durable,
-      next: durable,
-      event: { kind: "pull" } as unknown as LocalChangeNotice["event"],
-    };
-
-    const first = diffChanges(notice);
-    const second = diffChanges(notice);
-    expect(second).toBe(first);
-
-    const otherNotice: LocalChangeNotice = { ...notice };
-    const third = diffChanges(otherNotice);
-    expect(third).not.toBe(first);
-    expect(third).toEqual(first);
-  });
-});
-
 describe("ClientTransaction.delete bulk form", () => {
   it("deletes every row the where query matches, inside one transaction", async () => {
     const { db, host } = await openTestDatabase();
@@ -129,48 +105,6 @@ describe("ClientTransaction.delete bulk form", () => {
     expect(host.applyCalls).toEqual([
       { kind: "delete", target: { kind: "row", row: { table: ITEMS, rowUid: "row-1" } } },
     ]);
-  });
-});
-
-describe("configureClient.open concurrency", () => {
-  it("builds one connection for two concurrent opens of the same scope, even through a slow storage", async () => {
-    let calls = 0;
-    let disposeCalls = 0;
-    const storage: Connector = () =>
-      new Promise((resolve) => {
-        calls += 1;
-        setTimeout(() => {
-          resolve({
-            host: new FakeDatabaseHost(),
-            query: {
-              engine: undefined as never,
-              rows: new Map(),
-              select: () => undefined,
-              watch: () => Promise.resolve(),
-              unwatch: () => undefined,
-              once: () => Promise.resolve([]),
-            },
-            dispose: () => {
-              disposeCalls += 1;
-              return Promise.resolve();
-            },
-          });
-        }, 10);
-      });
-
-    const client = configureClient<AppSchema>({
-      schema: (scopeId) => buildSchemaDescriptor(definition, { scopeId }),
-      storage,
-      namespace: `test-${crypto.randomUUID()}`,
-    });
-
-    const [dbA, dbB] = await Promise.all([client.open("scope-1"), client.open("scope-1")]);
-    expect(calls).toBe(1);
-
-    await dbA.close();
-    expect(disposeCalls).toBe(0);
-    await dbB.close();
-    expect(disposeCalls).toBe(1);
   });
 });
 

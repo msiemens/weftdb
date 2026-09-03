@@ -20,7 +20,7 @@ import type {
   SchemaHash,
   SchemaVersion,
 } from "../../packages/weftdb/src/core/protocol/index.ts";
-import { buildCreateRowOps, type OpeningField } from "../../packages/weftdb/src/client/database.ts";
+import { buildCreateRowOps, type OpeningField } from "../../packages/weftdb/src/client/create-ops.ts";
 import {
   clientNowMs,
   createWorldModel,

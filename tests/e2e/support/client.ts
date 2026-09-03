@@ -12,7 +12,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { configureClient, type OpenOptions } from "../../../packages/weftdb/src/client/database.ts";
+import { configureClient } from "../../../packages/weftdb/src/client/open.ts";
+import type { OpenOptions } from "../../../packages/weftdb/src/client/host.ts";
 import type { WeftDatabase } from "../../../packages/weftdb/src/client/api.ts";
 import type { DebugSnapshot } from "../../../packages/weftdb/src/client/debug.ts";
 import { nodeSqlite } from "../../../packages/weftdb/src/client/storage/node.ts";

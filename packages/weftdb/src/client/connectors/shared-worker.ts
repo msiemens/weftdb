@@ -9,7 +9,7 @@
  * The browser routes tabs that name the same `url` (and `name`) to one
  * worker; `DatabaseRouter` then multiplexes `(namespace, scopeId)`.
  */
-import type { Connector } from "../database.ts";
+import type { Connector } from "../host.ts";
 import { WorkerMirror, type WorkerMirrorOptions } from "../worker/mirror.ts";
 import type { Endpoint } from "../worker/transport.ts";
 

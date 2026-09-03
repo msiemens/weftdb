@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { Connector, OpenOptions } from "../../packages/weftdb/src/client/database.ts";
+import type { Connector, OpenOptions } from "../../packages/weftdb/src/client/host.ts";
 import type { DatabaseIdentity } from "../../packages/weftdb/src/client/storage/database-key.ts";
 import type { SchemaDescriptor } from "../../packages/weftdb/src/client/schema.ts";
 

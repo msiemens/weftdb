@@ -9,7 +9,7 @@ import { basename, dirname, extname, join } from "node:path";
 
 import { openSqliteExecutor, type SqliteExecutor } from "../../relay/storage/node-sqlite.ts";
 import { asyncSqlExecutor } from "../../shared/sql/executor.ts";
-import type { Connector } from "../database.ts";
+import type { Connector } from "../host.ts";
 import { sqlite, type SqliteConnectorOptions } from "../connectors/sqlite.ts";
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
 import type { RelayTransport } from "../transport/relay.ts";

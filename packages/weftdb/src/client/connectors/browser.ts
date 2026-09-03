@@ -11,7 +11,7 @@
  */
 
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
-import type { Connector } from "../database.ts";
+import type { Connector } from "../host.ts";
 import type { TimerScheduler } from "../runtime.ts";
 import { adoptWaSqlite, openWebSqliteExecutor, type WebSqliteExecutor } from "../storage/wasm-sqlite.ts";
 import { weftDatabaseKey } from "../storage/database-key.ts";

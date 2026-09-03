@@ -20,7 +20,8 @@ import {
   type QuarantineEntry,
   type SyncStatus,
 } from "../api.ts";
-import { WeftOpenError, type DatabaseHost } from "../database.ts";
+import { WeftOpenError } from "../open.ts";
+import type { DatabaseHost } from "../host.ts";
 import type { WeftDebug, DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import { SubscriptionEngine, type LocalRow, type ReactiveSqlQuery, type RowSelect } from "../query/index.ts";
 import type { CompiledQuery, MaterializedRow, QueryContext } from "../query/index.ts";

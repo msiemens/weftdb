@@ -51,7 +51,7 @@ import type {
 } from "../../packages/weftdb/src/core/client/index.ts";
 import type { AuthContext, RelayConfig, RelayState, ScopeState } from "../../packages/weftdb/src/core/relay/index.ts";
 import { UNNEGOTIATED_EPOCH } from "../../packages/weftdb/src/client/bootstrap.ts";
-import { buildCreateRowOps, type OpeningField } from "../../packages/weftdb/src/client/database.ts";
+import { buildCreateRowOps, type OpeningField } from "../../packages/weftdb/src/client/create-ops.ts";
 import { encodeRowUid, parseRowUid } from "../../packages/weftdb/src/shared/codec/row-uid.ts";
 import { attemptHashOf } from "../../packages/weftdb/src/shared/codec/attempt-hash.ts";
 import { digestCanonicalBytes as valueDigest } from "../../packages/weftdb/src/shared/codec/digest.ts";

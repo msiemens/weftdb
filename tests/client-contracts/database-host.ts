@@ -12,7 +12,7 @@ import type {
   QuarantineDecision,
 } from "../../packages/weftdb/src/core/client/index.ts";
 import type { RowUid, TableName } from "../../packages/weftdb/src/core/protocol/index.ts";
-import type { DatabaseHost } from "../../packages/weftdb/src/client/database.ts";
+import type { DatabaseHost } from "../../packages/weftdb/src/client/host.ts";
 import type {
   ChangeSet,
   IntentHandle,

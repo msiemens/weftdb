@@ -8,7 +8,8 @@ import type { MessageTransport } from "../../shared/transport.ts";
 import type { AtomicStore } from "../persistence/index.ts";
 import type { QueryContext } from "../query/index.ts";
 import { ClientRuntime, platformTimers, type TimerScheduler } from "../runtime.ts";
-import { localHost, type Connector } from "../database.ts";
+import { localHost } from "../status.ts";
+import type { Connector } from "../host.ts";
 import { createLocalDebug, prepareDebugTransport } from "../debug.ts";
 
 export interface InProcessOptions {

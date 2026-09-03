@@ -8,7 +8,7 @@
  * offer `Connection.rows`; a proxy to a worker cannot be shared and is
  * refused here.
  */
-import type { Connector, OpenOptions } from "../database.ts";
+import type { Connector, OpenOptions } from "../host.ts";
 import type { SchemaDescriptor } from "../schema.ts";
 import type { ScopeId } from "../../core/protocol/index.ts";
 import { routeDatabases } from "./router.ts";
