@@ -31,6 +31,7 @@ import {
   applyPullShadow,
   applySnapshotShadow,
   finalizeTerminals,
+  quarantineOf,
   settleRemovedIntent,
   slotStillOpen,
 } from "./shadow.ts";
@@ -504,6 +505,48 @@ function admitTxnStatus(
   // The read must have happened under this procedure's fence.
   if (body.disposition === "stale_writer_fence") {
     return { state: restartStatusScan(closed), effects: [], durableChanged: false };
+  }
+
+  // §3.9 / §3.17 step 3: this receipt names the local transaction (`txnId`
+  // matches) at an attempt this copy never prepared, so another incarnation
+  // of this writer continued the retry chain. `classifyFromTxnStatus` cannot
+  // compare content it never held, so this is resolved first: a terminal
+  // outcome is reconciled the same way an ordinary push receipt is; a
+  // retryable one is unresolved intent this copy cannot safely keep
+  // retrying, and goes to quarantine as `writer_diverged`.
+  if (
+    (body.disposition === "terminal_receipt" || body.disposition === "retryable_receipt") &&
+    body.receipt.txnId === txn.txnId &&
+    !txn.attempts.some((a) => a.attemptNo === body.receipt.attemptNo)
+  ) {
+    const advanced = advanceStatusScan(closed, id);
+    if (body.receipt.terminal) {
+      const pendingTransactions = {
+        ...state.durable.pendingTransactions,
+        [id]: { ...txn, slotState: slotStateFor(body.receipt) },
+      };
+      const durable = finalizeTerminals({
+        ...state.durable,
+        revision: bumpRevision(state.durable.revision),
+        pendingTransactions,
+      });
+      return notifying({ durable, ephemeral: advanced.ephemeral });
+    }
+    const pendingTransactions = { ...state.durable.pendingTransactions };
+    delete pendingTransactions[id];
+    const quarantine = {
+      ...state.durable.quarantine,
+      [id]: quarantineOf(txn, "writer_diverged", null),
+    };
+    return notifying({
+      durable: settleRemovedIntent({
+        ...state.durable,
+        revision: bumpRevision(state.durable.revision),
+        pendingTransactions,
+        quarantine,
+      }),
+      ephemeral: advanced.ephemeral,
+    });
   }
 
   const classification = classifyFromTxnStatus(body, txn);

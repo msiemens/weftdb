@@ -442,7 +442,9 @@ function slotStillOpenOf(currentWriterId: string, txn: PendingTransaction): bool
 type ExpectedDisposition =
   | { readonly kind: "unchanged" }
   | { readonly kind: "reclassified"; readonly classification: RecoveryClassification }
-  | { readonly kind: "quarantined"; readonly classification: RecoveryClassification };
+  | { readonly kind: "quarantined"; readonly classification: RecoveryClassification }
+  | { readonly kind: "reconciled"; readonly receipt: AttemptReceipt }
+  | { readonly kind: "writer_diverged" };
 
 /**
  * §3.15's `applyClassification` exemption and §3.18's epoch-reset carve-out,
@@ -459,6 +461,18 @@ function expectedDisposition(
   // this procedure defers to it rather than classifying here.
   if (response.disposition === "unknown_after_epoch_reset" && slotStillOpenOf(currentWriterId, txn)) {
     return { kind: "unchanged" };
+  }
+  // §3.9 / §3.17 step 3, restated independently of `admitTxnStatus`: a
+  // receipt naming this transaction's `txnId` at an attempt never locally
+  // prepared names another incarnation of this writer continuing the retry
+  // chain, not an ordinary matching receipt `expectedClassification` can
+  // compare content against.
+  if (
+    (response.disposition === "terminal_receipt" || response.disposition === "retryable_receipt") &&
+    String(response.receipt.txnId) === String(txn.txnId) &&
+    !txn.attempts.some((a) => Number(a.attemptNo) === Number(response.receipt.attemptNo))
+  ) {
+    return response.receipt.terminal ? { kind: "reconciled", receipt: response.receipt } : { kind: "writer_diverged" };
   }
   const classification = expectedClassification(response, txn);
   if (classification === null) return { kind: "unchanged" };
@@ -1599,6 +1613,47 @@ export function stepHistory<LocalMutation>(
                 add(
                   "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
                   `txn ${id} under status '${response.disposition}' should be classified '${disposition.classification}', but is ${pendingAfter === undefined ? "removed" : `classified ${JSON.stringify(pendingAfter.recoveryClassification)}`}`,
+                );
+              }
+            } else if (disposition.kind === "reconciled") {
+              // §3.17 step 3: reconciled through the same §5.5 path as an
+              // ordinary matching receipt, awaiting the cursor until visible,
+              // then finalized if committed or quarantined by its own
+              // outcome otherwise.
+              const receipt = disposition.receipt;
+              const visible = Number(clientBefore.durable.lastRelaySeq) >= Number(receipt.outcomeRelaySeq);
+              const correctlyReconciled = !visible
+                ? pendingAfter !== undefined && pendingAfter.slotState.kind === "terminal_awaiting_cursor"
+                : receipt.outcome.kind === "committed"
+                  ? pendingAfter !== undefined && pendingAfter.slotState.kind === "terminal_finalized"
+                  : pendingAfter === undefined && quarantineAfter !== undefined;
+              if (!correctlyReconciled) {
+                add(
+                  "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
+                  `txn ${id} under status '${response.disposition}' names its own txnId at attempt ${String(receipt.attemptNo)}, never prepared locally, so its outcome should be reconciled directly, but ${
+                    pendingAfter !== undefined
+                      ? `slot is ${pendingAfter.slotState.kind}`
+                      : quarantineAfter === undefined
+                        ? "was removed with no quarantine"
+                        : `is quarantined ${quarantineAfter.reason}`
+                  }`,
+                );
+              }
+            } else if (disposition.kind === "writer_diverged") {
+              const correctlyQuarantined =
+                pendingAfter === undefined &&
+                quarantineAfter !== undefined &&
+                quarantineAfter.reason === "writer_diverged";
+              if (!correctlyQuarantined) {
+                add(
+                  "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
+                  `txn ${id} under status '${response.disposition}' names its own txnId at an attempt never prepared locally, so it should be quarantined writer_diverged, but ${
+                    pendingAfter !== undefined
+                      ? "is still pending"
+                      : quarantineAfter === undefined
+                        ? "was not quarantined"
+                        : `is quarantined ${quarantineAfter.reason}`
+                  }`,
                 );
               }
             } else {
