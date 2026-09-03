@@ -152,13 +152,11 @@ node scripts/comment-check.mjs --all
 `comment-check.mjs` exits non-zero on its `error` tier. It matches wording, so a clean report leaves
 the sentence that is grammatical, on topic, and carries nothing for a reader to find.
 
-Most generated artifacts are ignored by `.gitignore`'s `generated` rule; `client.sql` and
-`mutators.ts` are tracked only because they predate it. So a fresh checkout or worktree is missing
-`client.ts`, `database.ts`, `hooks.ts` and `weft.lock.json`, and the demo suites fail until they are
-built. The demos are not the only generator: `codegen/fixtures/generated/`,
-`examples/browser/generated/` and `tests/e2e/playwright/fixture/generated/` are untracked too, and
-`typecheck` compiles all three. Regenerate after a fresh checkout, and whenever schema or codegen
-output changes:
+No generated artifact is tracked. `.gitignore`'s `generated` rule covers every one, so a fresh
+checkout or worktree has none of them and the demo suites fail until they are built. The demos are
+not the only generator: `codegen/fixtures/generated/`, `examples/browser/generated/` and
+`tests/e2e/playwright/fixture/generated/` are generated too, and `typecheck` compiles all three.
+Regenerate after a fresh checkout, and whenever schema or codegen output changes:
 
 ```
 pnpm codegen
