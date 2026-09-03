@@ -240,6 +240,8 @@ interface WorldTransition {
   readonly state: WorldState;
   /** Human-readable breadcrumbs useful when shrinking/replaying failures. */
   readonly traceNotes: readonly string[];
+  /** §2.8 / §2.11. `clientCore.step`'s own effects, set only when a client was stepped. */
+  readonly clientEffects?: readonly ClientEffect[];
 }
 
 export interface WorldInvariantFailure {
@@ -514,6 +516,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         timers: fold.timers,
       },
       traceNotes: [...fold.notes, `  client ${String(clientId)} durableChanged=${transition.durableChanged}`],
+      clientEffects: transition.effects,
     };
   }
 

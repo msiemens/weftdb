@@ -13,9 +13,10 @@ import fc from "fast-check";
 
 import { assert, describe, test } from "vitest";
 
-import { ackSeqOf, carrierOf, transmissionPaused } from "../../packages/weftdb/src/core/client/index.ts";
+import { ackSeqOf, carrierOf, emissionFloor, transmissionPaused } from "../../packages/weftdb/src/core/client/index.ts";
 import type {
   ClientDurableState,
+  ClientEffect,
   ClientEvent,
   ClientProtocol,
   ClientState,
@@ -2255,6 +2256,146 @@ describe("trace theorem negatives", () => {
     assert.ok(
       observed.failures.some((f) => f.name.startsWith("hist_terminal_slot_absorbing")),
       "a NEW retryable receipt for an already-terminal slot was not caught",
+    );
+  });
+});
+
+/**
+ * §2.8 / §2.11. `emitted_hlc` is the effect `authorLocalMutation` reports for
+ * a stamp it genuinely minted this step, as opposed to an op that merely
+ * reappears in `pendingTransactions` (`rollback_client` restoring an earlier
+ * durable revision; §8.34, no transmission record is historical proof across
+ * it). The theorem reads `clientEffects`, never a diff of consecutive states.
+ */
+describe("hist_client_emission_above_floor [§2.8, §2.11]", () => {
+  const CLIENT_ID = GROUNDED_CLIENT_IDS[0];
+  const clientKey = String(CLIENT_ID);
+
+  const createMutation = (value: string): DemoMutation => ({
+    kind: "create_row",
+    field: "title" as FieldName,
+    value,
+  });
+
+  test("does not fire while the real core authors above the floor", () => {
+    const w0 = freshWorld();
+    let history = initialHistory(w0);
+
+    // First emission: `emissionFloor` is still null (nothing emitted or
+    // observed yet), so there is nothing to check.
+    const m1 = model.step(w0, { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("a") });
+    let observed = stepHistory(
+      history,
+      w0,
+      { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("a") },
+      m1.state,
+      undefined,
+      m1.clientEffects,
+    );
+    history = observed.history;
+    assert.deepEqual(
+      observed.failures.filter((f) => f.name.startsWith("hist_client_emission_above_floor")),
+      [],
+    );
+
+    // Second emission: `lastEmittedHlc` is now set, so `emissionFloor` is real.
+    const m2 = model.step(m1.state, { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("b") });
+    assert.ok(
+      m2.clientEffects?.some((e) => e.kind === "emitted_hlc"),
+      "fixture: the second local_mutation did not emit an HLC at all",
+    );
+    observed = stepHistory(
+      history,
+      m1.state,
+      { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("b") },
+      m2.state,
+      undefined,
+      m2.clientEffects,
+    );
+    assert.deepEqual(
+      observed.failures.filter((f) => f.name.startsWith("hist_client_emission_above_floor")),
+      [],
+    );
+  });
+
+  /**
+   * §2.11's clock-repair fix in `recoverAmbiguous` (`migration.ts`) once
+   * seeded its stamp chain from `observedHlcFloor` alone; a writer with
+   * unconfirmed local writes then stamped below its own last emission. That
+   * call site is not instrumented by this pass (see the task report), so this
+   * reproduces the regression as a corrupted effect, shaped like what a
+   * client core with the pre-fix arithmetic would report.
+   */
+  test("fires when a reported stamp lands below the floor", () => {
+    const w0 = freshWorld();
+    const m1 = model.step(w0, { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("a") });
+    const floor = emissionFloor(m1.state.clients[clientKey].durable);
+    assert.ok(floor !== null, "fixture: no floor established after the first emission");
+
+    const m2 = model.step(m1.state, { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("b") });
+    const real = m2.clientEffects ?? [];
+    assert.ok(
+      real.some((e) => e.kind === "emitted_hlc"),
+      "fixture: the second local_mutation emitted nothing",
+    );
+    const corrupted: readonly ClientEffect[] = real.map((effect) =>
+      effect.kind === "emitted_hlc" ? { ...effect, hlc: { ...effect.hlc, wallMs: 0, logicalCounter: 0 } } : effect,
+    );
+
+    const observed = stepHistory(
+      initialHistory(m1.state),
+      m1.state,
+      { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("b") },
+      m2.state,
+      undefined,
+      corrupted,
+    );
+    assert.ok(
+      observed.failures.some((f) => f.name.startsWith("hist_client_emission_above_floor")),
+      "a stamp below the emission floor was not caught",
+    );
+  });
+
+  /**
+   * §1.4 / §8.34. `rollback_client` restores an earlier durable revision, so
+   * the restored `pendingTransactions` carry stamps an earlier incarnation
+   * already emitted. A state diff cannot tell that apart from a fresh
+   * emission; this theorem does not need to, because restoring emits nothing.
+   */
+  test("a rollback restoring older stamps does not fire", () => {
+    const w0 = freshWorld();
+    const m1 = model.step(w0, { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("a") });
+    const cp = model.step(m1.state, { kind: "checkpoint_client", clientId: CLIENT_ID, checkpointId: "ck0" as never });
+    const m2 = model.step(cp.state, { kind: "local_mutation", clientId: CLIENT_ID, mutation: createMutation("b") });
+    assert.ok(
+      Object.keys(m2.state.clients[clientKey].durable.pendingTransactions).length === 2,
+      "fixture: the second local_mutation did not commit",
+    );
+
+    const rollbackCommand: WorldCommand<DemoMutation> = {
+      kind: "rollback_client",
+      clientId: CLIENT_ID,
+      checkpointId: "ck0" as never,
+    };
+    const rb = model.step(m2.state, rollbackCommand);
+    assert.strictEqual(
+      Object.keys(rb.state.clients[clientKey].durable.pendingTransactions).length,
+      1,
+      "fixture: the rollback did not restore the earlier revision",
+    );
+
+    const observed = stepHistory(
+      initialHistory(m2.state),
+      m2.state,
+      rollbackCommand,
+      rb.state,
+      undefined,
+      rb.clientEffects,
+    );
+    assert.deepEqual(
+      observed.failures.filter((f) => f.name.startsWith("hist_client_emission_above_floor")),
+      [],
+      "a restored op was treated as a fresh emission",
     );
   });
 });
@@ -5291,11 +5432,11 @@ describe("§2.12 an accepted local write survives its target being purged", () =
     const authored = authorHeldIntent(after, demoAuthoringConfig, 1_000);
     assert.ok(authored !== null, "the held intent was left queued forever");
     assert.strictEqual(
-      Object.keys(authored.heldIntents).length,
+      Object.keys(authored.durable.heldIntents).length,
       0,
       "an intent that can never be authored stayed in the queue",
     );
-    const entries = Object.values(authored.quarantine);
+    const entries = Object.values(authored.durable.quarantine);
     assert.strictEqual(entries.length, 1, "§2.12 the accepted write vanished without a quarantine record");
     assert.strictEqual(entries[0].reason, "missing_row");
     // §2.12's three identities: the retained intent survives, the protocol

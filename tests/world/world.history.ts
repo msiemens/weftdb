@@ -23,9 +23,10 @@ import type {
   WriterId,
 } from "../../packages/weftdb/src/core/protocol/index.ts";
 import type { ClientEnvelope, RelayEnvelope, SnapshotResponse } from "../../packages/weftdb/src/core/protocol/index.ts";
-import { carrierOf, currentAttempt } from "../../packages/weftdb/src/core/client/index.ts";
+import { carrierOf, currentAttempt, emissionFloor } from "../../packages/weftdb/src/core/client/index.ts";
 import type {
   ClientDurableState,
+  ClientEffect,
   PendingTransaction,
   RecoveryClassification,
 } from "../../packages/weftdb/src/core/client/index.ts";
@@ -671,7 +672,11 @@ export interface HistoryStep {
  * `world.ts`'s own dispatch calls `stepClient` from exactly one branch per
  * command, so at most one client is ever stepped in a single world step.
  */
-function steppedClientKey<LocalMutation>(prev: WorldState, command: WorldCommand<LocalMutation>): string | null {
+function steppedClientKey<LocalMutation>(
+  prev: WorldState,
+  command: WorldCommand<LocalMutation>,
+  options: { readonly includeRollback?: boolean } = {},
+): string | null {
   switch (command.kind) {
     case "local_mutation":
     case "client_event":
@@ -682,8 +687,10 @@ function steppedClientKey<LocalMutation>(prev: WorldState, command: WorldCommand
     // durable state before `ClientProtocol.step` ever sees it. That change is
     // the harness modelling a database reopen, not a commit the core made, so
     // it owes no `notify_local_observers` and this theorem does not check it.
+    // `checkEmissionAboveFloor` opts in: the `restart` event `rollback_client`
+    // then feeds `ClientProtocol.step` can still drain held intent (§2.12).
     case "rollback_client":
-      return null;
+      return options.includeRollback === true ? String(command.clientId) : null;
     case "deliver": {
       const message = prev.network.find((m) => String(m.id) === String(command.messageId));
       if (message === undefined || message.direction !== "relay_to_client") return null;
@@ -786,14 +793,56 @@ function checkNotifyMatchesObservableChange<LocalMutation>(
 }
 
 /**
+ * §2.8 / §2.11. Every `emitted_hlc` this step's client core reported is at or
+ * above `emissionFloor` of that client's durable state just before the step.
+ *
+ * Reads `clientEffects` rather than diffing `prev`/`next`: a diff cannot tell
+ * a fresh emission from an op that reappears unchanged (`rollback_client`
+ * restores an earlier durable revision; §8.34, no transmission record is
+ * historical proof across it) or one authored later from a held intent
+ * (§2.12, first visible in `pendingTransactions` only once drained).
+ * `clientEffects` carries exactly the stamps `authorLocalMutation` minted
+ * this step, so neither case reports one.
+ *
+ * `clientEffects` is `undefined` for the same reason `traceNotes` is: a
+ * caller with no `WorldTransition` to report from supplies nothing, and the
+ * check is skipped rather than guessed.
+ */
+function checkEmissionAboveFloor<LocalMutation>(
+  prev: WorldState,
+  command: WorldCommand<LocalMutation>,
+  clientEffects: readonly ClientEffect[] | undefined,
+  add: (name: string, detail: string) => void,
+): void {
+  if (clientEffects === undefined) return;
+  const key = steppedClientKey(prev, command, { includeRollback: true });
+  if (key === null) return;
+  const before = prev.clients[key];
+  if (before === undefined) return;
+  const floor = emissionFloor(before.durable);
+  if (floor === null) return;
+
+  for (const effect of clientEffects) {
+    if (effect.kind !== "emitted_hlc") continue;
+    if (compareHlc(effect.hlc, floor) < 0) {
+      add(
+        "hist_client_emission_above_floor [§2.8, §2.11]",
+        `client ${key} emitted ${JSON.stringify(effect.hlc)} for ${String(effect.localTxnRecordId)}#${effect.opIndex}, below emission floor ${JSON.stringify(floor)}`,
+      );
+    }
+  }
+}
+
+/**
  * Fold one world step into the history and report every trace theorem it
  * violated. Pure: no state is mutated, and the returned history is fresh.
  *
- * `traceNotes` is optional: only `runDraws`/`foldDraw` supply the driving
- * `WorldTransition`'s own trace, which is what `checkNotifyMatchesObservableChange`
- * needs. A caller with no transition to report from (`world.test.ts`'s
- * hand-scripted drives, `world.mutation.ts`'s relay-only fixtures) omits it,
- * and that one theorem is silently skipped rather than run on absent data.
+ * `traceNotes` and `clientEffects` are optional: only `runDraws`/`foldDraw`
+ * supply the driving `WorldTransition`'s own trace and effects, which is what
+ * `checkNotifyMatchesObservableChange` and `checkEmissionAboveFloor` need. A
+ * caller with no transition to report from (`world.test.ts`'s hand-scripted
+ * drives, `world.mutation.ts`'s relay-only fixtures) omits them, and those
+ * theorems are silently skipped rather than run on absent data.
  */
 export function stepHistory<LocalMutation>(
   history: WorldHistory,
@@ -801,6 +850,7 @@ export function stepHistory<LocalMutation>(
   command: WorldCommand<LocalMutation>,
   next: WorldState,
   traceNotes?: readonly string[],
+  clientEffects?: readonly ClientEffect[],
 ): HistoryStep {
   const failures: WorldHistoryFailure[] = [];
   const add = (name: string, detail: string): void => {
@@ -808,6 +858,7 @@ export function stepHistory<LocalMutation>(
   };
 
   checkNotifyMatchesObservableChange(prev, command, next, traceNotes, add);
+  checkEmissionAboveFloor(prev, command, clientEffects, add);
 
   const prevScope = scopeOf(prev.relay);
   const nextScope = scopeOf(next.relay);

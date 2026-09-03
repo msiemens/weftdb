@@ -338,8 +338,8 @@ describe("the sort permutation property", () => {
       assert.deepStrictEqual(forward, backward);
       // The earliest-accepted intent is authored (and here, unresolvable, so
       // quarantined) first, regardless of insertion order.
-      assert.deepStrictEqual(Object.keys(forward.quarantine), ["earlier-accepted"]);
-      assert.ok(forward.heldIntents["later-accepted"] !== undefined);
+      assert.deepStrictEqual(Object.keys(forward.durable.quarantine), ["earlier-accepted"]);
+      assert.ok(forward.durable.heldIntents["later-accepted"] !== undefined);
     });
   });
 

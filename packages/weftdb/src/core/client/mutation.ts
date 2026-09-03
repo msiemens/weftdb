@@ -53,6 +53,7 @@ import {
   type ApplicationOverlay,
   type ClientAuthoringConfig,
   type ClientDurableState,
+  type ClientEffect,
   type HeldIntent,
   type HeldIntentPressure,
   type HeldRowIdentity,
@@ -68,6 +69,14 @@ import {
 export interface LocalMutationResult {
   readonly durable: ClientDurableState;
   readonly commit: LocalMutationCommit;
+  /** §2.8 / §2.11. One `emitted_hlc` per op this call stamped. */
+  readonly effects: readonly ClientEffect[];
+}
+
+export interface HeldIntentAuthorResult {
+  readonly durable: ClientDurableState;
+  /** §2.8 / §2.11. Empty on the quarantine branch: nothing was stamped. */
+  readonly effects: readonly ClientEffect[];
 }
 
 // =====================================================================
@@ -578,6 +587,13 @@ export function authorLocalMutation(
   const heldIntents: Record<string, HeldIntent> = { ...durable.heldIntents };
   delete heldIntents[String(localTxnRecordId)];
 
+  const effects: ClientEffect[] = built.ops.map((op, opIndex) => ({
+    kind: "emitted_hlc",
+    hlc: op.hlc,
+    localTxnRecordId,
+    opIndex,
+  }));
+
   return {
     commit: {
       localTxnRecordId,
@@ -589,6 +605,7 @@ export function authorLocalMutation(
         deviceTxnSeq: durable.nextDeviceTxnSeq,
       },
     },
+    effects,
     durable: {
       ...durable,
       revision: bumpRevision(durable.revision),
@@ -861,6 +878,8 @@ export function holdLocalMutation(
       createdRowUids: reservedRows.map((reserved) => reserved.rowUid),
       incarnation: null,
     },
+    // §2.12: unauthored intent has no HLC, so a hold reports no emission.
+    effects: [],
     durable: {
       ...durable,
       revision: bumpRevision(durable.revision),
@@ -895,7 +914,7 @@ export function authorHeldIntent(
   durable: ClientDurableState,
   config: ClientAuthoringConfig,
   nowMs: number,
-): ClientDurableState | null {
+): HeldIntentAuthorResult | null {
   const queued = Object.values(durable.heldIntents).sort(
     (a, b) =>
       (a.acceptedAtRevision as number) - (b.acceptedAtRevision as number) ||
@@ -910,7 +929,7 @@ export function authorHeldIntent(
     // would swap one row for another and dangle every §2.13 reference to the first.
     reservedRows: reservationsOf(next, durable.writerId),
   });
-  if (authored !== null) return authored.durable;
+  if (authored !== null) return { durable: authored.durable, effects: authored.effects };
 
   // §2.12. The write was accepted, so it may not simply disappear.
   //
@@ -930,21 +949,24 @@ export function authorHeldIntent(
   const heldIntents: Record<string, HeldIntent> = { ...durable.heldIntents };
   delete heldIntents[String(next.localTxnRecordId)];
   return {
-    ...durable,
-    revision: bumpRevision(durable.revision),
-    heldIntents,
-    quarantine: {
-      ...durable.quarantine,
-      [String(next.localTxnRecordId)]: {
-        id: next.localTxnRecordId,
-        logicalIntentId: next.logicalIntentId,
-        originalWriterId: null,
-        originalDeviceTxnSeq: null,
-        txnId: null,
-        reason: "missing_row",
-        recoveryClassification: null,
-        ops: [],
+    durable: {
+      ...durable,
+      revision: bumpRevision(durable.revision),
+      heldIntents,
+      quarantine: {
+        ...durable.quarantine,
+        [String(next.localTxnRecordId)]: {
+          id: next.localTxnRecordId,
+          logicalIntentId: next.logicalIntentId,
+          originalWriterId: null,
+          originalDeviceTxnSeq: null,
+          txnId: null,
+          reason: "missing_row",
+          recoveryClassification: null,
+          ops: [],
+        },
       },
     },
+    effects: [],
   };
 }

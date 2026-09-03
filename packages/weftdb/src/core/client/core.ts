@@ -123,8 +123,10 @@ function applyLocalMutation(
       );
   if (result === null) return unchanged;
 
+  const notified = notifying({ durable: result.durable, ephemeral: state.ephemeral });
   return {
-    ...notifying({ durable: result.durable, ephemeral: state.ephemeral }),
+    ...notified,
+    effects: [...notified.effects, ...result.effects],
     mutationCommit: result.commit,
   };
 }
@@ -205,6 +207,7 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
   function continueWith(before: ClientTransition, nowMs: number): ClientTransition {
     let state = before.state;
     let authored = false;
+    let heldEmissions: readonly ClientEffect[] = [];
     if (authoring !== undefined) {
       if (migrationWarranted(state.durable)) {
         // §3.17 steps 4-5: drop PENDING from inbox-bound records, then abort
@@ -245,7 +248,8 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
         while (!authoringPaused(state)) {
           const held = authorHeldIntent(state.durable, authoring, nowMs);
           if (held === null) break;
-          state = { durable: held, ephemeral: state.ephemeral };
+          state = { durable: held.durable, ephemeral: state.ephemeral };
+          heldEmissions = [...heldEmissions, ...held.effects];
           authored = true;
         }
       }
@@ -260,7 +264,7 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
     const notify: readonly ClientEffect[] = authored && !alreadyNotified ? [{ kind: "notify_local_observers" }] : [];
     return {
       state: after.state,
-      effects: [...before.effects, ...notify, ...after.effects],
+      effects: [...before.effects, ...notify, ...heldEmissions, ...after.effects],
       durableChanged: before.durableChanged || authored || after.durableChanged,
       mutationCommit: before.mutationCommit,
       heldIntentRefusal: before.heldIntentRefusal,

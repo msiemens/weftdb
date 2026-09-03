@@ -814,6 +814,13 @@ export type ClientEffect =
     }
   | {
       readonly kind: "notify_local_observers";
+    }
+  | {
+      /** §2.8 / §2.11. One op's HLC as freshly emitted this step, harness-only. */
+      readonly kind: "emitted_hlc";
+      readonly hlc: Hlc;
+      readonly localTxnRecordId: LocalTxnRecordId;
+      readonly opIndex: number;
     };
 
 export interface ClientTransition extends Transition<ClientState, ClientEffect> {
