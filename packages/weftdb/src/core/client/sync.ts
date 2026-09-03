@@ -14,21 +14,19 @@
 import type {
   ClientEnvelope,
   DeviceTxnSeq,
-  Epoch,
   HandshakeRequest,
-  HandshakeResponse,
   PullRequest,
   PushRequest,
   RequestId,
   SessionClientBody,
   SnapshotRequest,
   TimerId,
+  WriterFence,
   WriterId,
 } from "../protocol/index.ts";
 
 import {
   anyCarrierOpen,
-  bumpRevision,
   carrierOf,
   transmissionPaused,
   type ActiveCarrier,
@@ -36,32 +34,18 @@ import {
   type ClientDurableState,
   type ClientEffect,
   type ClientState,
+  type ClientSyncConfig,
   type ClientTransition,
+  type EphemeralState,
   type PendingTransaction,
   type StatusScan,
 } from "./types.ts";
 
-import { currentAttempt, firstPendingBySeq, isSettled } from "./core.ts";
+import { currentAttempt, firstPendingBySeq, isSettled } from "./records.ts";
 
 // =====================================================================
 // Configuration
 // =====================================================================
-
-export interface ClientSyncConfig {
-  /**
-   * Sync-timer wake interval. §5.2: re-opens the admission window only; the
-   * outstanding request may still arrive and execute.
-   */
-  readonly requestTimeoutMs: number;
-  /** Idle re-poll interval. §5.3: without a realtime hint the client pulls on its own. */
-  readonly pollIntervalMs: number;
-  /**
-   * §6.1/§6.3 future-clock allowance. Distinguishes a correctable stamp above
-   * `observed_hlc_floor` from a floor so far ahead of relay time that no valid
-   * correction exists. Must match the relay's.
-   */
-  readonly maxClockSkewMs: number;
-}
 
 /**
  * Early window retirement is a liveness problem (§5.2 never cancels). A
@@ -139,7 +123,7 @@ function hasBoundRetryable(durable: ClientDurableState): boolean {
 }
 
 /** §3.11's map, read for one writer. Absent is zero, which acknowledges nothing. */
-export function ackSeqOf(durable: ClientDurableState, writerId: WriterId): DeviceTxnSeq {
+export function ackSeqOf(durable: Pick<ClientDurableState, "receiptAckSeqs">, writerId: WriterId): DeviceTxnSeq {
   return durable.receiptAckSeqs[String(writerId)] ?? (0 as DeviceTxnSeq);
 }
 
@@ -161,7 +145,10 @@ export function ackSeqOf(durable: ClientDurableState, writerId: WriterId): Devic
  * Per writer, because §2.1 restarts a replacement writer's sequence at 1, so
  * two writers' slot numbers overlap and one set would merge them.
  */
-export function ackCandidateFor(durable: ClientDurableState, writerId: WriterId = durable.writerId): DeviceTxnSeq {
+export function ackCandidateFor(
+  durable: Pick<ClientDurableState, "pendingTransactions" | "quarantine" | "receiptAckSeqs" | "writerId">,
+  writerId: WriterId = durable.writerId,
+): DeviceTxnSeq {
   const settled = new Set<number>();
   for (const txn of Object.values(durable.pendingTransactions)) {
     if (txn.writerId !== writerId) continue;
@@ -187,7 +174,9 @@ export function ackCandidateFor(durable: ClientDurableState, writerId: WriterId 
  * Smallest writer id when the map holds more than one, so the choice is a
  * function of state and a replayed trace offers the same one.
  */
-export function retiredWriterAck(durable: ClientDurableState): HandshakeRequest["retiredWriter"] {
+export function retiredWriterAck(
+  durable: Pick<ClientDurableState, "writerId" | "receiptAckSeqs">,
+): HandshakeRequest["retiredWriter"] {
   const current = String(durable.writerId);
   let best: HandshakeRequest["retiredWriter"] = null;
   for (const key of Object.keys(durable.receiptAckSeqs).sort()) {
@@ -209,7 +198,7 @@ export function retiredWriterAck(durable: ClientDurableState): HandshakeRequest[
  * writer are required; rewind then inboxes the leftover set. §3.15 keeps
  * `historically_ambiguous` out of this entirely.
  */
-export function migrationWarranted(durable: ClientDurableState): boolean {
+export function migrationWarranted(durable: Pick<ClientDurableState, "pendingTransactions" | "writerId">): boolean {
   for (const txn of Object.values(durable.pendingTransactions)) {
     if (txn.writerId !== durable.writerId || isSettled(txn)) continue;
     if (txn.recoveryClassification === "proven_unprocessed" || txn.recoveryClassification === "proven_foreign") {
@@ -256,7 +245,12 @@ function nextRequestId(state: ClientState): RequestId {
  * with the condition it names. `blockedClock` is the one case that
  * outlives its step, which is why it alone is durable (§6.3).
  */
-export function authoringPaused(state: ClientState): boolean {
+export function authoringPaused(state: {
+  readonly durable: Pick<
+    ClientDurableState,
+    "blockedClock" | "writerEpoch" | "schemaGeneration" | "schemaRefusal" | "pendingTransactions" | "writerId"
+  >;
+}): boolean {
   return (
     state.durable.blockedClock ||
     migrationWarranted(state.durable) ||
@@ -312,7 +306,7 @@ export function handshakeNeedsFence(state: ClientState): boolean {
  * never could again. `writer_state_diverged` is the sharp case, because it
  * withholds `writerEpoch` while the cursor clause would still adopt.
  */
-function atBootstrapCursor(durable: ClientDurableState): boolean {
+export function atBootstrapCursor(durable: Pick<ClientDurableState, "lastRelaySeq" | "writerEpoch">): boolean {
   return durable.lastRelaySeq === 0 && durable.writerEpoch === null;
 }
 
@@ -431,6 +425,24 @@ function atPushPhase(state: ClientState): boolean {
   }
 }
 
+type FencedStatusScan = StatusScan & { readonly fence: WriterFence };
+
+/** §3.13 step 3's gate, narrowed to the scan it admits once the fence is held and something is left to read. */
+function statusScanDue(ephemeral: Pick<EphemeralState, "statusScan">): FencedStatusScan | null {
+  const scan = ephemeral.statusScan;
+  return scan !== null && scan.fence !== null && scan.pending.length > 0 ? (scan as FencedStatusScan) : null;
+}
+
+/** §3.17 steps 5-6's gate, minus the `retire_writer` carrier check `free("retire_writer")` makes beside it. */
+function retireWriterDue(durable: ClientDurableState): boolean {
+  return (
+    migrationWarranted(durable) &&
+    durable.writerFence !== null &&
+    !hasBoundRetryable(durable) &&
+    rewindAbortInFlight(durable) === null
+  );
+}
+
 type SyncDecision =
   | { readonly kind: "idle"; readonly reason: string }
   | {
@@ -489,8 +501,8 @@ export function planNextRequest(
 
   // §3.13 step 3: status under the fence this procedure acquired. Precedes
   // mutation paths: nothing is transmitted for this writer until it answers.
-  const scan = ephemeral.statusScan;
-  if (scan !== null && scan.fence !== null && scan.pending.length > 0) {
+  const scan = statusScanDue(ephemeral);
+  if (scan !== null) {
     if (!free("txn_status")) {
       return { kind: "idle", reason: "a status read is already outstanding" };
     }
@@ -515,23 +527,18 @@ export function planNextRequest(
     }
   }
 
-  // §3.17 steps 5–6: abort the bound retryable under this fence, then retire.
+  // §3.17 steps 5-6: abort the bound retryable under this fence, then retire.
   // `retire_writer` alone does not terminalize the slot. A PU/PF
   // classification still warrants retirement; the abort must land first.
-  if (
-    migrationWarranted(durable) &&
-    durable.writerFence !== null &&
-    free("retire_writer") &&
-    !hasBoundRetryable(durable) &&
-    rewindAbortInFlight(durable) === null
-  ) {
+  const retireWriterFence = durable.writerFence;
+  if (retireWriterDue(durable) && free("retire_writer") && retireWriterFence !== null) {
     return {
       kind: "request",
       carrier: { ...base, kind: "retire_writer", writerId: durable.writerId },
       envelope: session({
         kind: "retire_writer",
         writerId: durable.writerId,
-        writerFence: durable.writerFence,
+        writerFence: retireWriterFence,
       }),
     };
   }
@@ -855,123 +862,5 @@ export function restartSession(state: ClientState): ClientState {
       lastRequestKind: null,
       serverEpoch: null,
     },
-  };
-}
-
-// =====================================================================
-// §3.6 Handshake admission
-// =====================================================================
-
-/**
- * §3.6 returns the fence the relay's serialized write path just allocated, so
- * a competing mutation serializes strictly before or after this authority
- * change. §5.1 establishes the fresh session at the same moment.
- *
- * Dispositions the client cannot proceed from become the state that forces
- * the next step, rather than being acted on here:
- *
- *   schema_mismatch        §7.6 does not adopt the generation, so pushes and
- *                          pulls keep failing the generation check until
- *                          the build's schema is resolved.
- *   epoch_changed          §5.16 treats nothing from the abandoned epoch as
- *                          comparable, so only a snapshot can install the
- *                          replacement authoritative set.
- *   resync_required        §5.7, because the cursor is below the tombstone floor.
- *   writer_state_diverged  §3.7/§3.18, so the writer may not acquire another
- *                          fence. Fence is cleared; recovery needs
- *                          retirement and a new writer, which this port
- *                          does not implement.
- */
-export function admitHandshake(state: ClientState, response: HandshakeResponse): ClientTransition {
-  const durable = state.durable;
-  const schemaOk = response.disposition !== "schema_mismatch";
-  const writerOk = response.writer !== null && response.disposition !== "writer_state_diverged";
-
-  const needsSnapshot =
-    durable.resyncRequired || response.disposition === "resync_required" || response.disposition === "epoch_changed";
-
-  const nextDurable: ClientDurableState = {
-    ...durable,
-    revision: bumpRevision(durable.revision),
-    // §3.6: adopt the fence only when this handshake acquired one. Not on
-    // `writerOk`, because the relay reports the current fence either way, and
-    // taking a value this handshake did not advance would leave two connections
-    // believing they hold one writer's authority (§2.2).
-    writerFence:
-      writerOk && response.writer !== null && response.writer.fenceAcquired ? response.writer.writerFence : null,
-    // §7.5: on a compatible handshake the client shares the relay's schema
-    // identity. The `schemaOk` gate holds authoring, because a null
-    // generation holds mutations as §2.12 intent: §2.4 fixes
-    // `authoredSchemaGeneration` at authoring and an attempt naming a
-    // generation the relay never issued is refused for its whole life, and
-    // §2.3 then bricks that writer's sequence behind it.
-    //
-    // Differs from `writerEpoch` below: this adopts on the schema verdict,
-    // that one on the writer fence. A handshake may fence a writer while
-    // refusing its schema. Do not collapse them.
-    schemaGeneration: schemaOk ? response.schemaGeneration : durable.schemaGeneration,
-    // Overwritten by every handshake, including a success that clears it, so
-    // it cannot outlive the condition it describes.
-    schemaRefusal: response.schemaRefusal,
-    schemaVersion: schemaOk ? response.schemaVersion : durable.schemaVersion,
-    schemaHash: schemaOk ? response.schemaHash : durable.schemaHash,
-    // §3.5. The epoch a fenced writer authors in. Adopted only when the
-    // writer was actually fenced: an unfenced writer authors nothing, and
-    // taking an epoch it cannot push in would let it author against an
-    // authority it does not hold. `relayPush` refuses `authoredEpoch !==
-    // auth.epoch`.
-    writerEpoch: writerOk && response.writer !== null ? response.epoch : durable.writerEpoch,
-    // A client holding nothing from any incarnation adopts the relay's epoch.
-    // §5.16 makes an epoch a claim about where the client's material came
-    // from, and `atBootstrapCursor` is when it has none to claim. A real
-    // shadow's epoch is evidence and must never be overwritten by a handshake,
-    // and neither is an authored attempt's, which §2.4 has already fixed into
-    // the attempt. Sending the bootstrap placeholder instead would get
-    // `epoch_mismatch` on the first pull, force a snapshot, and let that
-    // snapshot's reclassification quarantine anything authored in the meantime.
-    shadowEpoch: atBootstrapCursor(durable) ? response.epoch : durable.shadowEpoch,
-    // §2.12 records the shadow epoch on the shadow itself as well as on
-    // `shadowEpoch`. The two must stay equal; updating only one of them
-    // would split one fact across disagreeing fields.
-    shadow: atBootstrapCursor(durable) ? { ...durable.shadow, epoch: response.epoch } : durable.shadow,
-    resyncRequired: needsSnapshot,
-  };
-
-  const serverEpoch: Epoch = response.epoch;
-
-  // §3.13 step 2: this handshake is the acquisition; the fence it returns is
-  // the one the scan's status reads must use. A writer that could not be
-  // fenced, whether retired or invalid in a new epoch (§3.7, §3.18),
-  // abandons the scan rather than leave the writer paused; §3.17 is the recovery.
-  //
-  // A handshake that did not acquire also abandons rather than adopting a
-  // fence it did not advance, because nothing can be concluded from a status
-  // read under a fence some other connection took. `handshakeNeedsFence` asks
-  // for one whenever a scan is pending, so this is defensive for a
-  // conforming client.
-  const scan = state.ephemeral.statusScan;
-  const nextScan: StatusScan | null =
-    scan === null
-      ? null
-      : writerOk && response.writer !== null && response.writer.fenceAcquired
-        ? { ...scan, fence: response.writer.writerFence }
-        : null;
-
-  // §5.1 a fresh session invalidates every carrier opened under the old one.
-  return {
-    state: {
-      durable: nextDurable,
-      ephemeral: {
-        ...state.ephemeral,
-        sessionId: response.sessionId,
-        carriers: {},
-        serverEpoch,
-        statusScan: nextScan,
-        // Relay-reported head: lets the loop ask whether there is anything to fetch.
-        knownRelayHead: response.relaySeq,
-      },
-    },
-    effects: [],
-    durableChanged: true,
   };
 }

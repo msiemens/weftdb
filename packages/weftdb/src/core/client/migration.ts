@@ -21,7 +21,7 @@ import {
   isSettled,
   overlayFromOps,
   rowKeyOf,
-} from "./core.ts";
+} from "./records.ts";
 import {
   bumpRevision,
   type ClientAuthoringConfig,

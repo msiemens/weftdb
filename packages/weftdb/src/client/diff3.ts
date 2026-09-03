@@ -8,7 +8,7 @@
  * value: there is no separate conflicted channel.
  */
 
-import type { MergeInput, MergeResolver } from "../core/client/retry.ts";
+import type { MergeInput, MergeResolver } from "../core/client/types.ts";
 
 export interface Diff3Result {
   readonly value: string;

@@ -11,7 +11,6 @@
 
 import type {
   AttemptNo,
-  CanonicalBytes,
   ExactFieldBase,
   FieldReadResult,
   Hlc,
@@ -23,7 +22,7 @@ import type {
 
 import { hlcEq, hlcLt } from "../protocol/index.ts";
 import { emitCorrectedHlc } from "./hlc.ts";
-import { currentAttempt, fieldKeyOf, firstPendingBySeq, isSettled, opMetaAt, rowKeyOf } from "./core.ts";
+import { currentAttempt, fieldKeyOf, firstPendingBySeq, isSettled, opMetaAt, rowKeyOf } from "./records.ts";
 import {
   bumpRevision,
   pendKey,
@@ -34,17 +33,6 @@ import {
   type PendingTransaction,
   type PersistedAttempt,
 } from "./types.ts";
-
-/** Merge bytes for a §4.9 rebase. Application-supplied; this core does not merge. */
-export interface MergeInput {
-  readonly local: CanonicalBytes;
-  /** §2.13 original local ancestor, when the op recorded one. */
-  readonly base: CanonicalBytes | null;
-  /** §4.9 current exact relay version from the receipt. */
-  readonly current: FieldReadResult;
-}
-
-export type MergeResolver = (input: MergeInput) => CanonicalBytes;
 
 /**
  * §3.19 abort reasons this core emits. Sent on the wire as
@@ -637,7 +625,7 @@ export function abortSlot(
 }
 
 /**
- * §3.17 steps 4–5. Inbox-bound records will not be transmitted, so their
+ * §3.17 steps 4-5. Inbox-bound records will not be transmitted, so their
  * client-only `PENDING` edges must not block abort of the open bound slot.
  */
 function dropPendingFromInboxBound(durable: ClientDurableState): ClientDurableState {
@@ -697,7 +685,7 @@ export function abortRewindSlot(
 }
 
 /**
- * §3.17 steps 4–5, one wake: drop inbox-bound `PENDING` edges, then abort
+ * §3.17 steps 4-5, one wake: drop inbox-bound `PENDING` edges, then abort
  * the open bound retryable if one remains.
  */
 export function prepareRewindAbort(

@@ -1,7 +1,5 @@
 /** Client protocol-core state and deterministic transition interface. */
 
-import type { MergeResolver } from "./retry.ts";
-import type { ClientSyncConfig } from "./sync.ts";
 import type {
   AttemptHash,
   AttemptNo,
@@ -16,6 +14,7 @@ import type {
   Epoch,
   FieldAddress,
   FieldName,
+  FieldReadResult,
   FieldRecord,
   Hlc,
   InstallationId,
@@ -850,6 +849,22 @@ export interface HeldIntentPressure {
   readonly atLimit: boolean;
 }
 
+export interface ClientSyncConfig {
+  /**
+   * Sync-timer wake interval. §5.2: re-opens the admission window only; the
+   * outstanding request may still arrive and execute.
+   */
+  readonly requestTimeoutMs: number;
+  /** Idle re-poll interval. §5.3: without a realtime hint the client pulls on its own. */
+  readonly pollIntervalMs: number;
+  /**
+   * §6.1/§6.3 future-clock allowance. Distinguishes a correctable stamp above
+   * `observed_hlc_floor` from a floor so far ahead of relay time that no valid
+   * correction exists. Must match the relay's.
+   */
+  readonly maxClockSkewMs: number;
+}
+
 export interface ClientProtocol {
   /**
    * Hydrates ephemeral state solely from durable state. Nothing it produces
@@ -901,6 +916,17 @@ export interface LocalMutationCommit {
 // =====================================================================
 // Authoring configuration
 // =====================================================================
+
+/** Merge bytes for a §4.9 rebase. Application-supplied; this core does not merge. */
+export interface MergeInput {
+  readonly local: CanonicalBytes;
+  /** §2.13 original local ancestor, when the op recorded one. */
+  readonly base: CanonicalBytes | null;
+  /** §4.9 current exact relay version from the receipt. */
+  readonly current: FieldReadResult;
+}
+
+export type MergeResolver = (input: MergeInput) => CanonicalBytes;
 
 /** Identity for a newly authored transaction. Minted outside the core. */
 export interface AuthoredIdentity {
