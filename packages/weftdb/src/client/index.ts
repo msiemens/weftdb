@@ -59,7 +59,7 @@ export type {
   TransactOptions,
   WeftDatabase,
 } from "./api.ts";
-export { DEFAULT_CLIENT_TRANSACTION_MS, MutationError } from "./api.ts";
+export { DEFAULT_CLIENT_TRANSACTION_MS, MutationError, sameSyncStatus } from "./api.ts";
 
 export type {
   DebugCarrier,

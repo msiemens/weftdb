@@ -101,7 +101,7 @@ export function createRelayHttpHandler(
       body = await request.json();
     } catch (error) {
       logger.warn("request_rejected", { reason: "invalid_json_body", detail: describeError(error) });
-      return jsonResponse({ error: "bad_request", detail: describeError(error) }, 400);
+      return jsonResponse({ error: "bad_request" }, 400);
     }
 
     let envelope: ValidatedClientEnvelope;
@@ -109,7 +109,7 @@ export function createRelayHttpHandler(
       envelope = decodeClientEnvelope(body);
     } catch (error) {
       logger.warn("request_rejected", { reason: "malformed_envelope", detail: describeError(error) });
-      return jsonResponse({ error: "malformed_envelope", detail: describeError(error) }, 400);
+      return jsonResponse({ error: "malformed_envelope" }, 400);
     }
 
     const clientId = randomUUID() as ClientId;

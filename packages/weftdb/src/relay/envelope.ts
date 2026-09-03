@@ -6,6 +6,7 @@
  */
 
 import { fromWireJson } from "../shared/codec/envelope-json.ts";
+import { hasKeySeparator } from "../core/shared/index.ts";
 import type {
   AttemptHash,
   AttemptNo,
@@ -50,6 +51,7 @@ function record(value: unknown, context: string): { readonly [key: string]: unkn
 
 function str(value: unknown, context: string): string {
   if (typeof value !== "string") fail(context, "not a string");
+  if (hasKeySeparator(value)) fail(context, "contains a NUL character");
   return value;
 }
 

@@ -66,6 +66,6 @@ export function stableStringify(value: WireValue): string {
   const object = value as { readonly [key: string]: WireValue };
   return `{${Object.keys(object)
     .sort()
-    .map((key) => `${JSON.stringify(key)}:${stableStringify(object[key] ?? null)}`)
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(object[key])}`)
     .join(",")}}`;
 }

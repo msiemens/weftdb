@@ -17,3 +17,15 @@ export const KEY_SEP = "\u0000";
 export function joinKey(...parts: readonly (string | number)[]): string {
   return parts.join(KEY_SEP);
 }
+
+/** True if `value` contains the separator `joinKey`'s injectivity depends on. */
+export function hasKeySeparator(value: string): boolean {
+  return value.includes(KEY_SEP);
+}
+
+/** Throws if `value` contains the separator `joinKey`'s injectivity depends on. */
+export function assertNoKeySeparator(value: string, context: string): void {
+  if (hasKeySeparator(value)) {
+    throw new Error(`${context} contains a NUL character: ${JSON.stringify(value)}`);
+  }
+}

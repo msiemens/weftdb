@@ -246,6 +246,45 @@ describe("createRelayHttpHandler malformed request content", () => {
     expect(body.error).toBe("malformed_envelope");
   });
 
+  it("never echoes the parse error's message in a 400 bad_request body", async () => {
+    const { logger, calls } = captureLogger();
+    const tokens = new Map([["dev-token", authContext("dev-user", ["example-scope"])]]);
+    const handler = createRelayHttpHandler(freshRuntime(tokens), { logger });
+
+    const response = await handler(
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: { authorization: "Bearer dev-token", "content-type": "application/json" },
+        body: "{not json at all secret-marker",
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(text).not.toContain("secret-marker");
+    expect(JSON.parse(text)).toEqual({ error: "bad_request" });
+    expect(calls.some((call) => call.fields?.["detail"] !== undefined)).toBe(true);
+  });
+
+  it("never echoes the decode error's message in a 400 malformed_envelope body", async () => {
+    const { logger, calls } = captureLogger();
+    const tokens = new Map([["dev-token", authContext("dev-user", ["example-scope"])]]);
+    const handler = createRelayHttpHandler(freshRuntime(tokens), { logger });
+
+    const response = await handler(
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: { authorization: "Bearer dev-token", "content-type": "application/json" },
+        body: JSON.stringify({ kind: "not_a_real_kind", requestId: "r1" }),
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(JSON.parse(text)).toEqual({ error: "malformed_envelope" });
+    expect(calls.some((call) => call.fields?.["detail"] !== undefined)).toBe(true);
+  });
+
   it("never echoes an internal exception's message in a 500 response body", async () => {
     const { logger } = captureLogger();
     const runtime = {

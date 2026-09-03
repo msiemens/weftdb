@@ -66,7 +66,12 @@ export function browserSqlite(options: BrowserSqliteOptions): Connector {
   const pool = new KeyedPool<WebSqliteExecutor>();
 
   return async (identity, schema, openOptions) => {
-    building ??= build();
+    building ??= build().catch((error: unknown) => {
+      // Evicts a rejected `build()` so the next open retries instead of
+      // inheriting a dead promise, the same principle `KeyedPool` applies.
+      building = null;
+      throw error;
+    });
     const openExecutor = await building;
     const key = options.name ?? weftDatabaseKey(identity.scopeId, identity.namespace);
 

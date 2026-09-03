@@ -594,6 +594,26 @@ export interface SyncStatus {
 }
 
 /**
+ * Field-by-field `SyncStatus` equality, iterating `Object.keys` so a field
+ * added to the interface is compared without anyone updating this function.
+ */
+export function sameSyncStatus(previous: SyncStatus, next: SyncStatus): boolean {
+  if (previous === next) return true;
+  for (const key of Object.keys(next) as (keyof SyncStatus)[]) {
+    if (key === "outstandingPhases") {
+      if (!sameOutstandingPhases(previous.outstandingPhases, next.outstandingPhases)) return false;
+      continue;
+    }
+    if (previous[key] !== next[key]) return false;
+  }
+  return true;
+}
+
+function sameOutstandingPhases(left: readonly CarrierKind[], right: readonly CarrierKind[]): boolean {
+  return left.length === right.length && left.every((phase, i) => phase === right[i]);
+}
+
+/**
  * Presentation summary derived from `SyncStatus`. No protocol decision
  * reads it. `attention` is first because its causes are durable, survive
  * restart, and a user cannot recover unaided: §5.7 resync, §6.3 blocked

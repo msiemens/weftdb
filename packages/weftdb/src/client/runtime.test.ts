@@ -28,6 +28,7 @@ import {
   type ClientSyncConfig,
   type ClientTransition,
   type LocalMutationCommit,
+  type LocalMutationOp,
 } from "../core/client/index.ts";
 import type {
   ClientEnvelope,
@@ -36,9 +37,11 @@ import type {
   RelaySeq,
   RequestId,
   Revision,
+  RowUid,
   SchemaGeneration,
   ScopeId,
   SessionId,
+  TableName,
   TimerId,
 } from "../core/protocol/index.ts";
 import { CLIENT_IDS, initialDurableState } from "../../../../tests/world/world.fixtures.ts";
@@ -466,6 +469,67 @@ describe("step serialization", () => {
 
     expect(h.core.seen.map((e) => e.kind)).toEqual(["restart", "wake_sync", "transport_offline"]);
     expect(h.core.maxDepth).toBe(1);
+  });
+});
+
+describe("client transaction commit vs. a concurrent ephemeral step", () => {
+  it("keeps an ephemeral-only update made while a commit is in flight", async () => {
+    const h = harness({
+      domain: {
+        transaction: { run: (fn) => Promise.resolve(fn({})) },
+        materialize: () => undefined,
+      },
+    });
+    await h.runtime.start();
+
+    h.core.script = (state, event) => {
+      if (event.kind === "local_mutation" && event.intent.identity !== undefined) {
+        return {
+          state: {
+            durable: { ...state.durable, revision: bump(state.durable.revision) },
+            ephemeral: state.ephemeral,
+          },
+          effects: [],
+          durableChanged: true,
+          mutationCommit: {
+            localTxnRecordId: event.intent.identity.localTxnRecordId,
+            logicalIntentId: event.intent.identity.logicalIntentId,
+            createdRowUids: [],
+            incarnation: null,
+          },
+        };
+      }
+      if (event.kind === "transport_offline") {
+        return {
+          state: { durable: state.durable, ephemeral: { ...state.ephemeral, online: false } },
+          effects: [],
+          durableChanged: false,
+        };
+      }
+      return { state, effects: [], durableChanged: false };
+    };
+
+    await h.runtime.beginClientTransaction();
+    const op: LocalMutationOp = {
+      kind: "delete",
+      target: { kind: "row", row: { table: "t" as TableName, rowUid: "row:existing" as RowUid } },
+    };
+    await h.runtime.applyClientTransaction(op);
+
+    let release = (): void => {};
+    h.store.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const commitPromise = h.runtime.commitClientTransaction();
+    const onlinePromise = h.runtime.setOnline(false);
+
+    h.store.gate = null;
+    release();
+    await Promise.all([commitPromise, onlinePromise]);
+
+    expect(h.runtime.state?.ephemeral.online).toBe(false);
+    expect(h.runtime.state?.durable.revision).toBe(bump(baseDurable().revision));
   });
 });
 

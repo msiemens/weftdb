@@ -188,6 +188,12 @@ export interface RelayLimits {
   readonly maxClockSkewMs: number;
   /** §6.6 tombstone retention before a generation becomes GC-eligible. */
   readonly tombstoneTtlMs: number;
+  /**
+   * §6.6 forward jump between two `nowMs` readings for one scope past which
+   * `gcClockStatus` pauses hard deletion instead of accepting the reading as
+   * the new safe time.
+   */
+  readonly maxRelayClockJumpMs: number;
 }
 
 export const DEFAULT_RELAY_LIMITS: RelayLimits = {
@@ -195,6 +201,7 @@ export const DEFAULT_RELAY_LIMITS: RelayLimits = {
   maxUnackedTerminalSlotsPerWriter: 64,
   maxClockSkewMs: 60_000,
   tombstoneTtlMs: 30 * 24 * 60 * 60 * 1000,
+  maxRelayClockJumpMs: 365 * 24 * 60 * 60 * 1000,
 };
 
 export interface RelayConfig {

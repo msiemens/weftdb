@@ -30,6 +30,7 @@ import type {
   RelayConfig,
   RelayEffect,
   RelayEvent,
+  RelayLimits,
   RelayProtocol,
   RelayState,
   RelayTransition,
@@ -70,8 +71,12 @@ function newScope(scopeId: ScopeId, epoch: Epoch, nowMs: number): ScopeState {
   };
 }
 
-function withRelayTime(scope: ScopeState, nowMs: number): ScopeState {
-  return nowMs > scope.safeRelayTimeMs ? { ...scope, safeRelayTimeMs: nowMs } : scope;
+function withRelayTime(scope: ScopeState, nowMs: number, limits: RelayLimits): ScopeState {
+  if (nowMs <= scope.safeRelayTimeMs) return scope;
+  if (nowMs - scope.safeRelayTimeMs > limits.maxRelayClockJumpMs) {
+    return scope.gcClockStatus === "paused_clock_anomaly" ? scope : { ...scope, gcClockStatus: "paused_clock_anomaly" };
+  }
+  return { ...scope, safeRelayTimeMs: nowMs, gcClockStatus: "ok" };
 }
 
 export function createRelayProtocol(config: RelayConfig): RelayProtocol {
@@ -87,7 +92,7 @@ export function createRelayProtocol(config: RelayConfig): RelayProtocol {
         case "gc": {
           const scope0 = state.scopes[scopeKey(event.scopeId)];
           if (scope0 === undefined) return unchanged(state);
-          const scope = withRelayTime(scope0, event.nowMs);
+          const scope = withRelayTime(scope0, event.nowMs, config.limits);
           // Preserve identity when the clock did not advance, so a tick that
           // purges nothing reports `changedRelayState: false`. Rebuilding
           // unconditionally makes `next !== state` on every tick and would
@@ -101,7 +106,11 @@ export function createRelayProtocol(config: RelayConfig): RelayProtocol {
         case "operator_schema_rollback": {
           const scope = state.scopes[scopeKey(event.scopeId)];
           if (scope === undefined) return unchanged(state);
-          const rolled = schemaRollback(withRelayTime(scope, event.nowMs), event.schemaVersion, event.schemaHash);
+          const rolled = schemaRollback(
+            withRelayTime(scope, event.nowMs, config.limits),
+            event.schemaVersion,
+            event.schemaHash,
+          );
           if (rolled === null) return unchanged(state);
           return {
             state: { ...state, scopes: { ...state.scopes, [scopeKey(event.scopeId)]: rolled } },
@@ -157,7 +166,7 @@ export function createRelayProtocol(config: RelayConfig): RelayProtocol {
               ? newScope(scopeId, config.mintEpoch(scopeId), event.nowMs)
               : undefined);
           if (scope0 === undefined) return unchanged(state);
-          const scope = withRelayTime(scope0, event.nowMs);
+          const scope = withRelayTime(scope0, event.nowMs, config.limits);
           // Identity preservation is only for a scope already in state; a
           // scope created just above is not in it yet, and `scope === scope0`
           // is true whenever the clock did not also advance.

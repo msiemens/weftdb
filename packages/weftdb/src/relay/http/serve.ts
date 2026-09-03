@@ -30,6 +30,7 @@ import { describeError, stderrLogger, type Logger } from "../log.ts";
 
 export function createRequestListener(
   handler: (request: Request) => Promise<Response>,
+  logger: Logger = stderrLogger,
 ): (request: IncomingMessage, response: ServerResponse) => void {
   return (incoming, outgoing) => {
     void (async () => {
@@ -39,13 +40,12 @@ export function createRequestListener(
         outgoing.end(Buffer.from(await response.arrayBuffer()));
       } catch (error) {
         const tooLarge = error instanceof BodyTooLarge;
+        logger.warn("request_rejected", {
+          reason: tooLarge ? "payload_too_large" : "bad_request",
+          detail: describeError(error),
+        });
         outgoing.writeHead(tooLarge ? 413 : 400, { "content-type": "application/json" });
-        outgoing.end(
-          JSON.stringify({
-            error: tooLarge ? "payload_too_large" : "bad_request",
-            detail: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        outgoing.end(JSON.stringify({ error: tooLarge ? "payload_too_large" : "bad_request" }));
       }
     })();
   };
@@ -210,7 +210,9 @@ export async function startRelay(options: ServeOptions): Promise<RunningRelay> {
 
   const gcTimer = startGcTimer(runtime, store, options.gcIntervalMs, logger);
 
-  const http = createServer(createRequestListener(withHealthCheck(createRelayHttpHandler(runtime, { logger }))));
+  const http = createServer(
+    createRequestListener(withHealthCheck(createRelayHttpHandler(runtime, { logger })), logger),
+  );
   http.on("upgrade", (request, socket, head) => {
     void sockets.upgrade(request, socket, head);
   });
@@ -295,9 +297,24 @@ function startGcTimer(
 type ConfigResult =
   { readonly ok: true; readonly options: ServeOptions } | { readonly ok: false; readonly errors: readonly string[] };
 
+function splitLimited(value: string, separator: string, limit: number): string[] {
+  const parts: string[] = [];
+  let rest = value;
+  while (parts.length < limit - 1) {
+    const at = rest.indexOf(separator);
+    if (at === -1) break;
+    parts.push(rest.slice(0, at));
+    rest = rest.slice(at + separator.length);
+  }
+  parts.push(rest);
+  return parts;
+}
+
 /**
  * Static-token format: `token:subject:scope1|scope2|...`. Pipes separate
- * scopes because commas already separate table entries.
+ * scopes because commas already separate table entries. The scope segment
+ * runs to the end of the entry, so it may itself contain a colon; only the
+ * first two colons are treated as field separators.
  */
 export function serveOptionsFromEnv(env: Readonly<Record<string, string | undefined>>): ConfigResult {
   const errors: string[] = [];
@@ -322,7 +339,7 @@ export function serveOptionsFromEnv(env: Readonly<Record<string, string | undefi
       .split(",")
       .map((value) => value.trim())
       .filter((value) => value.length > 0)) {
-      const [token, subject, scopeList] = entry.split(":");
+      const [token, subject, scopeList] = splitLimited(entry, ":", 3);
       if (!token || !subject) {
         errors.push(`WEFT_TOKENS entry is not token:subject:scope1|scope2: ${entry}`);
         continue;

@@ -23,7 +23,13 @@
 
 import { createContext, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
 
-import { hasConflictMarkers, type SchemaShape, type SyncStatus, type WeftDatabase } from "weftdb/client";
+import {
+  hasConflictMarkers,
+  sameSyncStatus,
+  type SchemaShape,
+  type SyncStatus,
+  type WeftDatabase,
+} from "weftdb/client";
 import { observedStore, type ExternalStore, type MaterializedRow } from "weftdb/client/query";
 
 /**
@@ -95,7 +101,6 @@ export function useWeftQueryContext(): WeftDatabase<SchemaShape>["query"] {
  *
  * `status()` returns a fresh object each call, so the store compares
  * field-by-field and reuses the previous object when nothing moved.
- * `outstandingPhases` is compared by content for the same reason.
  */
 export function useWeftStatus(): SyncStatus {
   const database = useWeftDatabase<SchemaShape>();
@@ -107,34 +112,11 @@ export function useWeftStatus(): SyncStatus {
           return () => subscription.unsubscribe();
         },
         () => database.status(),
-        sameStatus,
+        (previous, next) => !sameSyncStatus(previous, next),
       ),
     [database],
   );
   return useWeft(store);
-}
-
-function sameStatus(previous: SyncStatus, next: SyncStatus): boolean {
-  const phasesDiffer =
-    previous.outstandingPhases.length !== next.outstandingPhases.length ||
-    previous.outstandingPhases.some((phase, i) => phase !== next.outstandingPhases[i]);
-  return (
-    phasesDiffer ||
-    previous.started !== next.started ||
-    previous.online !== next.online ||
-    previous.sessionEstablished !== next.sessionEstablished ||
-    previous.pendingIntentCount !== next.pendingIntentCount ||
-    previous.awaitingVisibilityCount !== next.awaitingVisibilityCount ||
-    previous.resyncRequired !== next.resyncRequired ||
-    previous.blockedClock !== next.blockedClock ||
-    previous.writerPaused !== next.writerPaused ||
-    previous.quarantinedCount !== next.quarantinedCount ||
-    previous.cursor !== next.cursor ||
-    previous.epoch !== next.epoch ||
-    previous.schemaRefusal !== next.schemaRefusal ||
-    previous.schemaGeneration !== next.schemaGeneration ||
-    previous.writerId !== next.writerId
-  );
 }
 
 export interface ConflictRecord {

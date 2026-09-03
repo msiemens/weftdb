@@ -1,5 +1,6 @@
 /** Runtime structural conformance to the wire-protocol op shapes. */
 
+import { hasKeySeparator } from "../shared/keys.ts";
 import type { ExactFieldBase, Hlc } from "./types.ts";
 import type { MutationOp } from "./messages.ts";
 
@@ -21,11 +22,13 @@ export function isMutationOp(value: unknown): value is MutationOp {
   if (typeof value !== "object" || value === null) return false;
   const op = value as { readonly [key: string]: unknown };
   if (typeof op.table !== "string" || typeof op.rowUid !== "string") return false;
+  if (hasKeySeparator(op.table) || hasKeySeparator(op.rowUid)) return false;
   switch (op.kind) {
     case "create":
       return typeof op.creatorRowSeq === "number" && isHlc(op.hlc);
     case "set": {
       if (typeof op.field !== "string" || !(op.value instanceof Uint8Array) || !isHlc(op.hlc)) return false;
+      if (hasKeySeparator(op.field)) return false;
       if (op.mode === "lww") return true;
       if (op.mode === "exact_base") return isExactFieldBase(op.base);
       return false;

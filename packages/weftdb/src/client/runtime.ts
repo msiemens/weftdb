@@ -359,7 +359,6 @@ interface OpenClientTxn<DomainTx> {
   createCount: number;
   readonly undos: unknown[];
   tx: DomainTx | null;
-  committing: boolean;
   readonly command: {
     resolve: (cmd: "commit" | "rollback") => void;
     promise: Promise<"commit" | "rollback">;
@@ -416,6 +415,13 @@ export class ClientRuntime<DomainTx = unknown> {
    */
   private clientTxn: OpenClientTxn<DomainTx> | null = null;
   private durableCommitDepth = 0;
+  /**
+   * True from the start of `commitClientTransaction`'s commit-or-rollback
+   * sequence until `this.current` reflects its outcome, or, on rollback,
+   * until the session is torn down. `finishClientTxn` clears `clientTxn`
+   * one step before that assignment, so this covers the gap it leaves.
+   */
+  private clientTxnCommitInFlight = false;
   private writesWaiting = 0;
   private readonly writeWaiters: Array<() => void> = [];
 
@@ -548,7 +554,7 @@ export class ClientRuntime<DomainTx = unknown> {
     if (domain === undefined) {
       throw new Error("client transactions require a domain transaction");
     }
-    await this.waitWhile(() => this.clientTxn !== null || this.durableCommitDepth > 0);
+    await this.waitWhile(() => this.clientTxn !== null || this.durableCommitDepth > 0 || this.clientTxnCommitInFlight);
     if (!this.running) throw new RuntimeStoppedError(undefined, this.faultReason);
 
     const unique = crypto.randomUUID();
@@ -573,7 +579,6 @@ export class ClientRuntime<DomainTx = unknown> {
       createCount: 0,
       undos: [],
       tx: null,
-      committing: false,
       command: { resolve: settle, promise: command },
       ready,
       finished: Promise.resolve(),
@@ -649,60 +654,65 @@ export class ClientRuntime<DomainTx = unknown> {
       return { empty: true };
     }
 
-    session.committing = true;
-    const state = this.requireState();
-    const intent: LocalMutationIntent = { ops: session.ops, identity: session.identity };
-    const event: ClientEvent = { kind: "local_mutation", intent, nowMs: this.deps.nowMs() };
-    const transition = this.deps.core.step(state, event);
-    if (transition.heldIntentRefusal !== undefined) {
-      // §2.12. The whole transaction is refused, so the preview writes it
-      // made on the write connection go with it.
-      await this.finishClientTxn(session, "rollback");
-      throw heldIntentLimitError(transition.heldIntentRefusal);
-    }
-    const commit = transition.mutationCommit ?? null;
-    if (commit === null) {
-      await this.finishClientTxn(session, "rollback");
-      throw new Error("the core produced no commit");
-    }
-
-    const createCount = session.ops.filter((op) => op.kind === "create").length;
-    // §2.12 / §3.17: migration-held creates have no physical UID yet. Preview
-    // wrote tentative UIDs; revert them and skip observer notify. Genesis /
-    // clock-repair holds still materialize (the writer is stable).
-    const materialized = !(
-      commit.incarnation === null &&
-      createCount > 0 &&
-      commit.createdRowUids.length < createCount
-    );
-
-    const domain = this.deps.domain;
-    const tx = session.tx;
-    if (transition.durableChanged && domain !== undefined && tx !== null) {
-      if (!materialized) {
-        await domain.clientTxn?.revert(tx, session.undos);
-      }
-      this.durableCommitDepth += 1;
-      try {
-        await this.deps.store.commit(state.durable.revision, transition.state.durable);
-        if (materialized) await domain.materialize(tx, state.durable, transition.state.durable);
-      } catch (error) {
+    this.clientTxnCommitInFlight = true;
+    try {
+      const state = this.requireState();
+      const intent: LocalMutationIntent = { ops: session.ops, identity: session.identity };
+      const event: ClientEvent = { kind: "local_mutation", intent, nowMs: this.deps.nowMs() };
+      const transition = this.deps.core.step(state, event);
+      if (transition.heldIntentRefusal !== undefined) {
+        // §2.12. The whole transaction is refused, so the preview writes it
+        // made on the write connection go with it.
         await this.finishClientTxn(session, "rollback");
-        throw error;
-      } finally {
-        this.durableCommitDepth -= 1;
+        throw heldIntentLimitError(transition.heldIntentRefusal);
       }
-    }
+      const commit = transition.mutationCommit ?? null;
+      if (commit === null) {
+        await this.finishClientTxn(session, "rollback");
+        throw new Error("the core produced no commit");
+      }
 
-    await this.finishClientTxn(session, "commit");
-    this.current = transition.state;
-    const effects = materialized
-      ? transition.effects
-      : transition.effects.filter((effect) => effect.kind !== "notify_local_observers");
-    await this.execute(effects, state.durable, transition.state.durable, event);
-    this.syncDeadlines();
-    this.notifyStatus();
-    return { empty: false, commit, materialized, createCount };
+      const createCount = session.ops.filter((op) => op.kind === "create").length;
+      // §2.12 / §3.17: migration-held creates have no physical UID yet. Preview
+      // wrote tentative UIDs; revert them and skip observer notify. Genesis /
+      // clock-repair holds still materialize (the writer is stable).
+      const materialized = !(
+        commit.incarnation === null &&
+        createCount > 0 &&
+        commit.createdRowUids.length < createCount
+      );
+
+      const domain = this.deps.domain;
+      const tx = session.tx;
+      if (transition.durableChanged && domain !== undefined && tx !== null) {
+        if (!materialized) {
+          await domain.clientTxn?.revert(tx, session.undos);
+        }
+        this.durableCommitDepth += 1;
+        try {
+          await this.deps.store.commit(state.durable.revision, transition.state.durable);
+          if (materialized) await domain.materialize(tx, state.durable, transition.state.durable);
+        } catch (error) {
+          await this.finishClientTxn(session, "rollback");
+          throw error;
+        } finally {
+          this.durableCommitDepth -= 1;
+        }
+      }
+
+      await this.finishClientTxn(session, "commit");
+      this.current = transition.state;
+      const effects = materialized
+        ? transition.effects
+        : transition.effects.filter((effect) => effect.kind !== "notify_local_observers");
+      await this.execute(effects, state.durable, transition.state.durable, event);
+      this.syncDeadlines();
+      this.notifyStatus();
+      return { empty: false, commit, materialized, createCount };
+    } finally {
+      this.clientTxnCommitInFlight = false;
+      this.wakeWriteWaiters();
+    }
   }
 
   async rollbackClientTransaction(): Promise<void> {
@@ -910,18 +920,27 @@ export class ClientRuntime<DomainTx = unknown> {
       const event = entry.makeEvent(this.deps.nowMs());
       const transition: ClientTransition = this.deps.core.step(state, event);
 
-      if (transition.durableChanged && this.clientTxn !== null) {
+      if (transition.durableChanged && (this.clientTxn !== null || this.clientTxnCommitInFlight)) {
         // Write exclusion: the open SQL txn holds the store. Wait, then
         // reload and re-step so §5.9 revalidation sees committed state.
         this.writesWaiting += 1;
         this.notifyStatus();
         try {
-          await this.waitWhile(() => this.clientTxn !== null);
+          await this.waitWhile(() => this.clientTxn !== null || this.clientTxnCommitInFlight);
         } finally {
           this.writesWaiting -= 1;
           this.notifyStatus();
         }
         state = { durable: await this.deps.store.load(), ephemeral: this.requireState().ephemeral };
+        continue;
+      }
+
+      if (!transition.durableChanged && this.clientTxnCommitInFlight) {
+        // An in-flight `commitClientTransaction` still has to assign
+        // `this.current` itself; wait so this ephemeral-only step lands on
+        // top of that assignment instead of being overwritten by it.
+        await this.waitWhile(() => this.clientTxnCommitInFlight);
+        state = this.requireState();
         continue;
       }
 

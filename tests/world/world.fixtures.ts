@@ -86,6 +86,8 @@ export interface WorldConfig {
   readonly maxClockSkewMs: number;
   /** §6.6 tombstone retention before a generation becomes GC-eligible. */
   readonly tombstoneTtlMs: number;
+  /** §6.6 forward jump past which `withRelayTime` pauses GC instead of advancing. */
+  readonly maxRelayClockJumpMs: number;
 }
 
 export const DEFAULT_WORLD_CONFIG: WorldConfig = {
@@ -95,6 +97,10 @@ export const DEFAULT_WORLD_CONFIG: WorldConfig = {
   heldIntentLimitBytes: 1_600,
   maxClockSkewMs: 5_000,
   tombstoneTtlMs: 20_000,
+  // No generated command advances the relay's clock anywhere near this in
+  // one step (`advance_time`'s largest single step is ~15.75s), so no
+  // existing trace trips it.
+  maxRelayClockJumpMs: 1_000_000,
 };
 
 /**
@@ -112,6 +118,7 @@ export function relayConfigFrom(config: WorldConfig): RelayConfig {
       maxUnackedTerminalSlotsPerWriter: config.maxUnackedTerminalSlotsPerWriter,
       maxClockSkewMs: config.maxClockSkewMs,
       tombstoneTtlMs: config.tombstoneTtlMs,
+      maxRelayClockJumpMs: config.maxRelayClockJumpMs,
     },
     digest: valueDigest,
     parseRowUid,

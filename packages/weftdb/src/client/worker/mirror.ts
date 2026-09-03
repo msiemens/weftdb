@@ -12,7 +12,14 @@ import type {
   QuarantineDecision,
 } from "../../core/client/index.ts";
 import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
-import type { ChangeSet, IntentHandle, IntentStatus, QuarantineEntry, SyncStatus } from "../api.ts";
+import {
+  sameSyncStatus,
+  type ChangeSet,
+  type IntentHandle,
+  type IntentStatus,
+  type QuarantineEntry,
+  type SyncStatus,
+} from "../api.ts";
 import { WeftOpenError, type DatabaseHost } from "../database.ts";
 import type { WeftDebug, DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import { SubscriptionEngine, type LocalRow, type ReactiveSqlQuery, type RowSelect } from "../query/index.ts";
@@ -341,7 +348,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
 
   /** Updates cached `status()`; notifies only on an actual change. */
   #applyStatus(status: SyncStatus): void {
-    if (this.#status !== undefined && sameStatus(this.#status, status)) return;
+    if (this.#status !== undefined && sameSyncStatus(this.#status, status)) return;
     this.#status = status;
     for (const listener of [...this.#statusListeners]) listener();
   }
@@ -400,29 +407,4 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
 
 function defaultOnError(error: Error): void {
   console.error("weftdb: the storage worker reported a failure with no caller to tell", error);
-}
-
-function sameStatus(left: SyncStatus, right: SyncStatus): boolean {
-  return (
-    left.started === right.started &&
-    left.online === right.online &&
-    left.sessionEstablished === right.sessionEstablished &&
-    left.pendingIntentCount === right.pendingIntentCount &&
-    left.awaitingVisibilityCount === right.awaitingVisibilityCount &&
-    left.resyncRequired === right.resyncRequired &&
-    left.blockedClock === right.blockedClock &&
-    left.writerPaused === right.writerPaused &&
-    left.clientTransactionOpen === right.clientTransactionOpen &&
-    left.writesWaitingOnClientTransaction === right.writesWaitingOnClientTransaction &&
-    left.quarantinedCount === right.quarantinedCount &&
-    left.cursor === right.cursor &&
-    left.epoch === right.epoch &&
-    left.schemaGeneration === right.schemaGeneration &&
-    left.writerId === right.writerId &&
-    sameStrings(left.outstandingPhases, right.outstandingPhases)
-  );
-}
-
-function sameStrings(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
 }

@@ -9,6 +9,7 @@
  */
 
 import type { ClientDurableState } from "../core/client/index.ts";
+import { assertNoKeySeparator } from "../core/shared/keys.ts";
 import type {
   ClientId,
   CreatorRowSeq,
@@ -44,6 +45,10 @@ export interface BootstrapIdentity {
 
 export function initialDurableState(schema: SchemaDescriptor, identity: BootstrapIdentity): ClientDurableState {
   const mint = () => globalThis.crypto.randomUUID();
+  assertNoKeySeparator(identity.scopeId, "identity.scopeId");
+  if (identity.writerId !== undefined) assertNoKeySeparator(identity.writerId, "identity.writerId");
+  if (identity.installationId !== undefined) assertNoKeySeparator(identity.installationId, "identity.installationId");
+  if (identity.clientId !== undefined) assertNoKeySeparator(identity.clientId, "identity.clientId");
   return {
     revision: 0 as Revision,
     clientId: identity.clientId ?? (mint() as ClientId),
