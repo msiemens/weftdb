@@ -345,6 +345,8 @@ test("export -> rehydrate round-trips a scope built through the normal relay pat
     receipts: {},
     fields: {},
     rows: {},
+    fieldsByScope: {},
+    rowsByScope: {},
   };
 
   const handshakeReq: HandshakeRequest = {

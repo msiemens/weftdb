@@ -122,6 +122,8 @@ function twoScopeState(nowMs: number): RelayState {
     receipts: {},
     fields: {},
     rows: {},
+    fieldsByScope: {},
+    rowsByScope: {},
   };
 }
 

@@ -325,6 +325,8 @@ export function initialRelayState(nowMs: number): RelayState {
     receipts: {},
     fields: {},
     rows: {},
+    fieldsByScope: {},
+    rowsByScope: {},
   };
 }
 

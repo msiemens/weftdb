@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 import { openSqliteExecutor, type SqliteExecutor } from "../storage/node-sqlite.ts";
 import { installRelaySchema, loadRelayState, SqliteRelayStore } from "./sqlite.ts";
-import { fieldKey, rowKey, scopeKey, writerKey, receiptKey } from "../../core/relay/index.ts";
+import { deriveScopeIndex, fieldKey, rowKey, scopeKey, writerKey, receiptKey } from "../../core/relay/index.ts";
 import type { RelayState, ScopeState, WriterState } from "../../core/relay/index.ts";
 import type {
   AttemptHash,
@@ -115,12 +115,16 @@ function receipt(): AttemptReceipt {
 }
 
 function fullState(): RelayState {
+  const fields = { [fieldKey(SCOPE, fieldRecord())]: fieldRecord() };
+  const rows = { [rowKey(SCOPE, rowRecord())]: rowRecord() };
   return {
     scopes: { [scopeKey(SCOPE)]: scopeState() },
     writers: { [writerKey(SCOPE, WRITER)]: writerState() },
     receipts: { [receiptKey(SCOPE, WRITER, 1 as DeviceTxnSeq, 0 as AttemptNo)]: receipt() },
-    fields: { [fieldKey(SCOPE, fieldRecord())]: fieldRecord() },
-    rows: { [rowKey(SCOPE, rowRecord())]: rowRecord() },
+    fields,
+    rows,
+    fieldsByScope: deriveScopeIndex(fields),
+    rowsByScope: deriveScopeIndex(rows),
   };
 }
 
@@ -144,7 +148,15 @@ describe("SqliteRelayStore", () => {
   it("loadRelayState on a freshly installed schema is empty", () => {
     const executor = open(tempDbPath());
     installRelaySchema(executor);
-    expect(loadRelayState(executor)).toEqual({ scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {} });
+    expect(loadRelayState(executor)).toEqual({
+      scopes: {},
+      writers: {},
+      receipts: {},
+      fields: {},
+      rows: {},
+      fieldsByScope: {},
+      rowsByScope: {},
+    });
     executor.close();
   });
 

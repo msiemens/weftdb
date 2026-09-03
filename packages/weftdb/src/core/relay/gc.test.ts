@@ -16,7 +16,7 @@ import type {
 } from "../protocol/index.ts";
 import type { RowRecord } from "../protocol/index.ts";
 import { createRelayProtocol } from "./core.ts";
-import { rowKey } from "./keys.ts";
+import { deriveScopeIndex, rowKey } from "./keys.ts";
 import { DEFAULT_RELAY_LIMITS, type RelayConfig, type RelayLimits, type RelayState, type ScopeState } from "./types.ts";
 
 const SCOPE = "scope-a" as ScopeId;
@@ -63,12 +63,15 @@ function stateWithTombstone(scope: ScopeState, tombstonedAtRelayMs: number): Rel
       tombstonedAtRelayMs,
     },
   };
+  const rows = { [rowKey(SCOPE, row)]: row };
   return {
     scopes: { [scope.scopeId]: scope },
     writers: {},
     receipts: {},
     fields: {},
-    rows: { [rowKey(SCOPE, row)]: row },
+    rows,
+    fieldsByScope: {},
+    rowsByScope: deriveScopeIndex(rows),
   };
 }
 

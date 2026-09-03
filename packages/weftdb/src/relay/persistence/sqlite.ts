@@ -15,7 +15,7 @@ import { generateRelayDdl } from "./ddl.ts";
 import { splitSql } from "../../shared/sql/ddl.ts";
 import { fromWireJson, toWireJson } from "../../shared/codec/envelope-json.ts";
 import { decodeHlc, encodeHlc } from "../../shared/codec/hlc.ts";
-import { fieldKey, receiptKey, rowKey, scopeKey, writerKey } from "../../core/relay/index.ts";
+import { deriveScopeIndex, fieldKey, receiptKey, rowKey, scopeKey, writerKey } from "../../core/relay/index.ts";
 import type { LinearizableStore } from "./index.ts";
 import type {
   AttemptHash,
@@ -267,7 +267,15 @@ export function loadRelayState(executor: SqlExecutor): RelayState {
     rows[rowKey(row.scopeId, row)] = row;
   }
 
-  return { scopes, writers, receipts, fields, rows };
+  return {
+    scopes,
+    writers,
+    receipts,
+    fields,
+    rows,
+    fieldsByScope: deriveScopeIndex(fields),
+    rowsByScope: deriveScopeIndex(rows),
+  };
 }
 
 /** By-reference dirty check, plus removed values so they can be deleted. */

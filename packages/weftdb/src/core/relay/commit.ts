@@ -12,7 +12,7 @@ import type {
 } from "../protocol/index.ts";
 
 import { registerChanged, type StagedState } from "./attempt.ts";
-import { receiptKey, receiptPrefix, scopeKey, writerKey } from "./keys.ts";
+import { indexAdd, receiptKey, receiptPrefix, scopeKey, writerKey } from "./keys.ts";
 import { asDeviceTxnSeq, asRelaySeq } from "./sequences.ts";
 import type { OpenSlotBinding, RelayState, ScopeState, WriterState } from "./types.ts";
 
@@ -119,6 +119,10 @@ export function commitAttempt(
     // §4.16: discard staged fields/rows on failure.
     fields: st.failure === null ? st.fields : state.fields,
     rows: st.failure === null ? st.rows : state.rows,
+    fieldsByScope:
+      st.failure === null ? indexAdd(state.fieldsByScope, scope.scopeId, st.touchedFieldKeys) : state.fieldsByScope,
+    rowsByScope:
+      st.failure === null ? indexAdd(state.rowsByScope, scope.scopeId, st.touchedRowKeys) : state.rowsByScope,
     writers: { ...state.writers, [wk]: nextWriter },
     receipts: { ...state.receipts, [rk]: receipt },
   };

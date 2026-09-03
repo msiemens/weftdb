@@ -40,7 +40,14 @@ import {
   TODOS,
   type TempDirectory,
 } from "../bench/fixtures.ts";
-import { fieldKey, receiptKey, rowKey, scopeKey, writerKey } from "../packages/weftdb/src/core/relay/index.ts";
+import {
+  deriveScopeIndex,
+  fieldKey,
+  receiptKey,
+  rowKey,
+  scopeKey,
+  writerKey,
+} from "../packages/weftdb/src/core/relay/index.ts";
 import type { OpenSlotBinding, RelayState, ScopeState, WriterState } from "../packages/weftdb/src/core/relay/index.ts";
 import type {
   AttemptHash,
@@ -286,7 +293,7 @@ function rebuildState(state: RelayState): RelayState {
   for (const [key, row] of Object.entries(state.rows)) {
     rows[key] = { ...row, liveness: { ...row.liveness, hlc: { ...row.liveness.hlc } } };
   }
-  return { scopes, writers, receipts, fields, rows };
+  return { scopes, writers, receipts, fields, rows, fieldsByScope: {}, rowsByScope: {} };
 }
 
 function withScope(state: RelayState, key: string, scope: ScopeState): RelayState {
@@ -481,6 +488,8 @@ function operationFor(rng: () => number, counters: Counters): Operation {
           receipts: without(state.receipts, belongs(state.receipts)),
           fields: without(state.fields, belongs(state.fields)),
           rows: without(state.rows, belongs(state.rows)),
+          fieldsByScope: {},
+          rowsByScope: {},
         };
       },
     };
@@ -878,10 +887,15 @@ function generate(steps: number, rng: () => number): readonly Step[] {
   return out;
 }
 
+function withDerivedIndex(state: RelayState): RelayState {
+  return { ...state, fieldsByScope: deriveScopeIndex(state.fields), rowsByScope: deriveScopeIndex(state.rows) };
+}
+
 function runStep(step: Step, state: RelayState, tally: Map<string, number> | null): RelayState {
   let current = state;
   for (const operation of step.operations) {
-    const next = operation.apply(current);
+    const applied = operation.apply(current);
+    const next = applied === current ? applied : withDerivedIndex(applied);
     if (tally !== null && next !== current) tally.set(operation.name, (tally.get(operation.name) ?? 0) + 1);
     current = next;
   }
@@ -932,6 +946,8 @@ it("agrees with the in-memory store across a randomised transition sequence, hot
       receipts: {},
       fields: {},
       rows: {},
+      fieldsByScope: {},
+      rowsByScope: {},
     });
 
     await sqliteStore.writeSerialized(() => ({ nextState: base, result: undefined }));
@@ -1011,6 +1027,8 @@ function raceState(counter: number): RelayState {
     receipts: {},
     fields: {},
     rows: {},
+    fieldsByScope: {},
+    rowsByScope: {},
   };
 }
 
@@ -1170,6 +1188,8 @@ function crowdedState(counter: number): RelayState {
     receipts: { [receiptKey(RACE_SCOPE, RACE_WRITER, 1 as DeviceTxnSeq, 0 as AttemptNo)]: receipt },
     fields,
     rows,
+    fieldsByScope: deriveScopeIndex(fields),
+    rowsByScope: deriveScopeIndex(rows),
   };
 }
 

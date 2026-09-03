@@ -1,7 +1,7 @@
 import type { TombstoneSeq } from "../protocol/index.ts";
 import { without } from "../shared/index.ts";
 
-import { entriesInScope, rowKey, scopeKey } from "./keys.ts";
+import { entriesInScope, indexRemove, rowKey, scopeKey } from "./keys.ts";
 import { asRelaySeq, asTombstoneSeq } from "./sequences.ts";
 import type { RelayState, ScopeState } from "./types.ts";
 
@@ -10,7 +10,7 @@ import type { RelayState, ScopeState } from "./types.ts";
 /** Greatest eligible current tombstone generation, or null if none. */
 export function gcCutoff(state: RelayState, scope: ScopeState, ttlMs: number): TombstoneSeq | null {
   let cutoff: number | null = null;
-  for (const [, row] of entriesInScope(state.rows, scope.scopeId)) {
+  for (const [, row] of entriesInScope(state.rows, state.rowsByScope, scope.scopeId)) {
     if (row.liveness.state !== "deleted") continue;
     if (row.liveness.tombstonedAtRelayMs + ttlMs > scope.safeRelayTimeMs) continue;
     if (cutoff === null || row.liveness.tombstoneSeq > cutoff) cutoff = row.liveness.tombstoneSeq;
@@ -24,7 +24,7 @@ export function gcDoomed(state: RelayState, scope: ScopeState, ttlMs: number): R
   // rather than making tombstones prematurely eligible.
   if (scope.gcClockStatus !== "ok" || cutoff === null) return new Set();
   return new Set(
-    entriesInScope(state.rows, scope.scopeId)
+    entriesInScope(state.rows, state.rowsByScope, scope.scopeId)
       .filter(([, r]) => r.liveness.state === "deleted" && r.liveness.tombstoneSeq <= cutoff)
       .map(([k]) => k),
   );
@@ -49,7 +49,7 @@ export function relayGc(state: RelayState, scope: ScopeState, ttlMs: number): Re
 
   // Purge current tombstones with tombstone_seq <= cutoff, and their fields.
   const doomedFields = new Set(
-    entriesInScope(state.fields, scope.scopeId)
+    entriesInScope(state.fields, state.fieldsByScope, scope.scopeId)
       .filter(([, f]) => doomedRows.has(rowKey(scope.scopeId, f)))
       .map(([k]) => k),
   );
@@ -67,5 +67,7 @@ export function relayGc(state: RelayState, scope: ScopeState, ttlMs: number): Re
     },
     rows: without(state.rows, doomedRows),
     fields: without(state.fields, doomedFields),
+    rowsByScope: indexRemove(state.rowsByScope, scope.scopeId, doomedRows),
+    fieldsByScope: indexRemove(state.fieldsByScope, scope.scopeId, doomedFields),
   };
 }

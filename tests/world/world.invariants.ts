@@ -30,6 +30,7 @@ import type {
   OverlayRowValue,
   PendingTransaction,
 } from "../../packages/weftdb/src/core/client/index.ts";
+import { deriveScopeIndex } from "../../packages/weftdb/src/core/relay/index.ts";
 import type { RelayState, ScopeState, WriterState } from "../../packages/weftdb/src/core/relay/index.ts";
 import {
   compareHlc,
@@ -1883,6 +1884,34 @@ function writersOtherThan(durable: ClientDurableState, exceptHeldKey: string): O
 // Harness hygiene: not §8, but a violation here means the model itself lied
 // ===========================================================================
 
+function setEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const key of a) if (!b.has(key)) return false;
+  return true;
+}
+
+const world_relay_scope_index_consistent = inv("world_relay_scope_index_consistent", (w, name) => {
+  const wantFields = deriveScopeIndex(w.relay.fields);
+  const wantRows = deriveScopeIndex(w.relay.rows);
+  const scopeIds = new Set([
+    ...Object.keys(wantFields),
+    ...Object.keys(wantRows),
+    ...Object.keys(w.relay.fieldsByScope),
+    ...Object.keys(w.relay.rowsByScope),
+  ]);
+  for (const scopeId of scopeIds) {
+    const gotFields = w.relay.fieldsByScope[scopeId] ?? new Set<string>();
+    if (!setEqual(wantFields[scopeId] ?? new Set<string>(), gotFields)) {
+      return fail(name, `fieldsByScope[${scopeId}] disagrees with fields`);
+    }
+    const gotRows = w.relay.rowsByScope[scopeId] ?? new Set<string>();
+    if (!setEqual(wantRows[scopeId] ?? new Set<string>(), gotRows)) {
+      return fail(name, `rowsByScope[${scopeId}] disagrees with rows`);
+    }
+  }
+  return ok();
+});
+
 const world_network_wellformed = inv("world_network_wellformed", (w, name) => {
   const seen = new Set<string>();
   for (const m of w.network) {
@@ -1948,6 +1977,7 @@ export function relayInvariants(config: WorldConfig): readonly WorldInvariant[] 
     inv_schema_selection_is_registered,
     inv_schema_registry_wellformed,
     inv_pinned_selection_stable,
+    world_relay_scope_index_consistent,
     world_network_wellformed,
     world_timers_wellformed,
   ];
@@ -1989,6 +2019,7 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     inv_tombstone_generation_shape,
     inv_tombstone_age_relay_sourced,
     inv_row_uid_below_watermark,
+    world_relay_scope_index_consistent,
     // writer slots and receipts
     makeReceiptBound(config),
     makeRetryBudget(config),

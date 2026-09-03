@@ -34,10 +34,10 @@ export function relayPull(state: RelayState, scope: ScopeState, req: PullRequest
   // §5.4 incremental eligibility: everything the cursor has not seen, and
   // nothing else. A record at or below the cursor is already held by the
   // complete shadow; there is no point read.
-  const fieldChanges = entriesInScope(state.fields, scope.scopeId)
+  const fieldChanges = entriesInScope(state.fields, state.fieldsByScope, scope.scopeId)
     .map(([, v]) => v)
     .filter((r) => r.relaySeq > req.fromSeq);
-  const rowChanges = entriesInScope(state.rows, scope.scopeId)
+  const rowChanges = entriesInScope(state.rows, state.rowsByScope, scope.scopeId)
     .map(([, v]) => v)
     .filter((r) => r.relaySeq > req.fromSeq);
 

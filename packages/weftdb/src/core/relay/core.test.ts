@@ -53,7 +53,7 @@ function scopeState(): ScopeState {
 }
 
 function emptyState(): RelayState {
-  return { scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {} };
+  return { scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {}, fieldsByScope: {}, rowsByScope: {} };
 }
 
 const hlc: Hlc = { wallMs: 0, logicalCounter: 0, writerId: WRITER };

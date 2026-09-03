@@ -47,6 +47,8 @@ type StagedFailure = RejectedOutcome | AbortedOutcome | MergeRequiredOutcome | C
 export interface StagedState {
   readonly fields: StringKeyed<FieldRecord>;
   readonly rows: StringKeyed<RowRecord>;
+  readonly touchedFieldKeys: ReadonlySet<string>;
+  readonly touchedRowKeys: ReadonlySet<string>;
   readonly maxCreatedRowSeq: CreatorRowSeq;
   readonly failure: StagedFailure | null;
   readonly dispositions: readonly OpDisposition[];
@@ -56,10 +58,16 @@ function initStagedState(state: RelayState, maxCreatedRowSeq: CreatorRowSeq): St
   return {
     fields: state.fields,
     rows: state.rows,
+    touchedFieldKeys: new Set(),
+    touchedRowKeys: new Set(),
     maxCreatedRowSeq,
     failure: null,
     dispositions: [],
   };
+}
+
+function withTouched(keys: ReadonlySet<string>, key: string): ReadonlySet<string> {
+  return new Set(keys).add(key);
 }
 
 export const registerChanged = (st: StagedState): boolean => st.dispositions.some((d) => d.kind === "applied");
@@ -107,6 +115,7 @@ function applyLivenessTransition(
     return {
       ...st,
       rows: { ...st.rows, [rk]: { ...row, liveness: nextLiveness(row), relaySeq } },
+      touchedRowKeys: withTouched(st.touchedRowKeys, rk),
       dispositions: disposed(st, { kind: "applied", opIndex }),
     };
   }
@@ -166,6 +175,7 @@ export function applyOp(
       return {
         ...st,
         rows: { ...st.rows, [rk]: created },
+        touchedRowKeys: withTouched(st.touchedRowKeys, rk),
         maxCreatedRowSeq: op.creatorRowSeq,
         dispositions: disposed(st, { kind: "applied", opIndex }),
       };
@@ -202,6 +212,7 @@ export function applyOp(
             relaySeq: ctx.relaySeq,
           },
         },
+        touchedFieldKeys: withTouched(st.touchedFieldKeys, fk),
         dispositions: disposed(st, { kind: "applied", opIndex }),
       });
       // §4.9: the receipt includes the current exact field state the client rebases from.

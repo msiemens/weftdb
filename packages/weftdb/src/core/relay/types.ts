@@ -117,6 +117,8 @@ export interface RelayState {
   readonly receipts: StringKeyed<AttemptReceipt>;
   readonly fields: StringKeyed<FieldRecord>;
   readonly rows: StringKeyed<RowRecord>;
+  readonly fieldsByScope: StringKeyed<ReadonlySet<string>>;
+  readonly rowsByScope: StringKeyed<ReadonlySet<string>>;
 }
 
 export type RelayEvent =
