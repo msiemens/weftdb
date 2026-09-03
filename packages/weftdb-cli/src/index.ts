@@ -343,7 +343,7 @@ export async function exportSnapshotNdjson(databasePath: string, scopeId: string
   const [{ openSqliteExecutor }, { loadRelayState }, { relaySnapshot }] = await Promise.all([
     import("weftdb/relay/storage/node-sqlite"),
     import("weftdb/relay/persistence/sqlite"),
-    import("weftdb/core/relay/core"),
+    import("weftdb/core/relay"),
   ]);
   const raw = openSqliteExecutor(databasePath);
   try {

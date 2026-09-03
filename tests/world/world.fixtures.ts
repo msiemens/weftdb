@@ -174,7 +174,7 @@ export function canonical(text: string): CanonicalBytes {
   return ENCODER.encode(text);
 }
 
-// Re-exported rather than reimplemented: `core/relay/core.ts` compares
+// Re-exported rather than reimplemented: `core/relay/attempt.ts` compares
 // HLC-reuse candidates with this (§4.6); a second copy here could drift.
 export { bytesEqual } from "../../packages/weftdb/src/core/shared/index.ts";
 

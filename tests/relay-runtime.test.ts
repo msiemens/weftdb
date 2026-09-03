@@ -34,7 +34,7 @@ import {
   type RelayState,
 } from "weftdb/relay";
 import { authContext, staticTokenAuthenticator } from "weftdb/relay/http/handler";
-import { receiptKey, writerKey } from "weftdb/core/relay/core";
+import { receiptKey, writerKey } from "weftdb/core/relay";
 import { installRelaySchema, SqliteRelayStore } from "weftdb/relay/persistence/sqlite";
 import { openSqliteExecutor } from "weftdb/relay/storage/node-sqlite";
 import type {

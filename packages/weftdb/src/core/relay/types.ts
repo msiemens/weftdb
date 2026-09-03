@@ -4,16 +4,20 @@ import type {
   AttemptHash,
   AttemptNo,
   AttemptReceipt,
+  CanonicalBytes,
   ClientEnvelope,
   ClientId,
   CreatorRowSeq,
   DeviceTxnSeq,
+  Digest,
   Epoch,
   FieldRecord,
   InstallationId,
   RelayEnvelope,
   RelaySeq,
   RowRecord,
+  RowUid,
+  RowUidParts,
   SchemaGeneration,
   SchemaHash,
   SchemaVersion,
@@ -30,6 +34,22 @@ import type {
 export interface AuthContext {
   readonly subject: string;
   readonly authorizedScopes: ReadonlySet<ScopeId>;
+}
+
+/**
+ * §8.1 lists the reads that authorize a mutation: writer fence/status, epoch
+ * and schema generation, writer sequence, slot logical identity, predecessor-
+ * attempt relation, retryable-attempt budget, receipt-window admission.
+ * Every one must be re-read after write serialization.
+ * `relayPushWith` takes them as a parameter so a caller can pass the current
+ * state (correct) or a stale pre-lock snapshot (§8.1 violation) and the
+ * difference is observable.
+ */
+export interface WriterAuthority {
+  readonly known: boolean;
+  readonly writer: WriterState | null;
+  readonly epoch: Epoch;
+  readonly schemaGeneration: SchemaGeneration;
 }
 
 export interface ScopeState {
@@ -147,4 +167,56 @@ export interface RelayProtocol {
 export interface RelayBackup {
   readonly id: string;
   readonly state: RelayState;
+}
+
+/**
+ * SPEC §3.11. Two separate limits; conflating them is the usual confusion.
+ *   * Client retry policy counts how many rebase / re-stamp / clock repairs a
+ *     client will author and is application configuration (§3.20). The relay
+ *     is never told it and never enforces it.
+ *   * Relay structural ceiling below is a protocol constant that keeps
+ *     protocol metadata bounded for a buggy or malicious authenticated
+ *     client. Set far above any sane client policy.
+ */
+export interface RelayLimits {
+  /** §3.11 `MAX_RETRYABLE_RECEIPTS_PER_SLOT`. */
+  readonly maxRetryableReceiptsPerSlot: number;
+  /** §3.11 `MAX_UNACKED_TERMINAL_SLOTS_PER_WRITER`. */
+  readonly maxUnackedTerminalSlotsPerWriter: number;
+  /** §6.1 the future-clock allowance an attempt's HLCs may not exceed. */
+  readonly maxClockSkewMs: number;
+  /** §6.6 tombstone retention before a generation becomes GC-eligible. */
+  readonly tombstoneTtlMs: number;
+}
+
+export const DEFAULT_RELAY_LIMITS: RelayLimits = {
+  maxRetryableReceiptsPerSlot: 16,
+  maxUnackedTerminalSlotsPerWriter: 64,
+  maxClockSkewMs: 60_000,
+  tombstoneTtlMs: 30 * 24 * 60 * 60 * 1000,
+};
+
+export interface RelayConfig {
+  readonly limits: RelayLimits;
+  /**
+   * §2.10 canonical value hashing with domain separation. The relay is blind
+   * to schema (§7.1), so this is supplied rather than derived.
+   */
+  readonly digest: (value: CanonicalBytes) => Digest;
+  /**
+   * §2.6 `row_uid = encode(creator_writer_id, creator_row_seq)`. Enforcing
+   * the creator namespace requires decoding. Null if the uid is malformed.
+   */
+  readonly parseRowUid: (rowUid: RowUid) => RowUidParts | null;
+  /**
+   * Epoch a newly created scope is minted with (first handshake that names it).
+   *
+   * The caller supplies the epoch. Deriving it from the scope id would
+   * reuse an old incarnation. §5.16 makes an epoch an incarnation claim,
+   * so nothing across an epoch replacement is comparable. A
+   * purged-then-recreated scope must not present its old epoch, or a
+   * client holding stale shadow would treat its cursor as still
+   * meaningful.
+   */
+  readonly mintEpoch: (scopeId: ScopeId) => Epoch;
 }

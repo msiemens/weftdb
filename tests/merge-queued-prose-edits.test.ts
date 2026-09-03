@@ -26,7 +26,7 @@ import {
   type PendingTransaction,
 } from "../packages/weftdb/src/core/client/index.ts";
 import { reconcileRetryables } from "../packages/weftdb/src/core/client/retry.ts";
-import { evalAttempt, fieldKey, rowKey as relayRowKey } from "../packages/weftdb/src/core/relay/core.ts";
+import { evalAttempt, fieldKey, rowKey as relayRowKey } from "../packages/weftdb/src/core/relay/index.ts";
 import type { RelayState } from "../packages/weftdb/src/core/relay/index.ts";
 
 import type {

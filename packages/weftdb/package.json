@@ -18,7 +18,7 @@
     "./codegen/dsl": "./src/codegen/dsl.ts",
     "./codegen/generate": "./src/codegen/generate.ts",
     "./core/protocol": "./src/core/protocol/index.ts",
-    "./core/relay/core": "./src/core/relay/core.ts",
+    "./core/relay": "./src/core/relay/index.ts",
     "./relay": "./src/relay/index.ts",
     "./relay/http/handler": "./src/relay/http/handler.ts",
     "./relay/http/serve": "./src/relay/http/serve.ts",

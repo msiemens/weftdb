@@ -19,8 +19,8 @@ import type {
   TombstoneSeq,
   WriterId,
 } from "../protocol/index.ts";
-import { DEFAULT_RELAY_LIMITS, evalAttempt, type RelayConfig } from "./core.ts";
-import type { RelayState, ScopeState } from "./types.ts";
+import { evalAttempt } from "./attempt.ts";
+import { DEFAULT_RELAY_LIMITS, type RelayConfig, type RelayState, type ScopeState } from "./types.ts";
 
 const SCOPE = "scope-a" as import("../protocol/index.ts").ScopeId;
 const WRITER = "w:writer-1" as WriterId;
