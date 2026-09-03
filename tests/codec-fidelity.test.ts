@@ -28,6 +28,7 @@ import { installClientSchema, SqliteClientStore } from "../packages/weftdb/src/c
 import { configureClient, sqlite, type RelayTransport } from "../packages/weftdb/src/client/index.ts";
 import { LIVENESS_STATE_COLUMN, reactiveSqlQuery } from "../packages/weftdb/src/client/query/index.ts";
 import { openSqliteExecutor } from "../packages/weftdb/src/relay/storage/node-sqlite.ts";
+import { decodeHlc, encodeHlc } from "../packages/weftdb/src/shared/codec/hlc.ts";
 import { asyncSqlExecutor, type AsyncSqlExecutor } from "../packages/weftdb/src/shared/sql/executor.ts";
 import { buildSchemaDescriptor } from "../packages/weftdb/src/codegen/runtime.ts";
 import { defineSchema, S } from "../packages/weftdb/src/codegen/dsl.ts";
@@ -149,6 +150,43 @@ describe("a field codec returns exactly what it was given", () => {
   it.each(JSON_VALUES.map((value, index) => [index, value] as const))("json codec, value %i", (_index, value) => {
     const codec = codecFor("payload");
     expect(codec.decode(codec.encode(value))).toEqual(value);
+  });
+
+  /**
+   * §2.8. A writer id is arbitrary text and is the last field, so a dot or a
+   * NUL inside one has nothing to break: everything past the second dot is the
+   * id. The counter and wall clock are digit runs of any width.
+   */
+  it.each(STRINGS.map((value, index) => [index, value] as const))("hlc, writer id %i", (_index, writerId) => {
+    const hlc = { wallMs: 1798963200123, logicalCounter: 7, writerId: writerId as WriterId };
+
+    expect(decodeHlc(encodeHlc(hlc))).toEqual(hlc);
+  });
+
+  it.each([
+    [0, 0],
+    [1, 1],
+    [9, 99999],
+    [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+  ])("hlc, wallMs %i counter %i", (wallMs, logicalCounter) => {
+    const hlc = { wallMs, logicalCounter, writerId: "w-1" as WriterId };
+
+    expect(decodeHlc(encodeHlc(hlc))).toEqual(hlc);
+  });
+
+  it("encodes one hlc to one string, whatever order the object was built in", () => {
+    const a = { wallMs: 1, logicalCounter: 2, writerId: "w-1" as WriterId };
+    const b = { writerId: "w-1" as WriterId, logicalCounter: 2, wallMs: 1 };
+
+    expect(encodeHlc(b)).toBe(encodeHlc(a));
+    // What `JSON.stringify` could not promise: the encoding is a property of
+    // the value, not of how the value was constructed.
+    expect(JSON.stringify(b)).not.toBe(JSON.stringify(a));
+  });
+
+  it("refuses text that is not an encoded hlc", () => {
+    expect(() => decodeHlc("1.2")).toThrow(/two dots/u);
+    expect(() => decodeHlc("x.2.w-1")).toThrow(/digit runs/u);
   });
 
   it("encodes an empty diff3 string to zero bytes, and back", () => {

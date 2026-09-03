@@ -14,6 +14,7 @@
 import { generateRelayDdl } from "./ddl.ts";
 import { splitSql } from "../../shared/sql/ddl.ts";
 import { fromWireJson, toWireJson } from "../../shared/codec/envelope-json.ts";
+import { decodeHlc, encodeHlc } from "../../shared/codec/hlc.ts";
 import { fieldKey, receiptKey, rowKey, scopeKey, writerKey } from "../../core/relay/index.ts";
 import type { LinearizableStore } from "./index.ts";
 import type {
@@ -26,7 +27,6 @@ import type {
   Epoch,
   FieldName,
   FieldRecord,
-  Hlc,
   InstallationId,
   LivenessRegister,
   RelaySeq,
@@ -72,15 +72,6 @@ function nullableNumber(value: SqlRow[string]): number | null {
 function requiredBytes(value: SqlRow[string]): Uint8Array {
   if (!(value instanceof Uint8Array)) throw new Error("expected SQL blob");
   return value;
-}
-
-/** `Hlc` as text. It has no binary data, so plain JSON round-trips it. */
-function encodeHlc(hlc: Hlc): string {
-  return JSON.stringify(hlc);
-}
-
-function decodeHlc(text: string): Hlc {
-  return JSON.parse(text) as Hlc;
 }
 
 /**

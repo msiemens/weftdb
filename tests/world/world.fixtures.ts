@@ -10,7 +10,6 @@
 
 import {
   WEFT_PROTOCOL_VERSION,
-  type AttemptHash,
   type AttemptNo,
   type CanonicalBytes,
   type ClientEnvelope,
@@ -19,8 +18,6 @@ import {
   type DeviceTxnSeq,
   type Epoch,
   type FieldName,
-  type Digest,
-  type Hlc,
   type InstallationId,
   type LocalTxnRecordId,
   type LogicalIntentId,
@@ -56,9 +53,11 @@ import type { AuthContext, RelayConfig, RelayState, ScopeState } from "../../pac
 import { UNNEGOTIATED_EPOCH } from "../../packages/weftdb/src/client/bootstrap.ts";
 import { buildCreateRowOps, type OpeningField } from "../../packages/weftdb/src/client/database.ts";
 import { encodeRowUid, parseRowUid } from "../../packages/weftdb/src/shared/codec/row-uid.ts";
+import { attemptHashOf } from "../../packages/weftdb/src/shared/codec/attempt-hash.ts";
+import { digestCanonicalBytes as valueDigest } from "../../packages/weftdb/src/shared/codec/digest.ts";
 import { rowKey, type WorldLocalMutationModel, type WorldState } from "./world.ts";
 
-export { encodeRowUid, parseRowUid, UNNEGOTIATED_EPOCH };
+export { attemptHashOf, encodeRowUid, parseRowUid, valueDigest, UNNEGOTIATED_EPOCH };
 
 // ---------------------------------------------------------------------------
 // Protocol constants
@@ -179,82 +178,10 @@ export function canonical(text: string): CanonicalBytes {
 // HLC-reuse candidates with this (§4.6); a second copy here could drift.
 export { bytesEqual } from "../../packages/weftdb/src/core/shared/index.ts";
 
-/** FNV-1a over the canonical rendering. Deterministic, no crypto, no clock. */
-function digest(text: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h.toString(16).padStart(8, "0");
-}
-
-function renderBytes(value: CanonicalBytes): string {
-  return Array.from(value)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-export function valueDigest(value: CanonicalBytes): Digest {
-  return `d:${digest(renderBytes(value))}` as Digest;
-}
-
-/**
- * One variable-length component, length-prefixed: the same scheme
- * `codegen/runtime.ts` uses: joining on a separator alone lets two different
- * bodies render identically whenever a client-chosen name contains it.
- */
-function part(text: string): string {
-  return `${String(text.length)}:${text}`;
-}
-
-function renderHlc(hlc: Hlc): string {
-  return part(`${hlc.wallMs}.${hlc.logicalCounter}.${String(hlc.writerId)}`);
-}
-
-function renderOp(op: MutationOp): string {
-  switch (op.kind) {
-    case "create":
-      return `${op.kind}|${part(String(op.table))}|${part(String(op.rowUid))}|${part(String(op.creatorRowSeq))}|${renderHlc(op.hlc)}`;
-    case "delete":
-    case "restore":
-      return `${op.kind}|${part(String(op.table))}|${part(String(op.rowUid))}|${renderHlc(op.hlc)}`;
-    case "set":
-      return [
-        "set",
-        op.mode,
-        part(String(op.table)),
-        part(String(op.rowUid)),
-        part(String(op.field)),
-        renderBytes(op.value),
-        renderHlc(op.hlc),
-        op.mode === "exact_base"
-          ? op.base.kind === "absent"
-            ? "base|absent"
-            : `base|present|${renderHlc(op.base.hlc)}|${part(String(op.base.hash))}`
-          : "base|none",
-      ].join("|");
-  }
-}
-
-/**
- * §2.4. The attempt hash covers the semantic body only, so a re-stamped
- * clock-repair suffix produces a different hash and a different attempt
- * identity (§8.25 clause 5).
- */
-export function attemptHashOf(body: SemanticAttemptBody): AttemptHash {
-  const header = [
-    part(String(body.protocolVersion)),
-    part(String(body.writerId)),
-    part(String(body.deviceTxnSeq)),
-    part(String(body.txnId)),
-    part(String(body.attemptNo)),
-    part(String(body.authoredEpoch)),
-    part(String(body.authoredSchemaGeneration)),
-  ].join("|");
-  const payload =
-    body.kind === "abort" ? `abort|${part(body.reason)}` : `mutation|ops|${body.ops.map(renderOp).join(";")}`;
-  return `h:${digest(`${header}||${payload}`)}` as AttemptHash;
+function hex(value: CanonicalBytes): string {
+  let out = "";
+  for (const byte of value) out += byte.toString(16).padStart(2, "0");
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -345,7 +272,7 @@ export const demoAuthoringConfig: ClientAuthoringConfig = {
    */
   resolveMerge({ local, current }) {
     if (current.kind === "absent") return local;
-    return canonical(`${renderBytes(current.record.value)}+${renderBytes(local)}`);
+    return canonical(`${hex(current.record.value)}+${hex(local)}`);
   },
   mintIds(durable, purpose) {
     const rev = String(durable.revision);

@@ -3,22 +3,13 @@
  * `client/schema.ts` requires. `createClientProtocol` takes it as `authoring`.
  */
 
-import type {
-  AttemptHash,
-  CanonicalBytes,
-  Hlc,
-  MutationOp,
-  SchemaVersion,
-  ScopeId,
-  SemanticAttemptBody,
-  WriterId,
-} from "../core/protocol/index.ts";
+import type { SchemaVersion, ScopeId, WriterId } from "../core/protocol/index.ts";
 import type { AuthoredIdentity, ClientDurableState } from "../core/client/index.ts";
 import type { FieldCodec, FieldDescriptor, TableDescriptor, SchemaDescriptor } from "../client/schema.ts";
 import { diff3MergeResolver } from "../client/diff3.ts";
 import { digestCanonicalBytes } from "../shared/codec/digest.ts";
 import { encodeRowUid } from "../shared/codec/row-uid.ts";
-import { sha256HexBytes } from "../shared/sha256.ts";
+import { attemptHashOf } from "../shared/codec/attempt-hash.ts";
 import { stableStringify, type WireValue } from "../shared/codec/json-value.ts";
 import {
   fieldStorage,
@@ -149,9 +140,7 @@ export function buildSchemaDescriptor(
   };
 }
 
-// Identity minting and the content-addressed attempt hash. Not schema-specific;
-// bundled here because `buildSchemaDescriptor` is the one place a
-// `ClientAuthoringConfig` is assembled.
+// Identity minting.
 
 /**
  * Writer identity this installation has never used. Random at first boot and
@@ -175,71 +164,4 @@ function mintFreshIds(_durable: ClientDurableState, purpose: string): AuthoredId
     logicalIntentId: `intent:${purpose}:${unique}` as AuthoredIdentity["logicalIntentId"],
     txnId: `txn:${purpose}:${unique}` as AuthoredIdentity["txnId"],
   };
-}
-
-/**
- * Length-prefixed component. §2.4: equal bodies hash equally, different
- * bodies must not. Table, row uid, field, writer, and epoch are client-chosen
- * strings and can contain `|`. Unprefixed join collides `table "t|x", rowUid
- * "r"` with `table "t", rowUid "x|r"`. Length prefixes make concatenation
- * injective; `|`/`;` below are for reading, not parsing.
- */
-function part(text: string): string {
-  return `${String(text.length)}:${text}`;
-}
-
-function renderBytes(value: CanonicalBytes): string {
-  let out = "";
-  for (const byte of value) out += byte.toString(16).padStart(2, "0");
-  return part(out);
-}
-
-function renderHlc(hlc: Hlc): string {
-  return part(`${String(hlc.wallMs)}.${String(hlc.logicalCounter)}.${String(hlc.writerId)}`);
-}
-
-function renderOp(op: MutationOp): string {
-  switch (op.kind) {
-    case "create":
-      return `${op.kind}|${part(String(op.table))}|${part(String(op.rowUid))}|${part(String(op.creatorRowSeq))}|${renderHlc(op.hlc)}`;
-    case "delete":
-    case "restore":
-      return `${op.kind}|${part(String(op.table))}|${part(String(op.rowUid))}|${renderHlc(op.hlc)}`;
-    case "set":
-      return [
-        "set",
-        op.mode,
-        part(String(op.table)),
-        part(String(op.rowUid)),
-        part(String(op.field)),
-        renderBytes(op.value),
-        renderHlc(op.hlc),
-        op.mode === "exact_base"
-          ? op.base.kind === "absent"
-            ? "base|absent"
-            : `base|present|${renderHlc(op.base.hlc)}|${part(String(op.base.hash))}`
-          : "base|none",
-      ].join("|");
-  }
-}
-
-/**
- * §3.8 exact-attempt identity and §3.10 duplicate-vs-conflict. Hashes the
- * semantic body only: a re-stamped clock-repair suffix is a new attempt.
- * Same rendering as the world-model fixture, hashed with SHA-256 rather than
- * that model's fast non-crypto hash.
- */
-function attemptHashOf(body: SemanticAttemptBody): AttemptHash {
-  const header = [
-    part(String(body.protocolVersion)),
-    part(String(body.writerId)),
-    part(String(body.deviceTxnSeq)),
-    part(String(body.txnId)),
-    part(String(body.attemptNo)),
-    part(String(body.authoredEpoch)),
-    part(String(body.authoredSchemaGeneration)),
-  ].join("|");
-  const payload =
-    body.kind === "abort" ? `abort|${part(body.reason)}` : `mutation|ops|${body.ops.map(renderOp).join(";")}`;
-  return `sha256:${sha256HexBytes(encoder.encode(`${header}||${payload}`))}` as AttemptHash;
 }
