@@ -5,29 +5,10 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type {
-  LocalMutationCommit,
-  LocalMutationIntent,
-  LocalMutationOp,
-  QuarantineDecision,
-} from "../../core/client/index.ts";
 import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
-import {
-  MutationError,
-  type ChangeSet,
-  type IntentHandle,
-  type IntentStatus,
-  type QuarantineEntry,
-  type SyncStatus,
-} from "../api.ts";
-import { WeftOpenError, type DatabaseHost } from "../database.ts";
-import type { DebugSnapshot, DebugWireEvent, WeftDebug } from "../debug.ts";
-import type {
-  ClientTxnApplyResult,
-  ClientTxnBeginResult,
-  ClientTxnCommitResult,
-  ClientTxnPreviewRow,
-} from "../runtime.ts";
+import { MutationError, type ChangeSet, type IntentHandle, type QuarantineEntry } from "../api.ts";
+import { WeftOpenError } from "../database.ts";
+import type { DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import type { CompiledQuery } from "../query/index.ts";
 import type { LocalRow } from "../query/index.ts";
 import { reactiveSqlQuery } from "../query/index.ts";
@@ -35,194 +16,14 @@ import type { RowSource } from "../query/index.ts";
 
 import { DatabaseRouter, type OpenedDatabase } from "./router.ts";
 import { WorkerMirror } from "./mirror.ts";
+import { FakeDatabaseHost } from "../../../../../tests/client-contracts/database-host.ts";
 
 // ===========================================================================
 // Fakes shared by every test
 // ===========================================================================
 
-function fakeStatus(overrides: Partial<SyncStatus> = {}): SyncStatus {
-  return {
-    started: true,
-    online: true,
-    sessionEstablished: true,
-    outstandingPhases: [],
-    pendingIntentCount: 0,
-    heldIntentCount: 0,
-    heldIntentBytes: 0,
-    heldIntentLimitBytes: 1_000_000,
-    heldIntentAtLimit: false,
-    awaitingVisibilityCount: 0,
-    resyncRequired: false,
-    blockedClock: false,
-    writerPaused: false,
-    clientTransactionOpen: false,
-    writesWaitingOnClientTransaction: false,
-    quarantinedCount: 0,
-    cursor: 0 as never,
-    epoch: "e1" as never,
-    schemaGeneration: 1 as never,
-    schemaRefusal: null,
-    writerId: "writer-1" as never,
-    ...overrides,
-  };
-}
-
 function fakeChangeSet(overrides: Partial<ChangeSet> = {}): ChangeSet {
   return { revision: 1 as never, cause: "local_mutation", resetAll: false, rows: [], tables: [], ...overrides };
-}
-
-/**
- * `DatabaseHost` double. `mutate` bumps a fake revision and fires
- * `observeChanges`: the trigger `database.ts` relies on.
- */
-class FakeHost implements DatabaseHost {
-  mutateCalls: LocalMutationIntent[] = [];
-  beginCalls = 0;
-  applyCalls: LocalMutationOp[] = [];
-  queryCalls: { table: TableName; rowUid: RowUid }[] = [];
-  commitCalls = 0;
-  rollbackCalls = 0;
-  setOnlineCalls: boolean[] = [];
-  wakeCalls = 0;
-  resolveQuarantinedCalls: { id: string; decision: QuarantineDecision }[] = [];
-  intentStatusCalls: IntentHandle[] = [];
-  startCalls = 0;
-  stopCalls = 0;
-  quarantine: readonly QuarantineEntry[] = [];
-  intentAnswer: IntentStatus = { kind: "unknown", handle: fakeHandle() };
-
-  private currentStatus = fakeStatus();
-  private readonly statusListeners = new Set<() => void>();
-  private readonly changeListeners = new Set<(change: ChangeSet) => void>();
-  debug: WeftDebug | undefined;
-
-  start(): Promise<void> {
-    this.startCalls += 1;
-    return Promise.resolve();
-  }
-
-  stop(): Promise<void> {
-    this.stopCalls += 1;
-    return Promise.resolve();
-  }
-
-  setOnline(online: boolean): Promise<void> {
-    this.setOnlineCalls.push(online);
-    this.setStatus({ online });
-    return Promise.resolve();
-  }
-
-  wake(): Promise<void> {
-    this.wakeCalls += 1;
-    return Promise.resolve();
-  }
-
-  mutate(intent: LocalMutationIntent): Promise<LocalMutationCommit | null> {
-    this.mutateCalls.push(intent);
-    const commit: LocalMutationCommit = {
-      localTxnRecordId: "ltr:1" as never,
-      logicalIntentId: "intent:1" as never,
-      createdRowUids: [],
-      incarnation: { txnId: "txn:1" as never, writerId: "writer-1" as never, deviceTxnSeq: 1 as never },
-    };
-    this.fireChange(fakeChangeSet());
-    return Promise.resolve(commit);
-  }
-
-  beginClientTransaction(): Promise<ClientTxnBeginResult> {
-    this.beginCalls += 1;
-    this.setStatus({ clientTransactionOpen: true });
-    return Promise.resolve({
-      localTxnRecordId: "ltr:tx:1" as never,
-      logicalIntentId: "intent:tx:1" as never,
-    });
-  }
-
-  applyClientTransaction(op: LocalMutationOp): Promise<ClientTxnApplyResult> {
-    this.applyCalls.push(op);
-    const opIndex = this.applyCalls.length - 1;
-    if (op.kind === "create") {
-      return Promise.resolve({ opIndex, rowUid: "row-created" as RowUid });
-    }
-    return Promise.resolve({ opIndex });
-  }
-
-  queryClientTransaction(table: TableName, rowUid: RowUid): Promise<ClientTxnPreviewRow | null> {
-    this.queryCalls.push({ table, rowUid });
-    return Promise.resolve({ fields: new Map(), liveness: "live" });
-  }
-
-  matchCalls: CompiledQuery[] = [];
-  matchAnswer: readonly RowUid[] = [];
-
-  queryClientTransactionMatches(query: CompiledQuery): Promise<readonly RowUid[]> {
-    this.matchCalls.push(query);
-    return Promise.resolve(this.matchAnswer);
-  }
-
-  commitClientTransaction(): Promise<ClientTxnCommitResult> {
-    this.commitCalls += 1;
-    this.setStatus({ clientTransactionOpen: false });
-    return Promise.resolve({
-      empty: false,
-      commit: {
-        localTxnRecordId: "ltr:tx:1" as never,
-        logicalIntentId: "intent:tx:1" as never,
-        createdRowUids: [],
-        incarnation: { txnId: "txn:tx:1" as never, writerId: "writer-1" as never, deviceTxnSeq: 1 as never },
-      },
-      materialized: true,
-      createCount: 0,
-    });
-  }
-
-  rollbackClientTransaction(): Promise<void> {
-    this.rollbackCalls += 1;
-    this.setStatus({ clientTransactionOpen: false });
-    return Promise.resolve();
-  }
-
-  resolveQuarantined(id: string, decision: QuarantineDecision): Promise<void> {
-    this.resolveQuarantinedCalls.push({ id, decision });
-    return Promise.resolve();
-  }
-
-  status(): SyncStatus {
-    return this.currentStatus;
-  }
-
-  subscribeStatus(listener: () => void): () => void {
-    this.statusListeners.add(listener);
-    return () => {
-      this.statusListeners.delete(listener);
-    };
-  }
-
-  listQuarantine(): Promise<readonly QuarantineEntry[]> {
-    return Promise.resolve(this.quarantine);
-  }
-
-  intentStatus(handle: IntentHandle): Promise<IntentStatus> {
-    this.intentStatusCalls.push(handle);
-    return Promise.resolve(this.intentAnswer);
-  }
-
-  observeChanges(listener: (change: ChangeSet) => void): () => void {
-    this.changeListeners.add(listener);
-    return () => {
-      this.changeListeners.delete(listener);
-    };
-  }
-
-  /** Fires `observeChanges`, the sole broadcast trigger. */
-  fireChange(change: ChangeSet): void {
-    for (const listener of [...this.changeListeners]) listener(change);
-  }
-
-  private setStatus(patch: Partial<SyncStatus>): void {
-    this.currentStatus = { ...this.currentStatus, ...patch };
-    for (const listener of [...this.statusListeners]) listener();
-  }
 }
 
 function fakeHandle(): IntentHandle {
@@ -271,12 +72,12 @@ interface Fixture {
   readonly openCalls: number;
   readonly closeCalls: number[];
   readonly rowSource: FakeRowSource;
-  readonly host: FakeHost;
+  readonly host: FakeDatabaseHost;
 }
 
 function buildRouter(options: { readonly setCredential?: (token: string | null) => Promise<void> } = {}): Fixture {
   const rowSource = new FakeRowSource();
-  const host = new FakeHost();
+  const host = new FakeDatabaseHost();
   let opens = 0;
   const closeCalls: number[] = [];
 

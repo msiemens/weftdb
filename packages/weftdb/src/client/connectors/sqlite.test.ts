@@ -77,6 +77,32 @@ function countingExecutor(inner: AsyncSqlExecutor): {
   };
 }
 
+/** Fails the `failAt`-th `all()` call after `arm`, once, then falls through. */
+function armableExecutor(inner: AsyncSqlExecutor): {
+  readonly executor: AsyncSqlExecutor;
+  arm(failAt: number | null): void;
+} {
+  let failAt: number | null = null;
+  let count = 0;
+  return {
+    executor: {
+      ...inner,
+      all: async <Decoded>(statement: SqlStatement<Decoded>) => {
+        count += 1;
+        if (count === failAt) {
+          failAt = null;
+          throw new Error("injected apply failure");
+        }
+        return inner.all(statement);
+      },
+    },
+    arm(next) {
+      failAt = next;
+      count = 0;
+    },
+  };
+}
+
 async function setUp() {
   const raw = asyncSqlExecutor(openSqliteExecutor(":memory:"));
   await installClientSchema(raw, definition);
@@ -284,5 +310,28 @@ describe("RowCache watch registration", () => {
     await cache.apply(changeSet([changedRow(NOTES, "note-2", { visibleFields: ["title" as FieldName] })]));
 
     expect(rendered(context, yours)).toEqual(["note-1", "note-2"]);
+  });
+});
+
+describe("RowCache.apply failure isolation", () => {
+  it("still lands a second apply after the first one's apply rejects", async () => {
+    const raw = asyncSqlExecutor(openSqliteExecutor(":memory:"));
+    await installClientSchema(raw, definition);
+    const armable = armableExecutor(raw);
+    const cache = new RowCache(armable.executor, schema);
+    await cache.prime();
+    const context = cache.context();
+    const query = liveNotes();
+    await context.watch(query);
+
+    armable.arm(1);
+    await insertRow(raw, NOTES, "note-1", { title: "first", pinned: 0 });
+    const first = cache.apply(changeSet([changedRow(NOTES, "note-1", { visibleFields: ["title" as FieldName] })]));
+    await expect(first).rejects.toThrow("injected apply failure");
+
+    await insertRow(raw, NOTES, "note-2", { title: "second", pinned: 0 });
+    await cache.apply(changeSet([changedRow(NOTES, "note-2", { visibleFields: ["title" as FieldName] })]));
+
+    expect(rendered(context, query)).toEqual(["note-2"]);
   });
 });

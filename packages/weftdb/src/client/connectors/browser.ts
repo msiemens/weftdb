@@ -17,6 +17,7 @@ import { adoptWaSqlite, openWebSqliteExecutor, type WebSqliteExecutor } from "..
 import { weftDatabaseKey } from "../storage/database-key.ts";
 import { sqlite, type SqliteConnectorOptions } from "./sqlite.ts";
 import type { RelayTransport } from "../transport/relay.ts";
+import { KeyedPool } from "../shared/keyed-pool.ts";
 
 type OpenExecutor = (name: string) => Promise<WebSqliteExecutor>;
 
@@ -62,22 +63,20 @@ export function browserSqlite(options: BrowserSqliteOptions): Connector {
    * must not share an executor: `_weft_client_doc` has one row, so a second
    * scope would overwrite the first's protocol state.
    */
-  const shared = new Map<string, { readonly executor: Promise<WebSqliteExecutor>; count: number }>();
+  const pool = new KeyedPool<WebSqliteExecutor>();
 
   return async (identity, schema, openOptions) => {
     building ??= build();
     const openExecutor = await building;
     const key = options.name ?? weftDatabaseKey(identity.scopeId, identity.namespace);
 
-    const freshEntry = !shared.has(key);
-    let entry = shared.get(key);
-    if (entry === undefined) {
-      entry = { executor: openExecutor(key), count: 0 };
-      shared.set(key, entry);
-    }
-    const executor = await entry.executor;
+    const handle = await pool.acquire(
+      key,
+      () => openExecutor(key),
+      (executor) => executor.close(),
+    );
     const connect = sqlite({
-      executor,
+      executor: handle.value,
       definition: options.definition,
       relay: options.relay,
       ...(options.sync === undefined ? {} : { sync: options.sync }),
@@ -90,26 +89,17 @@ export function browserSqlite(options: BrowserSqliteOptions): Connector {
     } catch (error) {
       // A refused runtime (or any other open failure) must not strand a
       // freshly opened executor nobody else holds.
-      if (freshEntry) {
-        shared.delete(key);
-        await executor.close();
-      }
+      await handle.release();
       throw error;
     }
-    entry.count += 1;
 
     // This connector owns the executor; `sqlite` must not close it. Release
     // the handle and VFS on last close so HMR does not leak them.
-    const owned = entry;
     return {
       ...connection,
       dispose: async () => {
         await connection.dispose();
-        owned.count -= 1;
-        if (owned.count === 0) {
-          shared.delete(key);
-          await executor.close();
-        }
+        await handle.release();
       },
     };
   };

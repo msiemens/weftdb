@@ -23,6 +23,7 @@ import { AuthenticationError } from "../auth/jwt.ts";
 import { decodeClientEnvelope, type ValidatedClientEnvelope } from "../envelope.ts";
 import { envelopeScope, responseOutcome, toWireJson } from "../http/handler.ts";
 import { describeError, stderrLogger, type Logger } from "../log.ts";
+import { FragmentAccumulator } from "./fragment.ts";
 import {
   CLOSE,
   decodeFrame,
@@ -52,7 +53,7 @@ interface Connection {
   readonly auth: AuthContext;
   readonly socket: Duplex;
   alive: boolean;
-  fragment: { readonly opcode: Opcode; readonly chunks: Buffer[]; bytes: number } | undefined;
+  fragment: FragmentAccumulator | undefined;
 }
 
 export interface RelaySocketHubOptions {
@@ -290,15 +291,13 @@ export class RelaySocketHub {
         this.#drop(connection, CLOSE.protocolError, "continuation frame with nothing to continue");
         return "invalid";
       }
-      if (started.bytes + payload.length > MAX_PAYLOAD_BYTES) {
+      if (!started.append(payload)) {
         this.#drop(connection, CLOSE.tooLarge, "fragmented message exceeds the payload limit");
         return "invalid";
       }
-      started.chunks.push(payload);
-      started.bytes += payload.length;
       if (!fin) return undefined;
       connection.fragment = undefined;
-      return { opcode: started.opcode, payload: Buffer.concat(started.chunks) };
+      return { opcode: started.opcode, payload: started.concat() };
     }
 
     if (started !== undefined) {
@@ -306,7 +305,7 @@ export class RelaySocketHub {
       return "invalid";
     }
     if (fin) return { opcode, payload };
-    connection.fragment = { opcode, chunks: [payload], bytes: payload.length };
+    connection.fragment = new FragmentAccumulator(opcode, payload);
     return undefined;
   }
 

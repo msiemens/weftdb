@@ -27,7 +27,12 @@ export default defineConfig({
         test: {
           name: "integration",
           root: ".",
-          include: ["tests/*.test.ts", "tests/world/*.test.ts", "tests/quint/*.test.ts"],
+          include: [
+            "tests/*.test.ts",
+            "tests/world/*.test.ts",
+            "tests/quint/*.test.ts",
+            "tests/client-contracts/*.test.ts",
+          ],
           exclude: ["**/node_modules/**", ...SPAWNS_A_PROCESS],
           // The world model walks a state space and the crash properties
           // generate a history per case.

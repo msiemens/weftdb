@@ -35,6 +35,7 @@ import { createClientProtocol, type ClientSyncConfig } from "../../core/client/i
 import { diffChanges, localHost, type Connector } from "../database.ts";
 import { createLocalDebug, prepareDebugTransport } from "../debug.ts";
 import { acquireRuntimeLock } from "../storage/runtime-lock.ts";
+import { createSerialQueue, type SerialQueue } from "../shared/serial-queue.ts";
 
 const REV_COLUMN = "_weft_rev";
 const ROW_UID_COLUMN = "_weft_row_uid";
@@ -268,7 +269,7 @@ export class RowCache {
    * `apply` is fire-and-forget from an observer, so overlapping changes are
    * tail-chained to keep a slower earlier run from overwriting later `results`.
    */
-  private applying: Promise<void> = Promise.resolve();
+  private readonly applyQueue: SerialQueue = createSerialQueue();
 
   constructor(
     private readonly executor: AsyncSqlExecutor,
@@ -323,8 +324,7 @@ export class RowCache {
 
   /** Fed by the database change observer. */
   apply(change: ChangeSet): Promise<void> {
-    this.applying = this.applying.then(() => this.applyChange(change));
-    return this.applying;
+    return this.applyQueue.run(() => this.applyChange(change));
   }
 
   private async applyChange(change: ChangeSet): Promise<void> {
@@ -370,7 +370,7 @@ export class RowCache {
 
   /** Clears the cache once changes already in flight have run their last statement. */
   async dispose(): Promise<void> {
-    await this.applying.catch(() => undefined);
+    await this.applyQueue.idle;
     this.rows.clear();
     this.watched.clear();
     this.results.clear();

@@ -558,33 +558,28 @@ describe("RelaySocketHub frame-level fuzzing: bounded memory", () => {
     expect(framesSent).toBeLessThan(100);
   });
 
-  it.fails(
-    "reassembly buffers must not accumulate without the byte cap advancing (zero-length continuations)",
-    async () => {
-      await fc.assert(
-        fc.asyncProperty(starvedFragmentPlanArbitrary, async (plan) => {
-          const { hub, socket, calls } = await setupConnection();
-          const steps = buildStarvedFragmentSteps(plan);
-          try {
-            socket.emit("data", encodeSteps(steps));
-          } catch (error) {
-            throw new Error(`starved-fragment stream threw: ${describeError(error)}`, { cause: error });
-          }
-          await flush();
+  it("reassembly buffers must not accumulate without the byte cap advancing (zero-length continuations)", async () => {
+    await fc.assert(
+      fc.asyncProperty(starvedFragmentPlanArbitrary, async (plan) => {
+        const { hub, socket, calls } = await setupConnection();
+        const steps = buildStarvedFragmentSteps(plan);
+        try {
+          socket.emit("data", encodeSteps(steps));
+        } catch (error) {
+          throw new Error(`starved-fragment stream threw: ${describeError(error)}`, { cause: error });
+        }
+        await flush();
 
-          const cappedForBytes = connectionClosedReasons(calls).includes(
-            "fragmented message exceeds the payload limit",
+        const cappedForBytes = connectionClosedReasons(calls).includes("fragmented message exceeds the payload limit");
+        if (!cappedForBytes && hub.size === 1) {
+          throw new Error(
+            `${plan.continuationCount} zero-length continuation frames (interleaveControl=${plan.interleaveControl}) ` +
+              "were all accepted with the connection still open and no byte-cap closure",
           );
-          if (!cappedForBytes && hub.size === 1) {
-            throw new Error(
-              `${plan.continuationCount} zero-length continuation frames (interleaveControl=${plan.interleaveControl}) ` +
-                "were all accepted with the connection still open and no byte-cap closure",
-            );
-          }
-          expect(cappedForBytes).toBe(true);
-        }),
-        { numRuns: 20 },
-      );
-    },
-  );
+        }
+        expect(cappedForBytes).toBe(true);
+      }),
+      { numRuns: 20 },
+    );
+  });
 });

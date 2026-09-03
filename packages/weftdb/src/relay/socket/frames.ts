@@ -108,6 +108,9 @@ export function encodeClose(code: number, reason = ""): Buffer {
 /** Payload cap (8MB); matches the HTTP body limit. */
 export const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
+/** Fragment-count cap for one reassembled message: MAX_PAYLOAD_BYTES over a 16KiB minimum useful fragment. */
+export const MAX_FRAGMENT_FRAMES = MAX_PAYLOAD_BYTES / (16 * 1024);
+
 export const CLOSE = {
   normal: 1000,
   goingAway: 1001,

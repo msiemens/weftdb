@@ -4,13 +4,18 @@
  * already hold an executor.
  */
 
-import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
+import { createHash } from "node:crypto";
+import { basename, dirname, extname, join } from "node:path";
+
+import { openSqliteExecutor, type SqliteExecutor } from "../../relay/storage/node-sqlite.ts";
 import { asyncSqlExecutor } from "../../shared/sql/executor.ts";
 import type { Connector } from "../database.ts";
 import { sqlite, type SqliteConnectorOptions } from "../connectors/sqlite.ts";
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
 import type { RelayTransport } from "../transport/relay.ts";
 import type { TimerScheduler } from "../runtime.ts";
+import { weftDatabaseKey } from "./database-key.ts";
+import { KeyedPool } from "../shared/keyed-pool.ts";
 
 export interface NodeSqliteOptions {
   /** Database file. `:memory:` for a throwaway. */
@@ -24,6 +29,11 @@ export interface NodeSqliteOptions {
   readonly nowMs?: () => number;
 }
 
+interface Opened {
+  readonly database: SqliteExecutor;
+  readonly connect: Connector;
+}
+
 /**
  * ```ts
  * export const client = configureClient({
@@ -31,39 +41,68 @@ export interface NodeSqliteOptions {
  *   storage: nodeSqlite({ file: "./app.db", relay: websocket({ url: "wss://…" }) }),
  * });
  * ```
+ *
+ * `_weft_client_doc` is a singleton row, so two scopes opened through one
+ * `nodeSqlite()` call cannot share a physical file. `file` names the family and
+ * `nodeSqliteFile` says where each scope lands, whatever order they open in.
  */
 export function nodeSqlite(options: NodeSqliteOptions): Connector {
-  const database = openSqliteExecutor(options.file);
-  // Synchronous underneath; the async port queues so transactions cannot interleave.
-  const executor = asyncSqlExecutor(database);
-  const connect = sqlite({
-    executor,
-    definition: options.definition,
-    relay: options.relay,
-    ...(options.sync === undefined ? {} : { sync: options.sync }),
-    ...(options.timers === undefined ? {} : { timers: options.timers }),
-    ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
-  });
+  const pool = new KeyedPool<Opened>();
 
-  let open = 0;
   return async (identity, schema, openOptions) => {
-    let connection: Awaited<ReturnType<typeof connect>>;
+    const path = nodeSqliteFile(options.file, identity.scopeId);
+    const key = weftDatabaseKey(identity.scopeId, identity.namespace);
+
+    const handle = await pool.acquire(
+      key,
+      async () => {
+        const database = openSqliteExecutor(path);
+        const connect = sqlite({
+          executor: asyncSqlExecutor(database),
+          definition: options.definition,
+          relay: options.relay,
+          ...(options.sync === undefined ? {} : { sync: options.sync }),
+          ...(options.timers === undefined ? {} : { timers: options.timers }),
+          ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+        });
+        return { database, connect };
+      },
+      (opened) => {
+        opened.database.close();
+        return Promise.resolve();
+      },
+    );
+
+    let connection: Awaited<ReturnType<Connector>>;
     try {
-      connection = await connect(identity, schema, openOptions);
+      connection = await handle.value.connect(identity, schema, openOptions);
     } catch (error) {
       // A refused runtime (or any other open failure) must not strand the
       // file handle when no other caller holds it.
-      if (open === 0) database.close();
+      await handle.release();
       throw error;
     }
-    open += 1;
+
     return {
       ...connection,
       dispose: async () => {
         await connection.dispose();
-        open -= 1;
-        if (open === 0) database.close();
+        await handle.release();
       },
     };
   };
+}
+
+/**
+ * Where `nodeSqlite({ file })` keeps one scope's database. `:memory:` is
+ * itself; anything else names a family, and each scope gets a sibling of it.
+ * Keyed on the scope alone: two namespaces are two connections to one
+ * database, which is what `_weft_client_doc`'s single row describes.
+ */
+export function nodeSqliteFile(file: string, scopeId: string): string {
+  if (file === ":memory:") return file;
+  const hash = createHash("sha256").update(scopeId).digest("hex").slice(0, 16);
+  const ext = extname(file);
+  const stem = basename(file, ext);
+  return join(dirname(file), `${stem}.${hash}${ext}`);
 }

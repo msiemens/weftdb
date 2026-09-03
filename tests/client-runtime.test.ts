@@ -29,7 +29,7 @@ import {
   type RelayTransport,
   type WeftDatabase,
 } from "../packages/weftdb/src/client/index.ts";
-import { nodeSqlite } from "../packages/weftdb/src/client/storage/node.ts";
+import { nodeSqlite, nodeSqliteFile } from "../packages/weftdb/src/client/storage/node.ts";
 import { initialDurableState } from "../packages/weftdb/src/client/bootstrap.ts";
 import { installClientSchema, SqliteClientStore } from "../packages/weftdb/src/client/persistence/sqlite.ts";
 import type { TimerScheduler } from "../packages/weftdb/src/client/runtime.ts";
@@ -192,7 +192,7 @@ async function until(check: () => boolean | Promise<boolean>, message: string, t
  * would report the row cache, which is fed from the same observer under test.
  */
 function readDomainRows(file: string, table: string): readonly Record<string, unknown>[] {
-  const executor = openSqliteExecutor(file);
+  const executor = openSqliteExecutor(nodeSqliteFile(file, "scope-a"));
   try {
     return executor.all({
       sql: `SELECT * FROM "${table}"`,
@@ -398,7 +398,7 @@ describe("a transaction that does not commit", () => {
 describe("a durable mutation and its synchronization intent", () => {
   it("commit together, or neither commits", async () => {
     const file = databaseFile("weft-client-runtime-atomicity");
-    const raw = openSqliteExecutor(file);
+    const raw = openSqliteExecutor(nodeSqliteFile(file, "scope-a"));
     cleanups.push(() => raw.close());
     const armable = armableExecutor(raw);
 
@@ -682,7 +682,7 @@ async function seedQuarantinedIntent(
   file: string,
   scopeId: string,
 ): Promise<{ readonly id: string; readonly logicalIntentId: LogicalIntentId; readonly title: string }> {
-  const raw = openSqliteExecutor(file);
+  const raw = openSqliteExecutor(nodeSqliteFile(file, "scope-a"));
   try {
     const executor = asyncSqlExecutor(raw);
     await installClientSchema(executor, definition);

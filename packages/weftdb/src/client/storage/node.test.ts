@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { nodeSqlite } from "./node.ts";
 import type { DatabaseIdentity } from "./database-key.ts";
@@ -49,5 +52,51 @@ describe("nodeSqlite", () => {
 
     expect(timers.delays).toContain(7_000);
     expect(timers.delays).not.toContain(120_000);
+  });
+});
+
+describe("nodeSqlite identity isolation", () => {
+  it("gives two scopes opened through one connector two separate databases", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "weft-node-sqlite-"));
+    const file = join(directory, "client.db");
+    try {
+      const connector = nodeSqlite({ file, definition, relay: () => silentTransport() });
+
+      const scopeA: DatabaseIdentity = { namespace: "test", scopeId: "scope-a" };
+      const scopeB: DatabaseIdentity = { namespace: "test", scopeId: "scope-b" };
+      const connA = await connector(scopeA, buildSchemaDescriptor(definition, { scopeId: "scope-a" as ScopeId }), {});
+      const connB = await connector(scopeB, buildSchemaDescriptor(definition, { scopeId: "scope-b" as ScopeId }), {});
+
+      await connA.host.start();
+      await connB.host.start();
+
+      expect(connA.host.status().writerId).not.toBe(connB.host.status().writerId);
+
+      await connA.dispose();
+      await connB.dispose();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the same physical file for a single scope reopened through a fresh connector", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "weft-node-sqlite-"));
+    const file = join(directory, "client.db");
+    try {
+      const scope: DatabaseIdentity = { namespace: "test", scopeId: "scope-a" };
+      const schema = buildSchemaDescriptor(definition, { scopeId: "scope-a" as ScopeId });
+
+      const first = await nodeSqlite({ file, definition, relay: () => silentTransport() })(scope, schema, {});
+      await first.host.start();
+      const writerId = first.host.status().writerId;
+      await first.dispose();
+
+      const second = await nodeSqlite({ file, definition, relay: () => silentTransport() })(scope, schema, {});
+      await second.host.start();
+      expect(second.host.status().writerId).toBe(writerId);
+      await second.dispose();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

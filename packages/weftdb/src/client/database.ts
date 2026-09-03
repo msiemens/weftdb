@@ -52,6 +52,7 @@ import {
   type WeftDatabase,
 } from "./api.ts";
 import type { WeftDebug } from "./debug.ts";
+import { KeyedPool } from "./shared/keyed-pool.ts";
 
 /**
  * Everything `WeftDatabase` needs from whoever owns protocol state.
@@ -1177,24 +1178,23 @@ interface Entry {
   /** One descriptor per identity; repeat holders share it. */
   readonly schema: SchemaDescriptor;
   readonly options: OpenOptions;
-  holders: number;
 }
 
 /**
  * Open databases of this process, not of one `configureClient` call.
  *
- * A module-local map is wrong under HMR: the new module finds nothing open
+ * A module-local pool is wrong under HMR: the new module finds nothing open
  * and starts a second client on the same storage under the same writer id.
  * The new handshake takes a fresh fence; the previous client's outstanding
- * intent becomes `historically_ambiguous` (§3.13 / §3.15). The registry
- * outlives the module so a leaked holder reuses the connection instead of
- * diverging the writer.
+ * intent becomes `historically_ambiguous` (§3.13 / §3.15). The pool outlives
+ * the module so a leaked holder reuses the connection instead of diverging
+ * the writer.
  */
 const REGISTRY = Symbol.for("weft.open-databases");
 
-function registry(): Map<string, Entry> {
-  const host = globalThis as { [REGISTRY]?: Map<string, Entry> };
-  host[REGISTRY] ??= new Map<string, Entry>();
+function registry(): KeyedPool<Entry> {
+  const host = globalThis as { [REGISTRY]?: KeyedPool<Entry> };
+  host[REGISTRY] ??= new KeyedPool<Entry>();
   return host[REGISTRY];
 }
 
@@ -1214,50 +1214,38 @@ export interface WeftClient<S extends SchemaShape> {
  */
 export function configureClient<S extends SchemaShape>(config: ClientConfig): WeftClient<S> {
   const namespace = config.namespace ?? DEFAULT_NAMESPACE;
-  const open = registry();
+  const pool = registry();
 
   return {
     async open(scopeId: ScopeId | string, options: OpenOptions = {}): Promise<WeftDatabase<S>> {
       const identity: DatabaseIdentity = { namespace, scopeId: String(scopeId) };
-      const key = weftDatabaseKey(identity.scopeId, identity.namespace);
       const schema = config.schema(scopeId as ScopeId);
+      // Composing the schema hash into the key gives a stale-schema HMR
+      // reload a fresh entry under a new key, avoiding a race to evict a
+      // live one a concurrent opener may still be creating.
+      const key = weftDatabaseKey(identity.scopeId, identity.namespace) + KEY_SEP + schema.schemaHash;
 
-      let entry = open.get(key);
-
-      // A registry that outlives the module must not outlive the schema. Under
-      // HMR a hash change means the old connection's DDL is stale; holders
-      // belong to a module that no longer exists.
-      if (entry !== undefined && entry.schema.schemaHash !== schema.schemaHash) {
-        open.delete(key);
-        await entry.connection.dispose();
-        entry = undefined;
-      }
-
-      if (entry === undefined) {
-        entry = {
+      const handle = await pool.acquire(
+        key,
+        async () => ({
           connection: await config.storage(identity, schema, options),
           schema,
           options,
-          holders: 0,
-        };
-        open.set(key, entry);
-      } else if (entry.options.credential !== options.credential && options.credential !== undefined) {
+        }),
+        async (entry) => entry.connection.dispose(),
+      );
+
+      if (handle.value.options.credential !== options.credential && options.credential !== undefined) {
         // Per-holder options (`onError`) may differ; shared-connection
         // configuration may not.
+        await handle.release();
         throw new WeftOpenError(
           "conflicting_options",
           `a database is already open for ${key} with a different credential source`,
         );
       }
-      entry.holders += 1;
 
-      const current = entry;
-      return new Database<S>(current.schema, current.connection, options, async () => {
-        current.holders -= 1;
-        if (current.holders > 0) return;
-        open.delete(key);
-        await current.connection.dispose();
-      });
+      return new Database<S>(handle.value.schema, handle.value.connection, options, () => handle.release());
     },
   };
 }
