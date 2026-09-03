@@ -68,7 +68,9 @@ describe("createRelayHttpHandler on a fresh relay", () => {
           schemaHash: "hash-1",
           cursorEpoch: null,
           lastRelaySeq: null,
+          acquireWriterFence: false,
           writer: null,
+          retiredWriter: null,
         },
       }),
     });
@@ -138,7 +140,9 @@ describe("createRelayHttpHandler on a fresh relay", () => {
           schemaHash: "hash-1",
           cursorEpoch: null,
           lastRelaySeq: null,
+          acquireWriterFence: false,
           writer: null,
+          retiredWriter: null,
         },
       }),
     });
@@ -147,5 +151,136 @@ describe("createRelayHttpHandler on a fresh relay", () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as { body: { disposition: string } };
     expect(body.body.disposition).toBe("normal");
+  });
+});
+
+describe("createRelayHttpHandler malformed request content", () => {
+  it("returns a terminal malformed_op receipt for a push whose op is structurally invalid, not a 500", async () => {
+    const { logger } = captureLogger();
+    const tokens = new Map([["dev-token", authContext("dev-user", ["example-scope"])]]);
+    const handler = createRelayHttpHandler(freshRuntime(tokens), { logger });
+
+    const handshake = await handler(
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: { authorization: "Bearer dev-token", "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "handshake_envelope",
+          requestId: "r1",
+          body: {
+            kind: "handshake",
+            scopeId: "example-scope",
+            installationId: "install-1",
+            schemaVersion: 1,
+            schemaHash: "hash-1",
+            cursorEpoch: null,
+            lastRelaySeq: null,
+            acquireWriterFence: true,
+            writer: { writerId: "w:writer-1", writerEpoch: null, nextDeviceTxnSeq: 1, receiptAckSeq: 0 },
+            retiredWriter: null,
+          },
+        }),
+      }),
+    );
+    expect(handshake.status).toBe(200);
+    const handshakeBody = (await handshake.json()) as {
+      body: { epoch: string; writer: { writerFence: number } };
+    };
+
+    const push = await handler(
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: { authorization: "Bearer dev-token", "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "session_envelope",
+          scopeId: "example-scope",
+          sessionId: "session-1",
+          requestId: "r2",
+          body: {
+            kind: "push",
+            writerId: "w:writer-1",
+            writerFence: handshakeBody.body.writer.writerFence,
+            receiptAckSeq: 0,
+            attempt: {
+              protocolVersion: 1,
+              writerId: "w:writer-1",
+              deviceTxnSeq: 1,
+              txnId: "txn:1",
+              attemptNo: 0,
+              authoredEpoch: handshakeBody.body.epoch,
+              authoredSchemaGeneration: 0,
+              kind: "mutation",
+              ops: [{ kind: "set", table: 123, rowUid: null }],
+            },
+            attemptHash: "sha256:whatever",
+          },
+        }),
+      }),
+    );
+
+    expect(push.status).toBe(200);
+    const pushBody = (await push.json()) as {
+      body: { kind: string; receipt: { outcome: { kind: string; disposition: string; failedOpIndex: number } } };
+    };
+    expect(pushBody.body.kind).toBe("push_receipt");
+    expect(pushBody.body.receipt.outcome.kind).toBe("rejected");
+    expect(pushBody.body.receipt.outcome.disposition).toBe("malformed_op");
+    expect(pushBody.body.receipt.outcome.failedOpIndex).toBe(0);
+  });
+
+  it("returns 400 malformed_envelope, not 500, for a request too broken to identify", async () => {
+    const { logger } = captureLogger();
+    const tokens = new Map([["dev-token", authContext("dev-user", ["example-scope"])]]);
+    const handler = createRelayHttpHandler(freshRuntime(tokens), { logger });
+
+    const response = await handler(
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: { authorization: "Bearer dev-token", "content-type": "application/json" },
+        body: JSON.stringify({ kind: "not_a_real_kind", requestId: "r1" }),
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toBe("malformed_envelope");
+  });
+
+  it("never echoes an internal exception's message in a 500 response body", async () => {
+    const { logger } = captureLogger();
+    const runtime = {
+      handle: async () => {
+        throw new Error("a secret internal detail");
+      },
+    } as unknown as RelayRuntime<string>;
+    const handler = createRelayHttpHandler(runtime, { logger });
+
+    const response = await handler(
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: { authorization: "Bearer dev-token", "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "handshake_envelope",
+          requestId: "r1",
+          body: {
+            kind: "handshake",
+            scopeId: "example-scope",
+            installationId: "install-1",
+            schemaVersion: 1,
+            schemaHash: "hash-1",
+            cursorEpoch: null,
+            lastRelaySeq: null,
+            acquireWriterFence: false,
+            writer: null,
+            retiredWriter: null,
+          },
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(500);
+    const text = await response.text();
+    expect(text).not.toContain("a secret internal detail");
+    expect(JSON.parse(text)).toEqual({ error: "internal_error" });
   });
 });

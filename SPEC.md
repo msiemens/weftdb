@@ -1512,6 +1512,7 @@ Every other stored attempt outcome is terminal. The permanent rejections are the
 ```text
 hlc_reuse                    (§2.8, §4.6, §4.11)
 protocol_retry_cap_exceeded  (§3.11)
+malformed_op                 (§3.21)
 
 universal protocol-rule rejections such as the
 creator-UID rejections of §2.6 and a `set` against
@@ -1909,6 +1910,36 @@ When `CLIENT_RETRY_LIMIT` is exhausted:
 3. later writer transactions may proceed.
 
 `CLIENT_RETRY_LIMIT` should be configured well below `MAX_RETRYABLE_RECEIPTS_PER_SLOT`. That is guidance, not a protocol requirement: the relay never sees the client limit and cannot police it. A conforming client should never come near the relay ceiling. If it does, the ceiling's final permitted evaluation terminalizes the slot on its own (§3.11) and no client abort is required, because no open binding remains.
+
+### 3.21 Malformed request and operation content
+
+Every field of an incoming envelope is untrusted. Two distinct failures follow, at two distinct points.
+
+**The envelope itself cannot be interpreted.** The wire `kind` must be one of this protocol's defined request kinds, and every field this protocol requires of that kind must be present with the type this protocol assigns it — the relay checks wire shape, never application meaning (§1.2). If it does not, there is no `writer_id`, `device_txn_seq`, `txn_id`, or `attempt_no` to attribute a receipt to, so the request is refused before authentication and before any writer slot is touched:
+
+```text
+no receipt
+no processed_txn_seq advance
+no writer-slot change
+no synchronized-state mutation
+
+```
+
+This is not an outcome, for the same reason the non-outcome errors of §3.10 are not: nothing about relay state moved, so retrying the identical malformed request is always safe.
+
+**A recognized push whose operation content is malformed.** Once the envelope decodes into a `push` naming a real `(writer_id, device_txn_seq, txn_id, attempt_no, attempt_hash)`, it is a genuine attempt at that slot even if an entry of `ops` is not a well-formed `create`, `set`, `delete`, or `restore` — an unrecognized op kind, or a required field of the wrong shape (a `table` that is not a string, an `hlc` that is not a valid clock triple, and so on). The relay checks every op's shape before reading any op's content, in array order. The first structurally invalid op ends evaluation exactly as the first semantically rejected op would (§4.16): no later op is read, and no domain field or row register changes.
+
+The rejection this produces is evaluated at the same point in processing as `hlc_reuse` and the creator-UID rejections — under the writer's already-checked fence, epoch, and slot progression (§3.2–§3.8) — and it is the same kind of thing they are: a genuine terminal receipt.
+
+```text
+outcome.disposition     = malformed_op
+outcome.failed_op_index = index of the first structurally invalid op
+
+```
+
+`malformed_op` is therefore a permanent rejection (§3.10): one terminal receipt is stored, `processed_txn_seq` advances, the open-slot binding clears, and no domain field or row register changes. An exact retransmission of the same attempt hash returns the stored receipt rather than re-validating (§3.8); a corrected attempt is a new semantic body under the slot's next `attempt_no`.
+
+`malformed_op` is a wire-shape judgment only. A `table`/`field` name the application schema does not define, or a value the application schema would reject, is not malformed to a relay that does not know the schema (§1.2): a client that intentionally sends such content is the malicious-client case of §1.3, outside the convergence theorem, and is not what this rejection is for.
 
 ---
 

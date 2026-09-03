@@ -83,13 +83,9 @@ function asWrite(t: RelayTransition): { readonly nextState: RelayState; readonly
 /** No connection caused a sweep, so every connection on the scope hears it. */
 const NO_MOVER = "" as ClientId;
 
-/**
- * Best-effort scope for diagnostics. `decodeClientEnvelope` only checks
- * `kind`/`requestId`, so this must not throw: it runs before `handle` and
- * outside any `try`/`catch`.
- */
+/** Scope for diagnostics, from an already-decoded envelope. */
 export function envelopeScope(envelope: ClientEnvelope): ScopeId | undefined {
-  return envelope.kind === "handshake_envelope" ? envelope.body?.scopeId : envelope.scopeId;
+  return envelope.kind === "handshake_envelope" ? envelope.body.scopeId : envelope.scopeId;
 }
 
 /**

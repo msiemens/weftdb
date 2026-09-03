@@ -5,33 +5,17 @@
 
 import { randomUUID } from "node:crypto";
 import type { AuthContext } from "../../core/relay/index.ts";
-import type { ClientEnvelope, ClientId, RelayEnvelope, ScopeId } from "../../core/protocol/index.ts";
+import type { ClientId, RelayEnvelope, ScopeId } from "../../core/protocol/index.ts";
 import { envelopeScope, type Authenticator, type RelayResponseSink, type RelayRuntime } from "../runtime.ts";
 import { AuthenticationError } from "../auth/jwt.ts";
+import { decodeClientEnvelope, type ValidatedClientEnvelope } from "../envelope.ts";
 import { fromWireJson, toWireJson } from "../../shared/codec/envelope-json.ts";
 import { describeError, stderrLogger, type Logger } from "../log.ts";
 
-export { envelopeScope };
+export { envelopeScope, decodeClientEnvelope };
 
 // Re-exported so the socket hub can use the shared codec without importing `shared/codec`.
 export { fromWireJson, toWireJson };
-
-/**
- * Checks `kind` and `requestId` only. The core rejects malformed operation
- * content (`malformed_op`, etc.); this keeps garbage out of `RelayRuntime.handle`.
- */
-export function decodeClientEnvelope(body: unknown): ClientEnvelope {
-  const decoded = fromWireJson(body);
-  if (decoded === null || typeof decoded !== "object") throw new Error("request body is not an envelope object");
-  const kind = (decoded as { readonly kind?: unknown }).kind;
-  if (kind !== "handshake_envelope" && kind !== "session_envelope") {
-    throw new Error(`unknown envelope kind: ${String(kind)}`);
-  }
-  if (typeof (decoded as { readonly requestId?: unknown }).requestId !== "string") {
-    throw new Error("envelope is missing requestId");
-  }
-  return decoded as ClientEnvelope;
-}
 
 export function bearerToken(request: Request): string | undefined {
   const header = request.headers.get("authorization");
@@ -120,7 +104,7 @@ export function createRelayHttpHandler(
       return jsonResponse({ error: "bad_request", detail: describeError(error) }, 400);
     }
 
-    let envelope: ClientEnvelope;
+    let envelope: ValidatedClientEnvelope;
     try {
       envelope = decodeClientEnvelope(body);
     } catch (error) {
@@ -156,7 +140,7 @@ export function createRelayHttpHandler(
         requestId: envelope.requestId,
         error: describeError(error),
       });
-      return jsonResponse({ error: "internal_error", detail: describeError(error) }, 500);
+      return jsonResponse({ error: "internal_error" }, 500);
     }
 
     const [reply] = responses;

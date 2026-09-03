@@ -4,7 +4,7 @@
  * parameters supplied by the caller.
  */
 
-import { hlcEq, hlcGt, hlcLt } from "../protocol/index.ts";
+import { hlcEq, hlcGt, hlcLt, isMutationOp } from "../protocol/index.ts";
 import { bytesEqual, joinKey, KEY_SEP, without } from "../shared/index.ts";
 
 import type {
@@ -448,6 +448,10 @@ export function evalAttempt(
 ): StagedState {
   const st0 = initStagedState(state, maxCreatedRowSeq);
   const relaySeq = asRelaySeq(scope.relaySeq + 1);
+
+  // §3.21: a structurally invalid op is rejected before any op content is read.
+  const malformedIndex = ops.findIndex((op) => !isMutationOp(op));
+  if (malformedIndex !== -1) return reject(st0, "malformed_op", malformedIndex, "invalid_op_shape");
 
   // §6.1 future-clock rejection, before anything is applied.
   const ceiling = scope.safeRelayTimeMs + config.limits.maxClockSkewMs;

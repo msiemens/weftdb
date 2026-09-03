@@ -3,14 +3,20 @@
  * `RelayRuntime.handle` throwing must each log. A bad request drops only
  * that message; the connection stays open for other in-flight requests.
  */
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { describe, expect, it } from "vitest";
-import type { AuthContext } from "../../core/relay/index.ts";
-import type { ScopeId } from "../../core/protocol/index.ts";
-import type { Authenticator, RelayRuntime } from "../runtime.ts";
+import { createRelayProtocol, DEFAULT_RELAY_LIMITS, type AuthContext } from "../../core/relay/index.ts";
+import type { Epoch, ScopeId, SessionId } from "../../core/protocol/index.ts";
+import { digestCanonicalBytes } from "../../shared/codec/digest.ts";
+import { parseRowUid } from "../../shared/codec/row-uid.ts";
+import { InMemoryLinearizableStore } from "../persistence/in-memory.ts";
+import { RelayRuntime, type Authenticator } from "../runtime.ts";
+import { authContext, staticTokenAuthenticator } from "../http/handler.ts";
 import type { LogFields, LogLevel, Logger } from "../log.ts";
+import { decodeFrame } from "./frames.ts";
 import { RelaySocketHub, SOCKET_PROTOCOL, TOKEN_PROTOCOL_PREFIX } from "./hub.ts";
 
 class FakeSocket extends EventEmitter {
@@ -55,14 +61,18 @@ function fakeUpgradeRequest(token: string): IncomingMessage {
   } as unknown as IncomingMessage;
 }
 
-/** Masked (client-to-server) RFC 6455 text frame for payloads under 126 bytes. */
+/** Masked (client-to-server) RFC 6455 text frame, up to the 2-byte extended-length form. */
 function maskedTextFrame(payload: Buffer): Buffer {
-  if (payload.length >= 126) throw new Error("test helper only supports short payloads");
+  if (payload.length >= 65_536) throw new Error("test helper only supports payloads under 64KiB");
   const mask = Buffer.from([0x11, 0x22, 0x33, 0x44]);
   const masked = Buffer.alloc(payload.length);
   for (let index = 0; index < payload.length; index += 1)
     masked[index] = (payload[index] ?? 0) ^ (mask[index % 4] ?? 0);
-  return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]);
+  const header =
+    payload.length < 126
+      ? [0x81, 0x80 | payload.length]
+      : [0x81, 0x80 | 126, (payload.length >> 8) & 0xff, payload.length & 0xff];
+  return Buffer.concat([Buffer.from(header), mask, masked]);
 }
 
 const authenticator: Authenticator<string> = {
@@ -91,7 +101,25 @@ describe("RelaySocketHub diagnostics", () => {
     expect(accepted).toBe(true);
     expect(hub.size).toBe(1);
 
-    const envelope = Buffer.from(JSON.stringify({ kind: "handshake_envelope", requestId: "r1" }), "utf8");
+    const envelope = Buffer.from(
+      JSON.stringify({
+        kind: "handshake_envelope",
+        requestId: "r1",
+        body: {
+          kind: "handshake",
+          scopeId: "scope-a",
+          installationId: "install-1",
+          schemaVersion: 1,
+          schemaHash: "hash-1",
+          cursorEpoch: null,
+          lastRelaySeq: null,
+          acquireWriterFence: false,
+          writer: null,
+          retiredWriter: null,
+        },
+      }),
+      "utf8",
+    );
     socket.emit("data", maskedTextFrame(envelope));
     await flush();
 
@@ -181,5 +209,115 @@ describe("RelaySocketHub diagnostics", () => {
     expect(accepted?.level).toBe("info");
     expect(accepted?.fields?.subject).toBe("test-subject");
     expect(JSON.stringify(accepted?.fields)).not.toContain("dev-token");
+  });
+});
+
+function freshRuntime(): RelayRuntime<string> {
+  const tokens = new Map([["dev-token", authContext("test-subject", ["scope-a"])]]);
+  return new RelayRuntime<string>({
+    core: createRelayProtocol({
+      limits: DEFAULT_RELAY_LIMITS,
+      digest: digestCanonicalBytes,
+      parseRowUid,
+      mintEpoch: () => "epoch:test" as Epoch,
+    }),
+    store: new InMemoryLinearizableStore({ scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {} }),
+    authenticator: staticTokenAuthenticator(tokens),
+    sessions: { mint: () => randomUUID() as SessionId },
+    nowMs: () => Date.now(),
+  });
+}
+
+/**
+ * Decodes every unmasked (server-to-client) text frame written to the fake
+ * socket, skipping the raw HTTP upgrade response `upgrade()` writes first.
+ */
+function writtenEnvelopes(socket: FakeSocket): readonly unknown[] {
+  let buffer: Buffer = Buffer.concat(socket.written.slice(1));
+  const out: unknown[] = [];
+  for (;;) {
+    const read = decodeFrame(buffer, false);
+    if (read.status !== "frame") break;
+    out.push(JSON.parse(read.frame.payload.toString("utf8")));
+    buffer = read.rest;
+  }
+  return out;
+}
+
+describe("RelaySocketHub malformed request content", () => {
+  it("returns a terminal malformed_op receipt for a push whose op is structurally invalid, not a dropped message", async () => {
+    const { logger } = captureLogger();
+    const hub = new RelaySocketHub({ runtime: freshRuntime(), authenticator, logger, keepaliveMs: 0 });
+    const socket = new FakeSocket();
+    await hub.upgrade(fakeUpgradeRequest("dev-token"), socket as unknown as Duplex, Buffer.alloc(0));
+
+    const handshake = Buffer.from(
+      JSON.stringify({
+        kind: "handshake_envelope",
+        requestId: "r1",
+        body: {
+          kind: "handshake",
+          scopeId: "scope-a",
+          installationId: "install-1",
+          schemaVersion: 1,
+          schemaHash: "hash-1",
+          cursorEpoch: null,
+          lastRelaySeq: null,
+          acquireWriterFence: true,
+          writer: { writerId: "w:writer-1", writerEpoch: null, nextDeviceTxnSeq: 1, receiptAckSeq: 0 },
+          retiredWriter: null,
+        },
+      }),
+      "utf8",
+    );
+    socket.emit("data", maskedTextFrame(handshake));
+    await flush();
+
+    const [handshakeResponse] = writtenEnvelopes(socket) as [
+      { body: { epoch: string; writer: { writerFence: number } } },
+    ];
+    expect(handshakeResponse.body.epoch).toBeDefined();
+
+    const push = Buffer.from(
+      JSON.stringify({
+        kind: "session_envelope",
+        scopeId: "scope-a",
+        sessionId: "session-1",
+        requestId: "r2",
+        body: {
+          kind: "push",
+          writerId: "w:writer-1",
+          writerFence: handshakeResponse.body.writer.writerFence,
+          receiptAckSeq: 0,
+          attempt: {
+            protocolVersion: 1,
+            writerId: "w:writer-1",
+            deviceTxnSeq: 1,
+            txnId: "txn:1",
+            attemptNo: 0,
+            authoredEpoch: handshakeResponse.body.epoch,
+            authoredSchemaGeneration: 0,
+            kind: "mutation",
+            ops: [{ kind: "set", table: 123, rowUid: null }],
+          },
+          attemptHash: "sha256:whatever",
+        },
+      }),
+      "utf8",
+    );
+    socket.emit("data", maskedTextFrame(push));
+    await flush();
+
+    expect(hub.size).toBe(1);
+    expect(socket.destroyed).toBe(false);
+
+    const [, pushResponse] = writtenEnvelopes(socket) as [
+      unknown,
+      { body: { kind: string; receipt: { outcome: { kind: string; disposition: string; failedOpIndex: number } } } },
+    ];
+    expect(pushResponse.body.kind).toBe("push_receipt");
+    expect(pushResponse.body.receipt.outcome.kind).toBe("rejected");
+    expect(pushResponse.body.receipt.outcome.disposition).toBe("malformed_op");
+    expect(pushResponse.body.receipt.outcome.failedOpIndex).toBe(0);
   });
 });
