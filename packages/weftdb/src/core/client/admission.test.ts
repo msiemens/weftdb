@@ -20,7 +20,7 @@ import type {
 } from "../protocol/index.ts";
 import { receiveEnvelope } from "./admission.ts";
 import { emptyEphemeralState, freshAttempts, freshMutationBody } from "./records.ts";
-import type { ClientDurableState, ClientState, PendingTransaction } from "./types.ts";
+import type { ClientDurableState, ClientState, PendingTransaction, PersistedAttempt } from "./types.ts";
 
 const WRITER = "w1" as WriterId;
 const TXN = "txn:1" as TxnId;
@@ -105,6 +105,104 @@ function stateWithScan(txn: PendingTransaction): ClientState {
     },
   };
 }
+
+function attemptAt(attemptNo: AttemptNo): PersistedAttempt {
+  const semanticBody: PersistedAttempt["semanticBody"] = {
+    ...freshMutationBody({
+      writerId: WRITER,
+      deviceTxnSeq: 5 as DeviceTxnSeq,
+      txnId: TXN,
+      authoredEpoch: EPOCH,
+      authoredSchemaGeneration: 1 as SchemaGeneration,
+      ops: [],
+    }),
+    attemptNo,
+  };
+  return { attemptNo, semanticBody, attemptHash: attemptHashOf(semanticBody) };
+}
+
+function unprocessedTxn(attempts: readonly PersistedAttempt[]): PendingTransaction {
+  const current = attempts[attempts.length - 1];
+  return {
+    localTxnRecordId: "t1" as PendingTransaction["localTxnRecordId"],
+    logicalIntentId: "li:1" as PendingTransaction["logicalIntentId"],
+    writerId: WRITER,
+    deviceTxnSeq: 5 as DeviceTxnSeq,
+    txnId: TXN,
+    attempts,
+    slotState: { kind: "unprocessed", currentAttemptNo: current.attemptNo, latestEvaluatedAttemptNo: null },
+    opMetadata: [],
+    rebaseAttempts: 0,
+    skewAttempts: 0,
+    recoveryClassification: null,
+    explicitlyRecovered: false,
+    withdrawnTo: null,
+  };
+}
+
+function stateWithPush(txn: PendingTransaction, attemptNo: AttemptNo): ClientState {
+  return {
+    durable: baseDurable(txn),
+    ephemeral: {
+      ...emptyEphemeralState(),
+      sessionId: SESSION,
+      serverEpoch: EPOCH,
+      carriers: {
+        push: {
+          kind: "push",
+          requestId: REQUEST,
+          openedAtMs: 0,
+          writerId: WRITER,
+          deviceTxnSeq: 5 as DeviceTxnSeq,
+          attemptNo,
+        },
+      },
+    },
+  };
+}
+
+function attemptIdentityConflict(attemptNo: AttemptNo): Parameters<typeof receiveEnvelope>[1] {
+  return {
+    kind: "session_envelope",
+    scopeId: "scope1" as ClientState["durable"]["scopeId"],
+    sessionId: SESSION,
+    requestId: REQUEST,
+    body: {
+      kind: "attempt_identity_conflict",
+      writerId: WRITER,
+      deviceTxnSeq: 5 as DeviceTxnSeq,
+      attemptNo,
+      storedTxnId: "txn:other" as TxnId,
+      storedAttemptHash: "stored-hash" as AttemptHash,
+    },
+  };
+}
+
+describe("admitPushResponse: attempt_identity_conflict (§3.8 / §3.9)", () => {
+  it("diverges the slot when the conflict names the client's current attempt", () => {
+    const txn = unprocessedTxn([attemptAt(0 as AttemptNo)]);
+    const state = stateWithPush(txn, 0 as AttemptNo);
+    const result = receiveEnvelope(state, attemptIdentityConflict(0 as AttemptNo), { authoring: undefined, nowMs: 0 });
+
+    expect(result.state.durable.pendingTransactions["t1"]?.slotState.kind).toBe("diverged");
+  });
+
+  it("leaves the slot untouched when the conflict names an attempt older than the client's current one", () => {
+    const txn = unprocessedTxn([attemptAt(0 as AttemptNo), attemptAt(1 as AttemptNo)]);
+    const state = stateWithPush(txn, 0 as AttemptNo);
+    const result = receiveEnvelope(state, attemptIdentityConflict(0 as AttemptNo), { authoring: undefined, nowMs: 0 });
+
+    expect(result.state.durable.pendingTransactions["t1"]?.slotState).toEqual(txn.slotState);
+  });
+
+  it("diverges the slot when the conflict names an attempt above every attempt prepared locally", () => {
+    const txn = unprocessedTxn([attemptAt(0 as AttemptNo)]);
+    const state = stateWithPush(txn, 0 as AttemptNo);
+    const result = receiveEnvelope(state, attemptIdentityConflict(5 as AttemptNo), { authoring: undefined, nowMs: 0 });
+
+    expect(result.state.durable.pendingTransactions["t1"]?.slotState.kind).toBe("diverged");
+  });
+});
 
 describe("admitTxnStatus: receipt for an attempt this copy never prepared", () => {
   it("quarantines a retryable receipt for its own txnId as writer_diverged, rather than leaving the slot diverged forever", () => {

@@ -391,6 +391,28 @@ function admitPushResponse(
     if (repaired === null) return untouched;
     return notifying({ durable: repaired, ephemeral: closed.ephemeral });
   }
+  // §3.8 / §3.9.
+  if (body.kind === "attempt_identity_conflict") {
+    const found = findSlotRecord(closed.durable, body.writerId, body.deviceTxnSeq);
+    if (found === null) return untouched;
+    const [id, txn] = found;
+    const attempt = currentAttempt(txn);
+    if (attempt === null) return untouched;
+    if (body.attemptNo !== attempt.attemptNo) {
+      const prepared = txn.attempts.some((a) => a.attemptNo >= body.attemptNo);
+      if (!prepared && slotAcceptsOutcome(txn)) {
+        return divergeSlot(
+          closed,
+          id,
+          txn,
+          `attempt identity conflict for attempt ${String(body.attemptNo)}, above every attempt prepared locally`,
+        );
+      }
+      return untouched;
+    }
+    if (!slotAcceptsOutcome(txn)) return untouched;
+    return divergeSlot(closed, id, txn, `attempt identity conflict for attempt ${String(body.attemptNo)}`);
+  }
   if (body.kind !== "push_receipt") return untouched;
 
   const receipt = body.receipt;

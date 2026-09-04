@@ -14,7 +14,7 @@
  */
 
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -795,5 +795,84 @@ describe("the quarantine projection", () => {
       logicalIntentId: "intent:never-authored" as LogicalIntentId,
     };
     expect(await db.statusOf(stranger)).toEqual({ kind: "unknown", handle: stranger });
+  });
+});
+
+// §3.8 / §3.9 / §3.17.
+describe("a cloned writer identity colliding on the relay", () => {
+  it("diverges and quarantines instead of retrying the losing push forever", async () => {
+    const relay = startTestRelay();
+    relay.authorize("dev-token", "dev-user", ["scope-a"]);
+
+    const fileA = databaseFile("weft-clone-a");
+    const dbA = await openDatabase({
+      file: fileA,
+      scopeId: "scope-a",
+      credential: () => "dev-token",
+      relay: relay.transportFor(randomUUID() as ClientId, "dev-token"),
+    });
+    await until(
+      () =>
+        dbA.status().sessionEstablished && !dbA.status().resyncRequired && dbA.status().outstandingPhases.length === 0,
+      "dbA never reached a steady session",
+    );
+
+    await dbA.close();
+    const fileB = databaseFile("weft-clone-b");
+    copyFileSync(nodeSqliteFile(fileA, "scope-a"), nodeSqliteFile(fileB, "scope-a"));
+
+    const dbA2 = await openDatabase({
+      file: fileA,
+      namespace: "weft-a2",
+      scopeId: "scope-a",
+      credential: () => "dev-token",
+      relay: relay.transportFor(randomUUID() as ClientId, "dev-token"),
+    });
+    await until(
+      () =>
+        dbA2.status().sessionEstablished &&
+        !dbA2.status().resyncRequired &&
+        dbA2.status().outstandingPhases.length === 0,
+      "dbA2 never reached a steady session",
+    );
+    await dbA2.create("notes", { title: "from-A", body: "", pinned: false });
+    await until(() => dbA2.status().pendingIntentCount === 0, "A2's create never settled");
+
+    let pushCount = 0;
+    let capped = false;
+    const innerTransportB = relay.transportFor(randomUUID() as ClientId, "dev-token");
+    const boundedTransportB: RelayTransport = (context) => {
+      const inner = innerTransportB(context);
+      return {
+        send: (envelope) => {
+          if (!capped) return inner.send(envelope);
+          pushCount += 1;
+          if (pushCount > 5) return Promise.reject(new Error("transport capped after 5 retries"));
+          return inner.send(envelope);
+        },
+        subscribe: (listener) => inner.subscribe(listener),
+      };
+    };
+
+    const dbB = await openDatabase({
+      file: fileB,
+      namespace: "weft-b",
+      scopeId: "scope-a",
+      credential: () => "dev-token",
+      relay: boundedTransportB,
+    });
+    await until(
+      () =>
+        dbB.status().sessionEstablished && !dbB.status().resyncRequired && dbB.status().outstandingPhases.length === 0,
+      "dbB never reached a steady session",
+    );
+
+    capped = true;
+    await dbB.create("notes", { title: "from-B", body: "", pinned: false });
+
+    await until(() => dbB.status().quarantinedCount > 0, "dbB never quarantined the colliding write");
+
+    expect(pushCount).toBeLessThanOrEqual(5);
+    expect(dbB.status().quarantinedCount).toBeGreaterThan(0);
   });
 });
