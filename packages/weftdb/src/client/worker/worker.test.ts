@@ -87,6 +87,35 @@ class DelayedRowSource implements RowSource {
   }
 }
 
+/**
+ * Like `DelayedRowSource`, but reads `ids` before waiting out its delay, so a
+ * slow call's answer reflects the table as of when it was issued.
+ */
+class SnapshotDelayedRowSource implements RowSource {
+  readonly table = new Map<RowUid, LocalRow>();
+  readonly #delaysMs: number[];
+
+  constructor(delaysMs: readonly number[]) {
+    this.#delaysMs = [...delaysMs];
+  }
+
+  async select(query: { readonly tableName: TableName }): Promise<readonly RowUid[]> {
+    const ids = [...this.table.values()].filter((row) => row.tableName === query.tableName).map((row) => row.rowUid);
+    const delayMs = this.#delaysMs.shift() ?? 0;
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    return ids;
+  }
+
+  fetch(_tableName: TableName, rowUids: readonly RowUid[]): Promise<ReadonlyMap<RowUid, LocalRow>> {
+    const out = new Map<RowUid, LocalRow>();
+    for (const id of rowUids) {
+      const found = this.table.get(id);
+      if (found !== undefined) out.set(id, found);
+    }
+    return Promise.resolve(out);
+  }
+}
+
 const TABLE = "todos" as TableName;
 const QUERY: CompiledQuery = {
   sql: `select _weft_row_uid from todos where _weft_liveness_state = 'live'`,
@@ -369,6 +398,35 @@ describe("router, database, and mirror", () => {
 
     tabA.dispose();
     tabB.dispose();
+  });
+
+  it("a watch's stale reply does not overwrite a later watch on the same cacheKey", async () => {
+    const rowSource = new SnapshotDelayedRowSource([30, 0]);
+    rowSource.table.set("row-1" as RowUid, row(TABLE, "row-1" as RowUid, 0, "first"));
+    const host = new FakeDatabaseHost();
+    const router = new DatabaseRouter({
+      openDatabase: (): Promise<OpenedDatabase> =>
+        Promise.resolve({ host, rows: rowSource, schemaHash: SCHEMA_HASH, close: () => Promise.resolve() }),
+    });
+
+    const tab = connectTab(router);
+    await tab.hydrate();
+    const query = reactiveSqlQuery({ tableName: TABLE, query: QUERY });
+
+    const first = tab.watch(query);
+    await waitForTick();
+
+    tab.unwatch(query);
+    rowSource.table.set("row-2" as RowUid, row(TABLE, "row-2" as RowUid, 0, "second"));
+    const second = tab.watch(query);
+
+    await second;
+    expect(tab.select(query)).toEqual(["row-1", "row-2"]);
+
+    await first;
+    expect(tab.select(query)).toEqual(["row-1", "row-2"]);
+
+    tab.dispose();
   });
 
   it("answers a watch queued before hydrate resolves", async () => {

@@ -104,7 +104,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
     }
     const entry: MirrorWatch = { query, refs: 1, ready: Promise.resolve() };
     this.#watched.set(query.cacheKey, entry);
-    entry.ready = this.#register(query);
+    entry.ready = this.#register(query, entry);
     return entry.ready;
   }
 
@@ -306,7 +306,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
     this.#debugEnabled = reply.debug === true;
   }
 
-  async #register(query: ReactiveSqlQuery): Promise<void> {
+  async #register(query: ReactiveSqlQuery, entry: MirrorWatch): Promise<void> {
     let reply: WorkerWatchResult;
     try {
       reply = (await this.#transport.request({
@@ -319,8 +319,8 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
       if (!this.#disposed) this.#onError(error instanceof Error ? error : new Error(String(error)));
       return;
     }
-    // Unwatched before registration completed; drop the answer.
-    if (!this.#watched.has(query.cacheKey)) return;
+    // Superseded by an unwatch, or by a later watch() of the same cacheKey; drop the answer.
+    if (this.#watched.get(query.cacheKey) !== entry) return;
     this.#applyRows(reply.rows);
     this.#results.set(query.cacheKey, reply.ids);
     this.engine.notify();
