@@ -18,10 +18,11 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import type { AuthContext } from "../../core/relay/index.ts";
 import type { ClientId, RelayEnvelope, ScopeId } from "../../core/protocol/index.ts";
-import type { Authenticator, RelayResponseSink, RelayRuntime } from "../runtime.ts";
+import { envelopeScope, type Authenticator, type RelayResponseSink, type RelayRuntime } from "../runtime.ts";
 import { AuthenticationError } from "../auth/jwt.ts";
 import { decodeClientEnvelope, type ValidatedClientEnvelope } from "../envelope.ts";
-import { envelopeScope, responseOutcome, toWireJson } from "../http/handler.ts";
+import { responseOutcome } from "../http/handler.ts";
+import { toWireJson } from "../../shared/codec/envelope-json.ts";
 import { describeError, stderrLogger, type Logger } from "../log.ts";
 import { FragmentAccumulator } from "./fragment.ts";
 import {

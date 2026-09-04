@@ -147,44 +147,81 @@ export function lintAdditiveEvolution(from: SchemaDefinition, to: SchemaDefiniti
 // Client DDL
 // ===========================================================================
 
+/**
+ * One internal column repeated per declared field: name, DDL suffix (applied
+ * to the quoted column name), and Kysely TS type. `internalColumnNames`,
+ * `internalColumnDdl`, and `typeFields` all derive from this and
+ * `FIXED_INTERNAL_COLUMNS` so the column set is declared once.
+ */
+interface PerFieldInternalColumn {
+  readonly nameFor: (fieldName: string) => string;
+  readonly matches: (columnName: string) => boolean;
+  readonly ddl: (quotedName: string) => string;
+  readonly tsType: string;
+}
+
+const PER_FIELD_INTERNAL_COLUMNS: readonly PerFieldInternalColumn[] = [
+  {
+    nameFor: (field) => `_weft_present_${field}`,
+    matches: (name) => name.startsWith("_weft_present_"),
+    ddl: (q) => `${q} INTEGER NOT NULL DEFAULT 0 CHECK (${q} IN (0,1))`,
+    tsType: "0 | 1",
+  },
+  {
+    nameFor: (field) => `_weft_relay_${field}`,
+    matches: (name) => name.startsWith("_weft_relay_") && !name.startsWith("_weft_relay_hlc_"),
+    ddl: (q) => `${q} BLOB`,
+    tsType: "Uint8Array | null",
+  },
+  {
+    nameFor: (field) => `_weft_relay_hlc_${field}`,
+    matches: (name) => name.startsWith("_weft_relay_hlc_"),
+    ddl: (q) => `${q} TEXT`,
+    tsType: "string | null",
+  },
+];
+
+/** One internal column common to every table, independent of declared fields. */
+interface FixedInternalColumn {
+  readonly name: string;
+  readonly ddl: (quotedName: string) => string;
+  readonly tsType: string;
+}
+
+const FIXED_INTERNAL_COLUMNS: readonly FixedInternalColumn[] = [
+  {
+    name: "_weft_relay_liveness_state",
+    ddl: (q) => `${q} TEXT CHECK (${q} IS NULL OR ${q} IN ('live','deleted'))`,
+    tsType: `"live" | "deleted" | null`,
+  },
+  { name: "_weft_relay_liveness_hlc", ddl: (q) => `${q} TEXT`, tsType: "string | null" },
+  { name: "_weft_row_server_seq", ddl: (q) => `${q} INTEGER`, tsType: "number | null" },
+  { name: "_weft_tombstone_seq", ddl: (q) => `${q} INTEGER`, tsType: "number | null" },
+  { name: "_weft_rev", ddl: (q) => `${q} INTEGER NOT NULL DEFAULT 0`, tsType: "number" },
+  { name: "_weft_dirty", ddl: (q) => `${q} INTEGER NOT NULL DEFAULT 0`, tsType: "number" },
+  {
+    name: "_weft_liveness_state",
+    ddl: (q) => `${q} TEXT NOT NULL DEFAULT 'live' CHECK (${q} IN ('live','deleted'))`,
+    tsType: `"live" | "deleted"`,
+  },
+  { name: "_weft_deleted_hlc", ddl: (q) => `${q} TEXT`, tsType: "string | null" },
+];
+
 /** Internal (non-domain) column names common to every table, in DDL order. */
 function internalColumnNames(fieldNames: readonly string[]): readonly string[] {
   return [
-    ...fieldNames.flatMap((name) => [`_weft_present_${name}`, `_weft_relay_${name}`, `_weft_relay_hlc_${name}`]),
-    "_weft_relay_liveness_state",
-    "_weft_relay_liveness_hlc",
-    "_weft_row_server_seq",
-    "_weft_tombstone_seq",
-    "_weft_rev",
-    "_weft_dirty",
-    "_weft_liveness_state",
-    "_weft_deleted_hlc",
+    ...fieldNames.flatMap((name) => PER_FIELD_INTERNAL_COLUMNS.map((column) => column.nameFor(name))),
+    ...FIXED_INTERNAL_COLUMNS.map((column) => column.name),
   ];
 }
 
 function internalColumnDdl(name: string): string {
-  switch (name) {
-    case "_weft_row_server_seq":
-    case "_weft_tombstone_seq":
-      return `${quoteIdent(name)} INTEGER`;
-    case "_weft_rev":
-      return `${quoteIdent(name)} INTEGER NOT NULL DEFAULT 0`;
-    case "_weft_dirty":
-      return `${quoteIdent(name)} INTEGER NOT NULL DEFAULT 0`;
-    case "_weft_liveness_state":
-      return `${quoteIdent(name)} TEXT NOT NULL DEFAULT 'live' CHECK (${quoteIdent(name)} IN ('live','deleted'))`;
-    case "_weft_relay_liveness_state":
-      return `${quoteIdent(name)} TEXT CHECK (${quoteIdent(name)} IS NULL OR ${quoteIdent(name)} IN ('live','deleted'))`;
-    case "_weft_relay_liveness_hlc":
-    case "_weft_deleted_hlc":
-      return `${quoteIdent(name)} TEXT`;
-    default:
-      if (name.startsWith("_weft_present_")) {
-        return `${quoteIdent(name)} INTEGER NOT NULL DEFAULT 0 CHECK (${quoteIdent(name)} IN (0,1))`;
-      }
-      // `_weft_relay_<field>` (BLOB value) and `_weft_relay_hlc_<field>` (TEXT).
-      return name.startsWith("_weft_relay_hlc_") ? `${quoteIdent(name)} TEXT` : `${quoteIdent(name)} BLOB`;
-  }
+  const quoted = quoteIdent(name);
+  const fixed = FIXED_INTERNAL_COLUMNS.find((column) => column.name === name);
+  if (fixed !== undefined) return fixed.ddl(quoted);
+  const perField = PER_FIELD_INTERNAL_COLUMNS.find((column) => column.matches(name));
+  if (perField === undefined) throw new Error(`unknown internal column: ${name}`);
+  return perField.ddl(quoted);
 }
 
 export function generateClientDdl(schema: SchemaDefinition): string {
@@ -301,19 +338,10 @@ function typeFields(collection: CollectionDefinition): string {
     ...fields.map(([name, field]) => `    ${propertyName(name)}: ${tsType(field)};`),
   ];
   const internal = [
-    ...fields.flatMap(([name]) => [
-      `    ${propertyName(`_weft_present_${name}`)}: 0 | 1;`,
-      `    ${propertyName(`_weft_relay_${name}`)}: Uint8Array | null;`,
-      `    ${propertyName(`_weft_relay_hlc_${name}`)}: string | null;`,
-    ]),
-    `    ${propertyName("_weft_relay_liveness_state")}: "live" | "deleted" | null;`,
-    `    ${propertyName("_weft_relay_liveness_hlc")}: string | null;`,
-    `    ${propertyName("_weft_row_server_seq")}: number | null;`,
-    `    ${propertyName("_weft_tombstone_seq")}: number | null;`,
-    `    ${propertyName("_weft_rev")}: number;`,
-    `    ${propertyName("_weft_dirty")}: number;`,
-    `    ${propertyName("_weft_liveness_state")}: "live" | "deleted";`,
-    `    ${propertyName("_weft_deleted_hlc")}: string | null;`,
+    ...fields.flatMap(([name]) =>
+      PER_FIELD_INTERNAL_COLUMNS.map((column) => `    ${propertyName(column.nameFor(name))}: ${column.tsType};`),
+    ),
+    ...FIXED_INTERNAL_COLUMNS.map((column) => `    ${propertyName(column.name)}: ${column.tsType};`),
   ];
   return [...domain, ...internal].join("\n");
 }

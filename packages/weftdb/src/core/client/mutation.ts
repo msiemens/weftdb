@@ -39,6 +39,7 @@ import { hlcLt } from "../protocol/index.ts";
 
 import { emitHlcRun } from "./hlc.ts";
 import {
+  bumpRevision,
   currentAttempt,
   fieldKeyOf,
   freshAttempts,
@@ -49,7 +50,6 @@ import {
   rowKeyOf,
 } from "./records.ts";
 import {
-  bumpRevision,
   type ApplicationOverlay,
   type ClientAuthoringConfig,
   type ClientDurableState,
@@ -806,7 +806,7 @@ export function heldIntentAdmits(
 
 /**
  * §2.12. Accept a local mutation while authoring is paused, which is the axis
- * distinct from §3.13's transmission pause (`transmissionPaused` in `types.ts`).
+ * distinct from §3.13's transmission pause (`transmissionPaused` in `sync.ts`).
  *
  * The domain change commits and the intent is recorded durably with no
  * semantic attempt; §7.13 is satisfied because both land in one local

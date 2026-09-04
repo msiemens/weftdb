@@ -19,9 +19,8 @@ import type {
   WriterId,
 } from "../protocol/index.ts";
 import { receiveEnvelope } from "./admission.ts";
-import { freshAttempts, freshMutationBody } from "./records.ts";
+import { emptyEphemeralState, freshAttempts, freshMutationBody } from "./records.ts";
 import type { ClientDurableState, ClientState, PendingTransaction } from "./types.ts";
-import { emptyEphemeralState } from "./types.ts";
 
 const WRITER = "w1" as WriterId;
 const TXN = "txn:1" as TxnId;

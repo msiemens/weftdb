@@ -14,12 +14,11 @@
 
 import type { Epoch, TxnStatusResponse } from "../protocol/index.ts";
 
-import { currentAttempt, isSettled } from "./records.ts";
+import { bumpRevision, currentAttempt, isSettled } from "./records.ts";
 import { quarantineOf, reconcileUnownedOverlay } from "./shadow.ts";
 import { dependencyClosure } from "./retry.ts";
 
 import {
-  bumpRevision,
   type ClientDurableState,
   type PendingTransaction,
   type QuarantinedIntent,

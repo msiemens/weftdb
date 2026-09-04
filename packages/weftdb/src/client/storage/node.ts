@@ -16,6 +16,7 @@ import type { RelayTransport } from "../transport/relay.ts";
 import type { TimerScheduler } from "../runtime.ts";
 import { weftDatabaseKey } from "./database-key.ts";
 import { KeyedPool } from "../shared/keyed-pool.ts";
+import { pooledConnector } from "../shared/pooled-connector.ts";
 
 export interface NodeSqliteOptions {
   /** Database file. `:memory:` for a throwaway. */
@@ -27,11 +28,6 @@ export interface NodeSqliteOptions {
   readonly sync?: SqliteConnectorOptions["sync"];
   readonly timers?: TimerScheduler;
   readonly nowMs?: () => number;
-}
-
-interface Opened {
-  readonly database: SqliteExecutor;
-  readonly connect: Connector;
 }
 
 /**
@@ -47,49 +43,30 @@ interface Opened {
  * `nodeSqliteFile` says where each scope lands, whatever order they open in.
  */
 export function nodeSqlite(options: NodeSqliteOptions): Connector {
-  const pool = new KeyedPool<Opened>();
+  const pool = new KeyedPool<SqliteExecutor>();
 
   return async (identity, schema, openOptions) => {
     const path = nodeSqliteFile(options.file, identity.scopeId);
     const key = weftDatabaseKey(identity.scopeId, identity.namespace);
 
-    const handle = await pool.acquire(
+    return pooledConnector(
+      pool,
       key,
-      async () => {
-        const database = openSqliteExecutor(path);
-        const connect = sqlite({
+      async () => openSqliteExecutor(path),
+      (database) => {
+        database.close();
+        return Promise.resolve();
+      },
+      (database) =>
+        sqlite({
           executor: asyncSqlExecutor(database),
           definition: options.definition,
           relay: options.relay,
           ...(options.sync === undefined ? {} : { sync: options.sync }),
           ...(options.timers === undefined ? {} : { timers: options.timers }),
           ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
-        });
-        return { database, connect };
-      },
-      (opened) => {
-        opened.database.close();
-        return Promise.resolve();
-      },
-    );
-
-    let connection: Awaited<ReturnType<Connector>>;
-    try {
-      connection = await handle.value.connect(identity, schema, openOptions);
-    } catch (error) {
-      // A refused runtime (or any other open failure) must not strand the
-      // file handle when no other caller holds it.
-      await handle.release();
-      throw error;
-    }
-
-    return {
-      ...connection,
-      dispose: async () => {
-        await connection.dispose();
-        await handle.release();
-      },
-    };
+        }),
+    )(identity, schema, openOptions);
   };
 }
 

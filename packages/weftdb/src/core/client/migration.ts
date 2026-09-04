@@ -14,6 +14,7 @@ import type { CreatorRowSeq, DeviceTxnSeq, Epoch, Hlc, MutationOp, RowUid, Write
 import { emissionFloor, emitCorrectedHlc } from "./hlc.ts";
 import { ackCandidateFor } from "./sync.ts";
 import {
+  bumpRevision,
   lastMutationOps,
   freshAttempts,
   freshMutationBody,
@@ -23,7 +24,6 @@ import {
   rowKeyOf,
 } from "./records.ts";
 import {
-  bumpRevision,
   type ClientAuthoringConfig,
   type ClientDurableState,
   type PendingTransaction,

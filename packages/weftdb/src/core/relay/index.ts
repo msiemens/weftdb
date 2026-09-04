@@ -11,4 +11,4 @@ export * from "./schema.ts";
 export * from "./handshake.ts";
 export * from "./retirement.ts";
 export * from "./status.ts";
-export * from "./core.ts";
+export * from "./driver.ts";

@@ -1,5 +1,5 @@
 /**
- * Scope isolation, structural (see `relay/core.ts::entriesInScope`,
+ * Scope isolation, structural (see `relay/keys.ts::entriesInScope`,
  * `applyAckWatermark`, `relayTxnStatus`, `shared/keys.ts::KEY_SEP`).
  *
  * A request naming scope A must never read or write scope B's state, and a
@@ -441,7 +441,7 @@ function assertScopeNeverLeaks(active: ScopeId): void {
   assertOtherUntouched("a pull and a snapshot");
 }
 
-describe("scope isolation (relay/core.ts, shared/keys.ts)", () => {
+describe("scope isolation (relay/keys.ts, shared/keys.ts)", () => {
   test("a workload against scope A never reads or writes scope B", () => {
     assertScopeNeverLeaks(SCOPE_A);
   });

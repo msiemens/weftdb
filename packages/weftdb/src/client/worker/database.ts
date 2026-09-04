@@ -8,6 +8,7 @@
  */
 import type { DatabaseHost } from "../host.ts";
 import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
+import { joinKey } from "../../core/shared/index.ts";
 import { reactiveSqlQuery, type LocalRow, type ReactiveSqlQuery } from "../query/index.ts";
 import type { RowSource } from "../query/index.ts";
 import type { CompiledQuery } from "../query/index.ts";
@@ -317,7 +318,7 @@ export class SharedDatabase {
 
     const ids = await this.#rows.select(query);
     const fetched = ids.length === 0 ? new Map<RowUid, LocalRow>() : await this.#rows.fetch(tableName, ids);
-    for (const key of fetched.keys()) this.#knownRowKeys.add(`${tableName}\0${key}`);
+    for (const key of fetched.keys()) this.#knownRowKeys.add(joinKey(tableName, key));
     return { ids, rows: [...fetched.values()] };
   }
 
@@ -365,7 +366,7 @@ export class SharedDatabase {
     for (const [tableName, ids] of byTable) {
       if (ids.length === 0) continue;
       const fetched = await this.#rows.fetch(tableName, ids);
-      for (const [rowUid, row] of fetched) allRows.set(`${tableName}\0${rowUid}`, row);
+      for (const [rowUid, row] of fetched) allRows.set(joinKey(tableName, rowUid), row);
     }
 
     const nextKnownKeys = new Set(allRows.keys());

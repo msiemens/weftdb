@@ -18,6 +18,7 @@ import { weftDatabaseKey } from "../storage/database-key.ts";
 import { sqlite, type SqliteConnectorOptions } from "./sqlite.ts";
 import type { RelayTransport } from "../transport/relay.ts";
 import { KeyedPool } from "../shared/keyed-pool.ts";
+import { pooledConnector } from "../shared/pooled-connector.ts";
 
 type OpenExecutor = (name: string) => Promise<WebSqliteExecutor>;
 
@@ -75,37 +76,22 @@ export function browserSqlite(options: BrowserSqliteOptions): Connector {
     const openExecutor = await building;
     const key = options.name ?? weftDatabaseKey(identity.scopeId, identity.namespace);
 
-    const handle = await pool.acquire(
+    // This connector owns the executor; `sqlite` must not close it. Release
+    // the handle and VFS on last close so HMR does not leak them.
+    return pooledConnector(
+      pool,
       key,
       () => openExecutor(key),
       (executor) => executor.close(),
-    );
-    const connect = sqlite({
-      executor: handle.value,
-      definition: options.definition,
-      relay: options.relay,
-      ...(options.sync === undefined ? {} : { sync: options.sync }),
-      ...(options.timers === undefined ? {} : { timers: options.timers }),
-      ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
-    });
-    let connection: Awaited<ReturnType<typeof connect>>;
-    try {
-      connection = await connect(identity, schema, openOptions);
-    } catch (error) {
-      // A refused runtime (or any other open failure) must not strand a
-      // freshly opened executor nobody else holds.
-      await handle.release();
-      throw error;
-    }
-
-    // This connector owns the executor; `sqlite` must not close it. Release
-    // the handle and VFS on last close so HMR does not leak them.
-    return {
-      ...connection,
-      dispose: async () => {
-        await connection.dispose();
-        await handle.release();
-      },
-    };
+      (executor) =>
+        sqlite({
+          executor,
+          definition: options.definition,
+          relay: options.relay,
+          ...(options.sync === undefined ? {} : { sync: options.sync }),
+          ...(options.timers === undefined ? {} : { timers: options.timers }),
+          ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+        }),
+    )(identity, schema, openOptions);
   };
 }

@@ -20,13 +20,14 @@ import {
   atBootstrapCursor,
   advanceStatusScan,
   beginStatusScan,
+  carrierOf,
   closeCarrier,
   restartSession,
   restartStatusScan,
 } from "./sync.ts";
 import { inboxRecoverableSet, openEpochWriter } from "./migration.ts";
 import { retryStaleSchemaGeneration } from "./retry.ts";
-import { currentAttempt } from "./records.ts";
+import { bumpRevision, currentAttempt, noTransition } from "./records.ts";
 import {
   applyPullShadow,
   applySnapshotShadow,
@@ -38,8 +39,6 @@ import {
 import { applyClassification, classifyFromTxnStatus, inboxHeldIntents, reclassifyForEpoch } from "./classification.ts";
 
 import {
-  bumpRevision,
-  carrierOf,
   type ActiveCarrier,
   type CarrierKind,
   type ClientAuthoringConfig,
@@ -116,7 +115,7 @@ interface AuthoringContext {
 }
 
 export function receiveEnvelope(state: ClientState, envelope: RelayEnvelope, ctx: AuthoringContext): ClientTransition {
-  const unchanged: ClientTransition = { state, effects: [], durableChanged: false };
+  const unchanged: ClientTransition = noTransition(state);
 
   if (envelope.kind === "handshake_envelope") {
     // §5.1: a handshake predates the session, so request id and expected
@@ -131,14 +130,10 @@ export function receiveEnvelope(state: ClientState, envelope: RelayEnvelope, ctx
     // notice costs one pull that finds nothing.
     if (envelope.scopeId !== state.durable.scopeId) return unchanged;
     if (state.ephemeral.advanceNotified) return unchanged;
-    return {
-      state: {
-        durable: state.durable,
-        ephemeral: { ...state.ephemeral, advanceNotified: true },
-      },
-      effects: [],
-      durableChanged: false,
-    };
+    return noTransition({
+      durable: state.durable,
+      ephemeral: { ...state.ephemeral, advanceNotified: true },
+    });
   }
 
   if (state.ephemeral.sessionId === null) return unchanged;
@@ -166,11 +161,7 @@ export function receiveEnvelope(state: ClientState, envelope: RelayEnvelope, ctx
 
   // §5.1: the response matched the outstanding carrier, so the carrier closes
   // whether or not the payload is interpreted.
-  return {
-    state: closeCarrier(state, phase),
-    effects: [],
-    durableChanged: false,
-  };
+  return noTransition(closeCarrier(state, phase));
 }
 
 function admitPull(
@@ -209,7 +200,7 @@ function admitPull(
     return notifying(needsHandshake ? restartSession(withDurable) : withDurable);
   }
   if (!admittedPull(state, carrier, body)) {
-    return { state, effects: [], durableChanged: false };
+    return noTransition(state);
   }
   // One atomic local transaction: shadow application, floor processing, then
   // transaction-granular reconciliation (§5.9, §5.10, §5.19).
@@ -239,11 +230,7 @@ function admitSnapshot(
     // unconditionally. Retrying the same target would loop forever, because
     // the target comes from the last handshake, and only a new handshake can
     // move it (§3.5, §7.5).
-    return {
-      state: restartSession(state),
-      effects: [],
-      durableChanged: false,
-    };
+    return noTransition(restartSession(state));
   }
   const applied = applySnapshotShadow(state.durable, body);
   if (body.epoch === state.durable.shadowEpoch) {
@@ -359,11 +346,7 @@ function admitPushResponse(
   ctx: AuthoringContext,
 ): ClientTransition {
   const closed = closeCarrier(state, "push");
-  const untouched: ClientTransition = {
-    state: closed,
-    effects: [],
-    durableChanged: false,
-  };
+  const untouched: ClientTransition = noTransition(closed);
 
   // §3.10: which errors do not consume the slot. `missing_predecessor`, a
   // stale fence, schema or epoch mismatch, `attempt_identity_conflict`,
@@ -482,7 +465,7 @@ function admitTxnStatus(
   const closed = closeCarrier(state, "txn_status");
   const scan = state.ephemeral.statusScan;
   if (scan === null || scan.fence === null || carrier.kind !== "txn_status") {
-    return { state: closed, effects: [], durableChanged: false };
+    return noTransition(closed);
   }
 
   // Slot comes from the carrier. Receipt-bearing variants of
@@ -494,17 +477,13 @@ function admitTxnStatus(
     // The record went away under the scan. Advance past the id the scan asked
     // about rather than passing nothing, or `pending` never drains and the
     // writer stays paused.
-    return {
-      state: advanceStatusScan(closed, scan.pending[0] ?? ""),
-      effects: [],
-      durableChanged: false,
-    };
+    return noTransition(advanceStatusScan(closed, scan.pending[0] ?? ""));
   }
   const [id, txn] = found;
 
   // The read must have happened under this procedure's fence.
   if (body.disposition === "stale_writer_fence") {
-    return { state: restartStatusScan(closed), effects: [], durableChanged: false };
+    return noTransition(restartStatusScan(closed));
   }
 
   // §3.9 / §3.17 step 3: this receipt names the local transaction (`txnId`
@@ -554,7 +533,7 @@ function admitTxnStatus(
   if (classification === null) {
     // Inconclusive, or an ordinary outcome the slot already accounts for.
     // Either way this record is done with the scan and nothing is recorded.
-    return { state: advanced, effects: [], durableChanged: false };
+    return noTransition(advanced);
   }
 
   // §3.18 owns an epoch replacement, and its first step is installing the
@@ -566,7 +545,7 @@ function admitTxnStatus(
   // abandoned epoch too. `replaceEpoch` inboxes this record and opens a
   // replacement writer once the snapshot arrives.
   if (body.disposition === "unknown_after_epoch_reset" && slotStillOpen(state.durable, txn)) {
-    return { state: advanced, effects: [], durableChanged: false };
+    return noTransition(advanced);
   }
 
   const effect = applyClassification(txn, classification, state.durable.shadowEpoch);
@@ -636,7 +615,7 @@ function admitRetireWriter(
     };
   }
   const authoring = ctx.authoring;
-  if (authoring === undefined) return { state: closed, effects: [], durableChanged: false };
+  if (authoring === undefined) return noTransition(closed);
 
   // §2.1: a new writer is created when the old one was explicitly retired.
   // Transaction sequence begins at 1; fresh creation namespace.

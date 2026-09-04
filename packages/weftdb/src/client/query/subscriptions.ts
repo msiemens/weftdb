@@ -7,6 +7,7 @@
  * `ReadonlyMap<string, LocalRow>` from `ChangeSet`s.
  */
 import type { FieldName, LivenessState, RowUid, TableName } from "../../core/protocol/index.ts";
+import { joinKey } from "../../core/shared/index.ts";
 import type { AsyncSqlExecutor, SqlStatement, SqlValue } from "../../shared/sql/executor.ts";
 import { queryCacheKey, type CompiledQuery, type QueryBuilderLike } from "./compiled.ts";
 import { LIVENESS_STATE_COLUMN } from "./kysely.ts";
@@ -89,7 +90,7 @@ export class RowIdentityCache {
 
   materialize(row: LocalRow): MaterializedRow {
     // Include tableName so uids from different tables cannot collide.
-    const key = `${row.tableName}\0${row.rowUid}`;
+    const key = joinKey(row.tableName, row.rowUid);
     const cached = this.#rows.get(key);
     if (cached?.rev === row.rev) return cached.row;
     const materialized = Object.freeze({
@@ -125,7 +126,7 @@ export class SubscriptionEngine {
     const nextRows: MaterializedRow[] = [];
     // Materialize only live rows that are already in the cache.
     for (const rowUid of select(query) ?? NO_IDS) {
-      const row = rows.get(`${query.tableName}\0${rowUid}`);
+      const row = rows.get(joinKey(query.tableName, rowUid));
       if (row !== undefined && isLive(row)) nextRows.push(this.#rowCache.materialize(row));
     }
 

@@ -11,6 +11,7 @@ import type {
   Epoch,
   FieldAddress,
   MutationOp,
+  Revision,
   RowAddress,
   SchemaGeneration,
   SemanticAttemptBody,
@@ -24,6 +25,9 @@ import {
   type ApplicationOverlay,
   type ClientAuthoringConfig,
   type ClientDurableState,
+  type ClientState,
+  type ClientTransition,
+  type EphemeralState,
   type LocalOpMetadata,
   type PendingTransaction,
   type PersistedAttempt,
@@ -42,6 +46,12 @@ import {
 export const rowKeyOf = (row: RowAddress): string => joinKey(row.table, row.rowUid);
 
 export const fieldKeyOf = (field: FieldAddress): string => joinKey(field.table, field.rowUid, field.field);
+
+/** Durable revision counter, advanced by one on every durable change. */
+export const bumpRevision = (revision: Revision): Revision => ((revision as number) + 1) as Revision;
+
+/** The transition that leaves `state` as given, with no effects and nothing durable to persist. */
+export const noTransition = (state: ClientState): ClientTransition => ({ state, effects: [], durableChanged: false });
 
 // =====================================================================
 // Views over local transaction storage (§2.12)
@@ -158,6 +168,22 @@ export function txnRowKeys(txn: PendingTransaction): ReadonlySet<string> {
 // =====================================================================
 // Fresh protocol incarnation (`mutation.ts` §7.13, `migration.ts` §3.16/§3.17)
 // =====================================================================
+
+export function emptyEphemeralState(): EphemeralState {
+  return {
+    sessionId: null,
+    carriers: {},
+    statusScan: null,
+    online: true,
+    knownRelayHead: null,
+    advanceNotified: false,
+    pullRequested: false,
+    lastPullAtMs: null,
+    nextRequestSeq: 0,
+    lastRequestKind: null,
+    serverEpoch: null,
+  };
+}
 
 /** §3.8 a freshly authored slot has no relay binding at all. */
 export function freshSlotState(): SlotState {

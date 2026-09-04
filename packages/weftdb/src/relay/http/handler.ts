@@ -12,10 +12,9 @@ import { decodeClientEnvelope, type ValidatedClientEnvelope } from "../envelope.
 import { fromWireJson, toWireJson } from "../../shared/codec/envelope-json.ts";
 import { describeError, stderrLogger, type Logger } from "../log.ts";
 
-export { envelopeScope, decodeClientEnvelope };
+export { decodeClientEnvelope };
 
-// Re-exported so the socket hub can use the shared codec without importing `shared/codec`.
-export { fromWireJson, toWireJson };
+export { fromWireJson };
 
 export function bearerToken(request: Request): string | undefined {
   const header = request.headers.get("authorization");

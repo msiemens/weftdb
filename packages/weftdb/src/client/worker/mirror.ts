@@ -12,6 +12,7 @@ import type {
   QuarantineDecision,
 } from "../../core/client/index.ts";
 import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
+import { joinKey } from "../../core/shared/index.ts";
 import {
   sameSyncStatus,
   type ChangeSet,
@@ -368,7 +369,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
    */
   #applyRows(incoming: readonly LocalRow[]): void {
     for (const row of incoming) {
-      const key = `${row.tableName}\0${row.rowUid}`;
+      const key = joinKey(row.tableName, row.rowUid);
       const existing = this.rows.get(key);
       if (existing !== undefined && existing.rev > row.rev) continue;
       this.rows.set(key, row);

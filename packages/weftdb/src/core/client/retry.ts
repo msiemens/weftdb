@@ -22,11 +22,16 @@ import type {
 
 import { hlcEq, hlcLt } from "../protocol/index.ts";
 import { emitCorrectedHlc } from "./hlc.ts";
-import { currentAttempt, fieldKeyOf, firstPendingBySeq, isSettled, opMetaAt, rowKeyOf } from "./records.ts";
 import {
   bumpRevision,
-  pendKey,
-  retargetPendingRefs,
+  currentAttempt,
+  fieldKeyOf,
+  firstPendingBySeq,
+  isSettled,
+  opMetaAt,
+  rowKeyOf,
+} from "./records.ts";
+import {
   type ClientAuthoringConfig,
   type ClientDurableState,
   type LocalOpMetadata,
@@ -197,6 +202,40 @@ export function dependencyClosure(durable: ClientDurableState, localTxnRecordId:
     }
   }
   return [...seen];
+}
+
+/**
+ * `(record, opIndex)` key for §2.13 pending value-source retargeting: where
+ * a corrected HLC for one op of one local record has landed, so a dependent's
+ * pending exact-base can be repointed.
+ */
+export const pendKey = (localTxnRecordId: string, opIndex: number): string => `${localTxnRecordId} ${opIndex}`;
+
+/**
+ * §2.13 / §6.4. An op whose pending exact-base targets a version that has
+ * just moved is re-pointed at where it landed. Shared by clock-skew suffix
+ * repair so a change to how a pending reference resolves cannot be made in
+ * one caller and missed in another.
+ *
+ * `moved` maps `pendKey(oldRecord, opIndex)` to the corrected HLC; an op
+ * with nothing to retarget, or whose target has not moved, passes through.
+ */
+export function retargetPendingRefs(
+  op: MutationOp,
+  baseSource: PendingValueSource | null,
+  moved: ReadonlyMap<string, Hlc>,
+): MutationOp {
+  if (
+    op.kind === "set" &&
+    op.mode === "exact_base" &&
+    op.base.kind === "present" &&
+    baseSource !== null &&
+    baseSource.kind === "pending"
+  ) {
+    const to = moved.get(pendKey(baseSource.localTxnRecordId, baseSource.opIndex));
+    if (to !== undefined) return { ...op, base: { ...op.base, hlc: to } };
+  }
+  return op;
 }
 
 /**

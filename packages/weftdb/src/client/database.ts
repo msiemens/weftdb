@@ -422,10 +422,7 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
     return entries.map(([name, value]) => this.setOp(table, rowUid, name, value));
   }
 
-  private targetOf(
-    table: TableName,
-    rowUid: RowUid,
-  ): LocalMutationOp["kind"] extends never ? never : Extract<LocalMutationOp, { kind: "set" }>["target"] {
+  private targetOf(table: TableName, rowUid: RowUid): Extract<LocalMutationOp, { kind: "set" }>["target"] {
     const created = this.ambient?.created.get(String(rowUid));
     if (created !== undefined) return { kind: "created", opIndex: created };
     return { kind: "row", row: { table, rowUid } };

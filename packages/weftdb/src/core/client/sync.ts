@@ -26,9 +26,6 @@ import type {
 } from "../protocol/index.ts";
 
 import {
-  anyCarrierOpen,
-  carrierOf,
-  transmissionPaused,
   type ActiveCarrier,
   type CarrierKind,
   type ClientDurableState,
@@ -66,6 +63,26 @@ export const syncTimerId = (state: ClientState): TimerId => `sync:${String(state
 
 /** One per protocol phase is the real bound; this only guarantees termination. */
 const MAX_REQUESTS_PER_WAKE = 6;
+
+// =====================================================================
+// Carrier and transmission state
+// =====================================================================
+
+export const carrierOf = (ephemeral: EphemeralState, kind: CarrierKind): ActiveCarrier | null =>
+  ephemeral.carriers[kind] ?? null;
+
+export const anyCarrierOpen = (ephemeral: EphemeralState): boolean => Object.keys(ephemeral.carriers).length > 0;
+
+/**
+ * §3.13(1) / §6.2(1) / §3.17(1): the transmission axis, under which no mutation is
+ * transmitted for this writer while a fenced status scan is running. Reads
+ * (handshake, pull, snapshot, status) continue; the scan is driven by them.
+ *
+ * Distinct from `authoringPaused`: authoring pause is required by §6.2 and
+ * §3.17, not by §3.13, because the scan classifies what was unresolved when it
+ * began, so intent authored afterwards is not in that set.
+ */
+export const transmissionPaused = (ephemeral: EphemeralState): boolean => ephemeral.statusScan !== null;
 
 // =====================================================================
 // §5.6 Which slot may be transmitted

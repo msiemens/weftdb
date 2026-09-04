@@ -22,12 +22,11 @@ import {
 } from "./mutation.ts";
 import { abortDoomedSlot, abortWithdrawnSlot, prepareRewindAbort, reconcileRetryables } from "./retry.ts";
 import { discardQuarantined, recoverAmbiguous } from "./migration.ts";
-import { firstPendingBySeq } from "./records.ts";
+import { emptyEphemeralState, firstPendingBySeq, noTransition } from "./records.ts";
 import { reconcileUnownedOverlay } from "./shadow.ts";
 import { notifying, receiveEnvelope } from "./admission.ts";
 
 import {
-  emptyEphemeralState,
   type ClientAuthoringConfig,
   type ClientEffect,
   type ClientDurableState,
@@ -94,7 +93,7 @@ function applyLocalMutation(
   authoring: ClientAuthoringConfig | undefined,
   nowMs: number,
 ): ClientTransition {
-  const unchanged: ClientTransition = { state, effects: [], durableChanged: false };
+  const unchanged: ClientTransition = noTransition(state);
   // Authoring surface is application-supplied (§2.4 attempt hash, §2.6
   // row-uid codec, §2.12 id mint). Without it the core cannot author or hold.
   if (authoring === undefined) return unchanged;
@@ -163,7 +162,7 @@ function resolveQuarantined(
   authoring: ClientAuthoringConfig | undefined,
   nowMs: number,
 ): ClientTransition {
-  const unchanged: ClientTransition = { state, effects: [], durableChanged: false };
+  const unchanged: ClientTransition = noTransition(state);
 
   if (decision === "discard") {
     const durable = discardQuarantined(state.durable, quarantineId);
@@ -271,12 +270,6 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
     };
   }
 
-  const idle = (state: ClientState): ClientTransition => ({
-    state,
-    effects: [],
-    durableChanged: false,
-  });
-
   return {
     config,
 
@@ -305,16 +298,19 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
               next = closeCarrier(next, carrier.kind);
             }
           }
-          if (next === state) return { state, effects: [], durableChanged: false };
+          if (next === state) return noTransition(state);
           return syncStep(next, event.nowMs, config);
         }
 
         case "wake_sync":
-          return continueWith(idle({ ...state, ephemeral: { ...state.ephemeral, pullRequested: true } }), event.nowMs);
+          return continueWith(
+            noTransition({ ...state, ephemeral: { ...state.ephemeral, pullRequested: true } }),
+            event.nowMs,
+          );
 
         case "timer_fired":
         case "durable_local_state_changed":
-          return continueWith(idle(state), event.nowMs);
+          return continueWith(noTransition(state), event.nowMs);
 
         case "local_mutation":
           // §7.13: domain change and protocol intent commit together, then
@@ -334,7 +330,7 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
         case "transport_offline": {
           const online = event.kind === "transport_online";
           if (state.ephemeral.online === online) {
-            return { state, effects: [], durableChanged: false };
+            return noTransition(state);
           }
           const next: ClientState = {
             ...state,
@@ -353,7 +349,7 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
             durable: state.durable,
             ephemeral: emptyEphemeralState(),
           };
-          return continueWith(idle(beginStatusScan(fresh)), event.nowMs);
+          return continueWith(noTransition(beginStatusScan(fresh)), event.nowMs);
         }
       }
     },

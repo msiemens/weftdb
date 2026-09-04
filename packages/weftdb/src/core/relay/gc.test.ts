@@ -15,7 +15,7 @@ import type {
   WriterId,
 } from "../protocol/index.ts";
 import type { RowRecord } from "../protocol/index.ts";
-import { createRelayProtocol } from "./core.ts";
+import { createRelayProtocol } from "./driver.ts";
 import { deriveScopeIndex, rowKey } from "./keys.ts";
 import { DEFAULT_RELAY_LIMITS, type RelayConfig, type RelayLimits, type RelayState, type ScopeState } from "./types.ts";
 

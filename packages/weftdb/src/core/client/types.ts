@@ -548,59 +548,6 @@ export type CarrierKind = ActiveCarrier["kind"];
  */
 type ActiveCarriers = Readonly<Partial<Record<CarrierKind, ActiveCarrier>>>;
 
-export const carrierOf = (ephemeral: EphemeralState, kind: CarrierKind): ActiveCarrier | null =>
-  ephemeral.carriers[kind] ?? null;
-
-export const anyCarrierOpen = (ephemeral: EphemeralState): boolean => Object.keys(ephemeral.carriers).length > 0;
-
-/**
- * §3.13(1) / §6.2(1) / §3.17(1): the transmission axis, under which no mutation is
- * transmitted for this writer while a fenced status scan is running. Reads
- * (handshake, pull, snapshot, status) continue; the scan is driven by them.
- *
- * Distinct from `authoringPaused`: authoring pause is required by §6.2 and
- * §3.17, not by §3.13, because the scan classifies what was unresolved when it
- * began, so intent authored afterwards is not in that set.
- */
-export const transmissionPaused = (ephemeral: EphemeralState): boolean => ephemeral.statusScan !== null;
-
-/** Durable revision counter, advanced by one on every durable change. */
-export const bumpRevision = (revision: Revision): Revision => ((revision as number) + 1) as Revision;
-
-/**
- * `(record, opIndex)` key for §2.13 pending value-source retargeting: where
- * a corrected HLC for one op of one local record has landed, so a dependent's
- * pending exact-base can be repointed (`retry.ts` clock-skew repair).
- */
-export const pendKey = (localTxnRecordId: string, opIndex: number): string => `${localTxnRecordId} ${opIndex}`;
-
-/**
- * §2.13 / §6.4. An op whose pending exact-base targets a version that has
- * just moved is re-pointed at where it landed. Shared by clock-skew suffix
- * repair so a change to how a pending reference resolves cannot be made in
- * one caller and missed in another.
- *
- * `moved` maps `pendKey(oldRecord, opIndex)` to the corrected HLC; an op
- * with nothing to retarget, or whose target has not moved, passes through.
- */
-export function retargetPendingRefs(
-  op: MutationOp,
-  baseSource: PendingValueSource | null,
-  moved: ReadonlyMap<string, Hlc>,
-): MutationOp {
-  if (
-    op.kind === "set" &&
-    op.mode === "exact_base" &&
-    op.base.kind === "present" &&
-    baseSource !== null &&
-    baseSource.kind === "pending"
-  ) {
-    const to = moved.get(pendKey(baseSource.localTxnRecordId, baseSource.opIndex));
-    if (to !== undefined) return { ...op, base: { ...op.base, hlc: to } };
-  }
-  return op;
-}
-
 /**
  * §3.13. An in-progress fenced status scan.
  *
@@ -714,22 +661,6 @@ export interface EphemeralState {
    * durable, because nothing about an old session's view of the relay survives.
    */
   readonly serverEpoch: Epoch | null;
-}
-
-export function emptyEphemeralState(): EphemeralState {
-  return {
-    sessionId: null,
-    carriers: {},
-    statusScan: null,
-    online: true,
-    knownRelayHead: null,
-    advanceNotified: false,
-    pullRequested: false,
-    lastPullAtMs: null,
-    nextRequestSeq: 0,
-    lastRequestKind: null,
-    serverEpoch: null,
-  };
 }
 
 export interface ClientState {
