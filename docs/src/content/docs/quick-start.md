@@ -1,13 +1,14 @@
 ---
 title: Quick start
-description: Add the packages, define a schema, generate the artifacts, run a relay, and sync two devices.
+description: Install the packages, define a schema, generate the artifacts, run a relay, and sync a record between two devices.
 sidebar:
   order: 2
 ---
 
-Two devices share data once a project has the packages, a schema describing its tables, the
-artifacts generated from that schema, and a relay both devices can reach. The relay is the small
-server devices sync through. It holds their data and knows nothing about the schema.
+By the end of this walk, something you write on one device shows up on a second device. Getting
+there takes the packages, a schema describing the data, the files generated from that schema, and
+a relay both devices can reach. The relay is the server devices sync through; it holds their
+records and knows nothing about their shape.
 
 ## Install
 
@@ -18,13 +19,13 @@ pnpm add weftdb weftdb-cli
 pnpm add --save-dev tsx
 ```
 
-`weftdb` is the package an application imports from. `weftdb-cli` provides the `weft` command,
-which turns a schema into the files a project needs. `tsx` runs a TypeScript file under Node
-without a build step, which is how the schema and the script below are run.
+`weftdb` is what application code imports from. `weftdb-cli` installs the `weft` command, which
+turns a schema into the files a project imports. `tsx` runs a TypeScript file under Node without a
+build step, which is how the script below is run.
 
 ## Define a schema
 
-Describe the data once, in TypeScript, with `defineSchema` and the `S` field builders:
+The schema is one TypeScript module, built with `defineSchema` and the `S` field builders:
 
 ```ts title="src/schema.ts"
 import { defineSchema, S } from "weftdb/schema";
@@ -38,30 +39,31 @@ export const schema = defineSchema({
 });
 ```
 
-Every field carries a `merge` option that decides how two devices' edits to it combine. Left at
-its default, a field keeps whichever edit was made later, and every device decides which one that
-was by reading the same clock the same way; `title` and `done` behave that way here. `notes` is
-annotated `diff3`, which merges edits to different lines of one text where neither device changed
-how many lines it has. `default` is what a read returns for a row that carries no value for the
-field.
-[Defining a schema](/guides/defining-a-schema/) covers every field type and option, and the
-[merge model](/concepts/merge-model/) covers every annotation in full.
+The `merge` option on a field decides how edits from two devices combine when they meet. Without
+it, a field keeps whichever edit carries the later clock reading, which is how `title` and `done`
+behave here. `notes` is annotated `diff3`, the line-based text merge: edits to different lines of
+one value combine, provided neither device changed how many lines it holds. `default` is the value
+a read returns for a row that carries none.
+[Defining a schema](/guides/defining-a-schema/) covers every field type and option, and
+[Merge model](/concepts/merge-model/) covers each annotation in full.
 
 ## Generate the artifacts
 
-Run `weft generate` after writing the schema, and again after every edit to it:
+`weft generate` reads the schema and writes the artifacts, the generated files an application
+imports:
 
 ```sh
 pnpm exec weft generate --schema src/schema.ts --out src/generated
 ```
 
 That writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts`, `client.sql`, and
-`weft.lock.json` into `src/generated`. `client.ts` holds a client already bound to this schema,
-`mutators.ts` the typed write helpers, and `hooks.ts` the typed read queries. `weft.lock.json`
-records the schema the artifacts came from, and a later run refuses a schema change that is not
-additive rather than writing over them.
-[Generating artifacts](/guides/generating-artifacts/) lists every file it writes and when to
-commit them.
+`weft.lock.json` into `src/generated`. `client.ts` holds a client bound to this schema,
+`mutators.ts` the typed write functions, and `hooks.ts` the typed live queries. `weft.lock.json`
+records the schema this run generated from. A later run compares the schema against it and refuses
+an edit that removes or reshapes anything already generated; an addition passes. Run the command
+again after every schema edit.
+[Generating artifacts](/guides/generating-artifacts/) lists every file, and
+[Changing the schema](/guides/schema-changes/) covers which edits pass that check.
 
 ## Run a relay
 
@@ -73,13 +75,14 @@ $ pnpm exec weft serve --tokens dev-token:user-1:user-1
 weft relay: listening on http://127.0.0.1:8787, storage in-memory (nothing is persisted)
 ```
 
-`--tokens` maps each bearer token to the subject presenting it and the groups of records it may
-reach, as `token:subject:scope1|scope2`. A relay with no way to authenticate anyone refuses to
-run. `--host` and `--port` move it off `0.0.0.0:8787`, and `GET /health` answers without a token,
-for a process manager to poll. The command above names no database, so this run keeps its state in
-memory, and stopping it discards every record the devices pushed.
-[Running the relay](/guides/running-the-relay/) covers deployment and the file a relay keeps its
-state in, along with the authentication a relay reachable from outside a laptop needs.
+`--tokens` declares who may connect, as `token:subject:scope1|scope2` entries. The subject names
+who a token belongs to, and each scope names a group of records the token may reach;
+[Authenticating devices](/guides/authentication/) covers the first and
+[Scopes](/concepts/scopes/) the second. A relay with no way to authenticate anyone refuses to
+start. `--host` and `--port` move it off `0.0.0.0:8787`, and `GET /health` answers without a
+token, for a process manager to poll. This run names no database file, so its state lives in
+memory and stopping it discards everything the devices pushed.
+[Running the relay](/guides/running-the-relay/) covers persistence and deployment.
 
 ## Sync two devices
 
@@ -133,21 +136,22 @@ await phone.close();
 
 Running it with `pnpm exec tsx sync.ts` prints `Write the quick start`.
 
-`configureClient` comes from the generated `client.ts` and is already bound to the schema.
-`open` names the group of records to sync, `user-1` here, and `namespace` separates two databases
-that share it, which is what makes `laptop` and `phone` two devices rather than two views of one.
-They leave `laptop.db` and `phone.db` behind; delete both to start over.
+`configureClient` comes from the generated `client.ts` and is already bound to the schema. `open`
+names the scope to sync, `user-1` here, the same value the token was issued for. `namespace`
+separates two databases that share a scope, which is what makes `laptop` and `phone` two devices
+rather than two views of one. The run leaves `laptop.db` and `phone.db` behind; delete both to
+start over.
 
-`createTasks` is a generated write helper. It resolves as soon as the row is durable on `laptop`,
-before the relay has seen it. `watchTasks` is a generated read query: it returns a store whose
-snapshot is the matching rows and whose subscription fires when they change, which is the same
-store a React component binds to. The `http` transport sends one request and waits for its answer.
-A socket connection also lets the relay tell a device that something changed, which
-[WebSocket sync](/guides/sync-over-websocket/) covers.
+`createTasks` is a generated write function. Its promise resolves as soon as the row is durable on
+`laptop`, before the relay has seen anything. `watchTasks` is a generated live query: it returns a
+store whose snapshot is the matching rows and whose subscription fires when they change, the same
+store a React component binds to. The `http` transport sends one request per message and waits for
+the answer. A WebSocket connection also lets the relay announce changes to a device, which
+[Syncing over a WebSocket](/guides/sync-over-websocket/) covers.
 
 ## Where to go next
 
 The [todo list demo](/demos/todo/) runs the same push and pull across two browser tabs, with the
-unsent count, live updates, and conflicts visible as they happen instead of printed to a console.
-[React bindings](/guides/react/) wire a generated query to a component, in place of subscribing to
+unsent count, live updates, and conflicts visible as they happen.
+[Using React](/guides/react/) binds a generated query to a component, in place of subscribing to
 its store by hand.

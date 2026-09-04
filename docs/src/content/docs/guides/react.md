@@ -5,7 +5,7 @@ sidebar:
   order: 5
 ---
 
-`weftdb-react` holds the open database for a subtree and binds the framework-free stores
+`weftdb-react` holds the open database for a component subtree and binds the framework-free stores
 `weft generate` writes. It exports `WeftProvider`, `useWeft`, `useWeftDatabase`,
 `useWeftQueryContext`, `useWeftStatus`, and `conflictsIn`, and nothing else.
 
@@ -14,9 +14,9 @@ a generated mutator called with the database.
 
 ## Mounting the provider
 
-Opening a database is asynchronous and application-shaped, so `WeftProvider` takes one that is
-already open. Await it before the first render and suspend or splash around that await with
-whatever the application already uses:
+Opening a database is asynchronous and shaped by the application, so `WeftProvider` takes one that
+is already open. Await the open before the first render, and suspend or splash around that await
+with whatever the application already uses:
 
 ```tsx title="src/main.tsx"
 import { StrictMode } from "react";
@@ -40,14 +40,14 @@ createRoot(container).render(
 );
 ```
 
-`useWeftDatabase<AppSchema>()` reads that database back, typed on the application's schema. The
+`useWeftDatabase<AppSchema>()` reads the database back, typed on the application's schema. The
 context holds it as the general `SchemaShape`, so the type argument is what restores the row types
 a mutator checks against. `useWeftQueryContext()` returns `db.query` alone, for a component that
 reads and never writes.
 
 ## Reading rows in a component
 
-`useWeft` subscribes to a store and returns its current value. Build the store from `db.query`
+`useWeft` subscribes to a store and returns its current snapshot. Build the store from `db.query`
 through a generated `watch<Collection>`, as [Reading data](/guides/reading-data/) covers:
 
 ```tsx title="src/todo-list.tsx"
@@ -70,9 +70,8 @@ export function TodoList(): ReactNode {
 ```
 
 Store identity is held by the query layer, keyed on the query context and the statement's compiled
-SQL and parameters. A narrowing callback that compiles a fresh statement on every render therefore
-still resolves to one store and one subscription, and two components reading the same list share
-both.
+SQL and parameters. A callback that builds a fresh statement on every render therefore still
+resolves to one store and one subscription, and two components reading the same list share both.
 
 A snapshot is stable between two reads that observed no change, so `useSyncExternalStore` under
 `useWeft` cannot tear, and an unchanged row is the same object it was on the previous render.
@@ -104,10 +103,10 @@ export function DoneButton(props: { readonly rowUid: RowUid; readonly done: bool
 }
 ```
 
-Nothing above renders from that promise. The write is durable and visible when it resolves, and the
-row reaches the component through the store it is already subscribed to. Await it where the handler
-has something left to do, such as closing a dialog, or catching a `MutationError` to report a
-refusal.
+Nothing renders from that promise. The write is durable and visible when it resolves, and the row
+reaches the component through the store it already subscribes to. Await the promise where the
+handler has something left to do, such as closing a dialog, or catching a `MutationError` to
+report a refusal.
 
 ## Rendering sync status
 
@@ -139,8 +138,8 @@ from unaided, and [Handling conflicts](/guides/handling-conflicts/) covers what 
 ## Editing a diff3 field
 
 A field annotated `merge: "diff3"` can receive another device's edit while the caret is inside it.
-Applying that value straight to the input moves text under the caret, so hold it with
-`Diff3EditorBuffer` instead:
+Applying that value straight to the input moves text under the caret, so hold it back with
+`Diff3EditorBuffer`:
 
 ```tsx title="src/notes-field.tsx"
 import { useEffect, useRef, useState } from "react";
@@ -166,10 +165,10 @@ export function useNotesDraft(rowUid: RowUid, value: string): [string, (next: st
 }
 ```
 
-`receiveRemote` returns the arriving values while the field is unfocused and holds them while it is
-focused. `blur()` returns whatever it held, for the caller to apply where nothing was typed
-locally in the meantime. Flush the pending write on unmount and on `visibilitychange` as well as on
-blur, or an edit made just before a tab is backgrounded goes with it.
+`receiveRemote` passes arriving values through while the field is unfocused and holds them while
+it is focused. `blur()` returns whatever it held, for the caller to apply where nothing was typed
+in the meantime. Flush the pending write on unmount and on `visibilitychange` as well as on blur,
+or an edit made just before a tab is backgrounded goes with it.
 
 ## Showing conflict markers
 
@@ -183,8 +182,8 @@ import { hasConflictMarkers } from "weftdb/client";
 const conflicted = hasConflictMarkers(todo.notes);
 ```
 
-`conflictsIn(rows)` from `weftdb-react` answers for a list of `MaterializedRow`, returning the row,
-field, and value of every marked `diff3` field it finds. It is a plain function over rows the
+`conflictsIn(rows)` from `weftdb-react` answers for a list of `MaterializedRow`, returning the
+row, field, and value of every marked `diff3` field it finds. It is a plain function over rows the
 caller already holds, so it subscribes to nothing and works outside React.
 
 ## Running in several tabs
