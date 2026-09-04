@@ -45,6 +45,7 @@ import {
   craftPush,
   craftPushEnvelope,
   EXACT_FIELDS,
+  scopeOf,
   SCOPE_ID,
   TABLE,
   UPGRADE_SCHEMA_HASH,
@@ -255,9 +256,10 @@ function clientEventFrom(world: WorldState, clientId: ClientId, draw: Draw): Cli
  * when the relay holds none yet, which several attack modes below need.
  */
 function firstRelayField(world: WorldState) {
-  const keys = Object.keys(world.relay.fields).sort();
+  const fields = scopeOf(world.relay)?.fields ?? {};
+  const keys = Object.keys(fields).sort();
   if (keys.length === 0) return null;
-  return world.relay.fields[keys[0]];
+  return fields[keys[0]];
 }
 
 /**

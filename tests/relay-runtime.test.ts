@@ -526,8 +526,8 @@ describe("attempt identity", () => {
     expect(second).toEqual(first);
     const after = await relay.state();
     expect(scopeOf(after)?.relaySeq).toBe(scopeOf(beforeRetry)?.relaySeq);
-    expect(after.rows).toEqual(beforeRetry.rows);
-    expect(after.fields).toEqual(beforeRetry.fields);
+    expect(scopeOf(after)?.rows).toEqual(scopeOf(beforeRetry)?.rows);
+    expect(scopeOf(after)?.fields).toEqual(scopeOf(beforeRetry)?.fields);
     expect(writerOf(after)).toEqual(writerOf(beforeRetry));
   });
 
@@ -645,8 +645,8 @@ describe("pull below the tombstone floor", () => {
     await relay.runtime.gc(SCOPE);
 
     const swept = await relay.state();
-    expect(swept.rows).toEqual({});
-    expect(swept.fields).toEqual({});
+    expect(scopeOf(swept)?.rows).toEqual({});
+    expect(scopeOf(swept)?.fields).toEqual({});
     const floor = scopeOf(swept)?.tombstoneFloorSeq ?? 0;
     expect(floor).toBeGreaterThan(0);
 

@@ -96,6 +96,7 @@ import {
   initialDurableState,
   encodeRowUid,
   relayConfigFrom,
+  scopeOf,
   SCOPE_ID,
   TABLE,
   valueDigest,
@@ -258,15 +259,16 @@ describe("world model properties", () => {
         const reached = runDraws(model, invariants, freshWorld(), draws, {
           stopOnFailure: false,
         }).world;
+        const scope = scopeOf(reached.relay);
         const writerKey = Object.keys(reached.relay.writers).sort()[0];
-        const rowKeyName = Object.keys(reached.relay.rows).sort()[0];
-        if (writerKey === undefined || rowKeyName === undefined) return true;
+        const rowKeyName = Object.keys(scope?.rows ?? {}).sort()[0];
+        if (writerKey === undefined || rowKeyName === undefined || scope === null) return true;
         const writer = reached.relay.writers[writerKey];
-        const row = reached.relay.rows[rowKeyName];
+        const row = scope.rows[rowKeyName];
         if (row.liveness.state !== "live") return true;
 
         // Compared by ADDRESS, not by the relay's map key.
-        const heldAddresses = new Set(Object.values(reached.relay.fields).map(fieldKey));
+        const heldAddresses = new Set(Object.values(scope.fields).map(fieldKey));
         const absentAt = (field: FieldName): boolean =>
           !heldAddresses.has(fieldKey({ table: row.table, rowUid: row.rowUid, field }));
         const lwwField = LWW_FIELDS.find(absentAt);
@@ -288,7 +290,7 @@ describe("world model properties", () => {
             receipts: Object.keys(after.relay.receipts)
               .sort()
               .map((k) => after.relay.receipts[k]),
-            fields: Object.keys(after.relay.fields).length,
+            fields: Object.keys(scopeOf(after.relay)?.fields ?? {}).length,
           };
         };
 
@@ -605,16 +607,43 @@ function writerState(overrides: Partial<WriterState> = {}): WriterState {
   };
 }
 
-function withRelay(base: WorldState, patch: Partial<WorldState["relay"]>): WorldState {
-  return { ...base, relay: { ...base.relay, ...patch } };
+type ScopeRecords = Pick<WorldState["relay"]["scopes"][string], "rows" | "fields">;
+
+/** `rows`/`fields` route onto the fixture's one scope; everything else patches `RelayState` directly. */
+function withRelay(
+  base: WorldState,
+  patch: Partial<Omit<WorldState["relay"], "scopes">> & Partial<ScopeRecords>,
+): WorldState {
+  const { rows, fields, ...rest } = patch;
+  let relay = { ...base.relay, ...rest };
+  if (rows !== undefined || fields !== undefined) {
+    const scope = relay.scopes[String(SCOPE_ID)];
+    relay = {
+      ...relay,
+      scopes: {
+        ...relay.scopes,
+        [String(SCOPE_ID)]: {
+          ...scope,
+          ...(rows !== undefined ? { rows } : {}),
+          ...(fields !== undefined ? { fields } : {}),
+        },
+      },
+    };
+  }
+  return { ...base, relay };
 }
 
 function withScope(base: WorldState, patch: Partial<WorldState["relay"]["scopes"][string]>): WorldState {
-  return withRelay(base, {
-    scopes: {
-      [String(SCOPE_ID)]: { ...base.relay.scopes[String(SCOPE_ID)], ...patch },
+  return {
+    ...base,
+    relay: {
+      ...base.relay,
+      scopes: {
+        ...base.relay.scopes,
+        [String(SCOPE_ID)]: { ...base.relay.scopes[String(SCOPE_ID)], ...patch },
+      },
     },
-  });
+  };
 }
 
 describe("invariant negatives", () => {
@@ -1980,8 +2009,12 @@ describe("relay scenario (synthetic well-formed client)", () => {
       world: injectClientMessage(drive.world, "p1", d.clientId, pushEnvelope),
     };
     drive = driveDeliver(drive, "p1", "push (create + set)");
-    assert.strictEqual(Object.keys(drive.world.relay.rows).length, 1, "the create did not reach authoritative state");
-    assert.strictEqual(Object.keys(drive.world.relay.fields).length, 1);
+    assert.strictEqual(
+      Object.keys(scopeOf(drive.world.relay)?.rows ?? {}).length,
+      1,
+      "the create did not reach authoritative state",
+    );
+    assert.strictEqual(Object.keys(scopeOf(drive.world.relay)?.fields ?? {}).length, 1);
     assert.strictEqual(Object.keys(drive.world.relay.receipts).length, 1);
 
     // --- §8.2 / §3.3: an exact duplicate returns the stored outcome -------
@@ -2038,7 +2071,11 @@ describe("relay scenario (synthetic well-formed client)", () => {
       }),
     };
     drive = driveDeliver(drive, "px", "push (exact-base set over ABSENT)");
-    assert.strictEqual(Object.keys(drive.world.relay.fields).length, 2, "the exact-base set did not install a field");
+    assert.strictEqual(
+      Object.keys(scopeOf(drive.world.relay)?.fields ?? {}).length,
+      2,
+      "the exact-base set did not install a field",
+    );
 
     // --- delete, so a tombstone generation exists (§4.12, §8.26) ----------
     const deleteBody = {
@@ -2072,7 +2109,7 @@ describe("relay scenario (synthetic well-formed client)", () => {
       }),
     };
     drive = driveDeliver(drive, "p2", "push (delete)");
-    const deleted = Object.values(drive.world.relay.rows).filter((r) => r.liveness.state === "deleted");
+    const deleted = Object.values(scopeOf(drive.world.relay)?.rows ?? {}).filter((r) => r.liveness.state === "deleted");
     assert.strictEqual(deleted.length, 1, "the delete produced no tombstone");
     assert.ok(deleted[0].liveness.state === "deleted" && deleted[0].liveness.tombstoneSeq > 0);
 
@@ -2083,7 +2120,11 @@ describe("relay scenario (synthetic well-formed client)", () => {
       "advance past the tombstone TTL",
     );
     drive = driveCommand(drive, { kind: "gc", scopeId: SCOPE_ID }, "gc");
-    assert.strictEqual(Object.keys(drive.world.relay.rows).length, 0, "GC did not purge an over-age tombstone");
+    assert.strictEqual(
+      Object.keys(scopeOf(drive.world.relay)?.rows ?? {}).length,
+      0,
+      "GC did not purge an over-age tombstone",
+    );
 
     // --- §8.20: an arbitrarily delayed pre-purge copy cannot resurrect ----
     drive = {
@@ -2092,7 +2133,7 @@ describe("relay scenario (synthetic well-formed client)", () => {
     };
     drive = driveDeliver(drive, "p1late", "delayed pre-purge duplicate push");
     assert.strictEqual(
-      Object.keys(drive.world.relay.rows).length,
+      Object.keys(scopeOf(drive.world.relay)?.rows ?? {}).length,
       0,
       "a delayed pre-purge push recreated a hard-purged row",
     );
@@ -2186,7 +2227,7 @@ describe("relay scenario (synthetic well-formed client)", () => {
     };
     drive = driveDeliver(drive, "stale", "push under a revoked fence");
     assert.strictEqual(
-      Object.keys(drive.world.relay.rows).length,
+      Object.keys(scopeOf(drive.world.relay)?.rows ?? {}).length,
       0,
       "a push under a revoked fence created authoritative state",
     );
@@ -4191,8 +4232,9 @@ describe("§7.1 adversary channel", () => {
     });
     const envelope = craftPushEnvelope(f.sessionId, "seed-req" as RequestId, request);
     const w = inject(f.world, f.clientId, envelope, "seed:push");
-    const key = Object.keys(w.relay.fields).sort()[0];
-    const record = w.relay.fields[key];
+    const fields = scopeOf(w.relay)?.fields ?? {};
+    const key = Object.keys(fields).sort()[0];
+    const record = fields[key];
     assert.ok(record !== undefined, "the seeding create/set never committed a field");
     return { world: w, record };
   }
@@ -4446,12 +4488,12 @@ const WITNESSES: readonly Witness[] = [
   {
     name: "w_relay_row_exists",
     detail: "a create committed and the relay holds authoritative row state",
-    hit: (w) => Object.keys(w.relay.rows).length > 0,
+    hit: (w) => Object.keys(scopeOf(w.relay)?.rows ?? {}).length > 0,
   },
   {
     name: "w_row_tombstoned",
     detail: "a delete committed and produced a tombstone generation",
-    hit: (w) => Object.values(w.relay.rows).some((r) => r.liveness.state === "deleted"),
+    hit: (w) => Object.values(scopeOf(w.relay)?.rows ?? {}).some((r) => r.liveness.state === "deleted"),
   },
   {
     name: "w_client_shadow_nonempty",

@@ -315,6 +315,8 @@ export function initialScopeState(nowMs: number): ScopeState {
     pinnedVersion: null,
     safeRelayTimeMs: nowMs,
     gcClockStatus: "ok",
+    fields: {},
+    rows: {},
   };
 }
 
@@ -323,10 +325,6 @@ export function initialRelayState(nowMs: number): RelayState {
     scopes: { [String(SCOPE_ID)]: initialScopeState(nowMs) },
     writers: {},
     receipts: {},
-    fields: {},
-    rows: {},
-    fieldsByScope: {},
-    rowsByScope: {},
   };
 }
 
@@ -712,8 +710,9 @@ function mergeModeOf(field: FieldName): LocalFieldMergeMode {
 /** Every row address any participant currently mentions, for reporting. */
 export function worldRowKeys(world: WorldState): readonly string[] {
   const keys = new Set<string>();
-  for (const key of Object.keys(world.relay.rows)) {
-    keys.add(rowKey(world.relay.rows[key]));
+  const rows = scopeOf(world.relay)?.rows ?? {};
+  for (const key of Object.keys(rows)) {
+    keys.add(rowKey(rows[key]));
   }
   for (const clientKey of Object.keys(world.clients)) {
     const shadow = world.clients[clientKey].durable.shadow.rows;

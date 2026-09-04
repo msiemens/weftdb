@@ -167,7 +167,7 @@ export function relayPushWith(
   // state, so the authority snapshot cannot supply it.
   const st0 =
     body.kind === "abort"
-      ? abortStaged(state, committingWriterPostAck.maxCreatedRowSeq, body.reason)
+      ? abortStaged(scope0, committingWriterPostAck.maxCreatedRowSeq, body.reason)
       : evalAttempt(
           state,
           scope0,

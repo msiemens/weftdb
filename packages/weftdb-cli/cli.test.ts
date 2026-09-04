@@ -338,15 +338,13 @@ test("export -> rehydrate round-trips a scope built through the normal relay pat
     pinnedVersion: null,
     safeRelayTimeMs: 1_000,
     gcClockStatus: "ok",
+    fields: {},
+    rows: {},
   };
   const empty: RelayState = {
     scopes: { [String(scope.scopeId)]: scope },
     writers: {},
     receipts: {},
-    fields: {},
-    rows: {},
-    fieldsByScope: {},
-    rowsByScope: {},
   };
 
   const handshakeReq: HandshakeRequest = {

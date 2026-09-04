@@ -40,14 +40,7 @@ import {
   TODOS,
   type TempDirectory,
 } from "../bench/fixtures.ts";
-import {
-  deriveScopeIndex,
-  fieldKey,
-  receiptKey,
-  rowKey,
-  scopeKey,
-  writerKey,
-} from "../packages/weftdb/src/core/relay/index.ts";
+import { fieldKey, receiptKey, rowKey, scopeKey, writerKey } from "../packages/weftdb/src/core/relay/index.ts";
 import type { OpenSlotBinding, RelayState, ScopeState, WriterState } from "../packages/weftdb/src/core/relay/index.ts";
 import type {
   AttemptHash,
@@ -137,6 +130,20 @@ function without<Value>(map: StringKeyed<Value>, keys: ReadonlySet<string>): Rec
   for (const [key, value] of Object.entries(map)) {
     if (!keys.has(key)) out[key] = value;
   }
+  return out;
+}
+
+/** Every row across every scope, merged by its already scope-prefixed key. */
+function allRows(state: RelayState): Record<string, RowRecord> {
+  const out: Record<string, RowRecord> = {};
+  for (const scope of Object.values(state.scopes)) Object.assign(out, scope.rows);
+  return out;
+}
+
+/** Every field across every scope, merged by its already scope-prefixed key. */
+function allFields(state: RelayState): Record<string, FieldRecord> {
+  const out: Record<string, FieldRecord> = {};
+  for (const scope of Object.values(state.scopes)) Object.assign(out, scope.fields);
   return out;
 }
 
@@ -275,7 +282,15 @@ function rebuildState(state: RelayState): RelayState {
   for (const [key, scope] of Object.entries(state.scopes)) {
     const registry: Record<string, { hash: SchemaHash; firstGeneration: SchemaGeneration }> = {};
     for (const [version, entry] of Object.entries(scope.schemaRegistry)) registry[version] = { ...entry };
-    scopes[key] = { ...scope, schemaRegistry: registry };
+    const fields: Record<string, FieldRecord> = {};
+    for (const [fkey, field] of Object.entries(scope.fields)) {
+      fields[fkey] = { ...field, value: new Uint8Array(field.value), hlc: { ...field.hlc } };
+    }
+    const rows: Record<string, RowRecord> = {};
+    for (const [rkey, row] of Object.entries(scope.rows)) {
+      rows[rkey] = { ...row, liveness: { ...row.liveness, hlc: { ...row.liveness.hlc } } };
+    }
+    scopes[key] = { ...scope, schemaRegistry: registry, fields, rows };
   }
   const writers: Record<string, WriterState> = {};
   for (const [key, writer] of Object.entries(state.writers)) {
@@ -285,15 +300,7 @@ function rebuildState(state: RelayState): RelayState {
   for (const [key, receipt] of Object.entries(state.receipts)) {
     receipts[key] = { ...receipt, outcome: rebuildOutcome(receipt.outcome) };
   }
-  const fields: Record<string, FieldRecord> = {};
-  for (const [key, field] of Object.entries(state.fields)) {
-    fields[key] = { ...field, value: new Uint8Array(field.value), hlc: { ...field.hlc } };
-  }
-  const rows: Record<string, RowRecord> = {};
-  for (const [key, row] of Object.entries(state.rows)) {
-    rows[key] = { ...row, liveness: { ...row.liveness, hlc: { ...row.liveness.hlc } } };
-  }
-  return { scopes, writers, receipts, fields, rows, fieldsByScope: {}, rowsByScope: {} };
+  return { scopes, writers, receipts };
 }
 
 function withScope(state: RelayState, key: string, scope: ScopeState): RelayState {
@@ -326,6 +333,8 @@ function operationFor(rng: () => number, counters: Counters): Operation {
       pinnedVersion: null,
       safeRelayTimeMs: 1_700_000_000_000 + Math.floor(second * 100_000),
       gcClockStatus: "ok",
+      fields: {},
+      rows: {},
     };
     return {
       name: kind,
@@ -437,27 +446,28 @@ function operationFor(rng: () => number, counters: Counters): Operation {
         const key = pickKey(state.scopes, fraction);
         if (key === null) return state;
         const scope = state.scopes[key];
-        const seqs = Object.values(state.rows)
-          .filter((row) => row.scopeId === scope.scopeId && row.liveness.state === "deleted")
+        const seqs = Object.values(scope.rows)
+          .filter((row) => row.liveness.state === "deleted")
           .map((row) => (row.liveness.state === "deleted" ? row.liveness.tombstoneSeq : 0))
           .sort((left, right) => left - right);
         const chosen = seqs[Math.floor(second * seqs.length)] ?? scope.tombstoneFloorSeq;
         const floor = Math.max(scope.tombstoneFloorSeq, chosen) as TombstoneSeq;
         const doomedRows = new Set<string>();
-        for (const [rowKeyText, row] of Object.entries(state.rows)) {
-          if (row.scopeId !== scope.scopeId || row.liveness.state !== "deleted") continue;
+        for (const [rowKeyText, row] of Object.entries(scope.rows)) {
+          if (row.liveness.state !== "deleted") continue;
           if (row.liveness.tombstoneSeq <= floor) doomedRows.add(rowKeyText);
         }
         const doomedFields = new Set<string>();
-        for (const [fieldKeyText, field] of Object.entries(state.fields)) {
+        for (const [fieldKeyText, field] of Object.entries(scope.fields)) {
           if (doomedRows.has(rowKey(field.scopeId, field))) doomedFields.add(fieldKeyText);
         }
         if (doomedRows.size === 0 && floor === scope.tombstoneFloorSeq) return state;
-        return {
-          ...withScope(state, key, { ...scope, tombstoneFloorSeq: floor }),
-          rows: without(state.rows, doomedRows),
-          fields: without(state.fields, doomedFields),
-        };
+        return withScope(state, key, {
+          ...scope,
+          tombstoneFloorSeq: floor,
+          rows: without(scope.rows, doomedRows),
+          fields: without(scope.fields, doomedFields),
+        });
       },
     };
   }
@@ -486,10 +496,6 @@ function operationFor(rng: () => number, counters: Counters): Operation {
           scopes,
           writers: without(state.writers, belongs(state.writers)),
           receipts: without(state.receipts, belongs(state.receipts)),
-          fields: without(state.fields, belongs(state.fields)),
-          rows: without(state.rows, belongs(state.rows)),
-          fieldsByScope: {},
-          rowsByScope: {},
         };
       },
     };
@@ -519,7 +525,10 @@ function operationFor(rng: () => number, counters: Counters): Operation {
           },
           relaySeq: (scope.relaySeq + 1) as RelaySeq,
         };
-        return { ...state, rows: { ...state.rows, [rowKey(scope.scopeId, record)]: record } };
+        return withScope(state, scopeKeyText, {
+          ...scope,
+          rows: { ...scope.rows, [rowKey(scope.scopeId, record)]: record },
+        });
       },
     };
   }
@@ -529,9 +538,12 @@ function operationFor(rng: () => number, counters: Counters): Operation {
     return {
       name: kind,
       apply: (state) => {
-        const key = pickKey(state.rows, fraction);
+        const merged = allRows(state);
+        const key = pickKey(merged, fraction);
         if (key === null) return state;
-        const row = state.rows[key];
+        const row = merged[key];
+        const scope = state.scopes[scopeKey(row.scopeId)];
+        if (scope === undefined) return state;
         const hlc: Hlc = {
           wallMs: row.liveness.hlc.wallMs + 1 + Math.floor(second * 1000),
           logicalCounter: Math.floor(second * 8),
@@ -546,10 +558,10 @@ function operationFor(rng: () => number, counters: Counters): Operation {
                 tombstonedAtRelayMs: 1_700_000_000_000 + serial,
               }
             : { state: "live", hlc };
-        return {
-          ...state,
-          rows: { ...state.rows, [key]: { ...row, liveness, relaySeq: (row.relaySeq + 1) as RelaySeq } },
-        };
+        return withScope(state, scopeKey(row.scopeId), {
+          ...scope,
+          rows: { ...scope.rows, [key]: { ...row, liveness, relaySeq: (row.relaySeq + 1) as RelaySeq } },
+        });
       },
     };
   }
@@ -558,15 +570,23 @@ function operationFor(rng: () => number, counters: Counters): Operation {
     return {
       name: kind,
       apply: (state) => {
-        const key = pickKey(state.rows, fraction);
+        const merged = allRows(state);
+        const key = pickKey(merged, fraction);
         if (key === null) return state;
+        const row = merged[key];
+        const scope = state.scopes[scopeKey(row.scopeId)];
+        if (scope === undefined) return state;
         const doomedFields = new Set<string>();
-        for (const [fieldKeyText, field] of Object.entries(state.fields)) {
+        for (const [fieldKeyText, field] of Object.entries(scope.fields)) {
           if (rowKey(field.scopeId, field) === key) doomedFields.add(fieldKeyText);
         }
-        const rows = { ...state.rows };
+        const rows = { ...scope.rows };
         delete rows[key];
-        return { ...state, rows, fields: without(state.fields, doomedFields) };
+        return withScope(state, scopeKey(row.scopeId), {
+          ...scope,
+          rows,
+          fields: without(scope.fields, doomedFields),
+        });
       },
     };
   }
@@ -578,9 +598,12 @@ function operationFor(rng: () => number, counters: Counters): Operation {
     return {
       name: kind,
       apply: (state) => {
-        const key = pickKey(state.rows, fraction);
+        const merged = allRows(state);
+        const key = pickKey(merged, fraction);
         if (key === null) return state;
-        const row = state.rows[key];
+        const row = merged[key];
+        const scope = state.scopes[scopeKey(row.scopeId)];
+        if (scope === undefined) return state;
         const record: FieldRecord = {
           scopeId: row.scopeId,
           table: row.table,
@@ -590,7 +613,10 @@ function operationFor(rng: () => number, counters: Counters): Operation {
           hlc: { wallMs: 1_700_000_000_000 + serial, logicalCounter: serial % 8, writerId: row.liveness.hlc.writerId },
           relaySeq: (row.relaySeq + 1) as RelaySeq,
         };
-        return { ...state, fields: { ...state.fields, [fieldKey(row.scopeId, record)]: record } };
+        return withScope(state, scopeKey(row.scopeId), {
+          ...scope,
+          fields: { ...scope.fields, [fieldKey(row.scopeId, record)]: record },
+        });
       },
     };
   }
@@ -601,13 +627,16 @@ function operationFor(rng: () => number, counters: Counters): Operation {
     return {
       name: kind,
       apply: (state) => {
-        const key = pickKey(state.fields, fraction);
+        const merged = allFields(state);
+        const key = pickKey(merged, fraction);
         if (key === null) return state;
-        const record = state.fields[key];
-        return {
-          ...state,
+        const record = merged[key];
+        const scope = state.scopes[scopeKey(record.scopeId)];
+        if (scope === undefined) return state;
+        return withScope(state, scopeKey(record.scopeId), {
+          ...scope,
           fields: {
-            ...state.fields,
+            ...scope.fields,
             [key]: {
               ...record,
               value,
@@ -615,7 +644,7 @@ function operationFor(rng: () => number, counters: Counters): Operation {
               relaySeq: (record.relaySeq + 1) as RelaySeq,
             },
           },
-        };
+        });
       },
     };
   }
@@ -624,11 +653,15 @@ function operationFor(rng: () => number, counters: Counters): Operation {
     return {
       name: kind,
       apply: (state) => {
-        const key = pickKey(state.fields, fraction);
+        const merged = allFields(state);
+        const key = pickKey(merged, fraction);
         if (key === null) return state;
-        const fields = { ...state.fields };
+        const record = merged[key];
+        const scope = state.scopes[scopeKey(record.scopeId)];
+        if (scope === undefined) return state;
+        const fields = { ...scope.fields };
         delete fields[key];
-        return { ...state, fields };
+        return withScope(state, scopeKey(record.scopeId), { ...scope, fields });
       },
     };
   }
@@ -887,15 +920,10 @@ function generate(steps: number, rng: () => number): readonly Step[] {
   return out;
 }
 
-function withDerivedIndex(state: RelayState): RelayState {
-  return { ...state, fieldsByScope: deriveScopeIndex(state.fields), rowsByScope: deriveScopeIndex(state.rows) };
-}
-
 function runStep(step: Step, state: RelayState, tally: Map<string, number> | null): RelayState {
   let current = state;
   for (const operation of step.operations) {
-    const applied = operation.apply(current);
-    const next = applied === current ? applied : withDerivedIndex(applied);
+    const next = operation.apply(current);
     if (tally !== null && next !== current) tally.set(operation.name, (tally.get(operation.name) ?? 0) + 1);
     current = next;
   }
@@ -925,8 +953,8 @@ it("agrees with the in-memory store across a randomised transition sequence, hot
   directories.push(directory);
   const base = await capturedBaseState(directory);
   expect(Object.keys(base.scopes).length).toBeGreaterThan(0);
-  expect(Object.keys(base.fields).length).toBeGreaterThan(0);
-  expect(Object.keys(base.rows).length).toBeGreaterThan(0);
+  expect(Object.keys(allFields(base)).length).toBeGreaterThan(0);
+  expect(Object.keys(allRows(base)).length).toBeGreaterThan(0);
   expect(Object.keys(base.writers).length).toBeGreaterThan(0);
 
   const steps = generate(STEPS, mulberry32(SEED));
@@ -944,10 +972,6 @@ it("agrees with the in-memory store across a randomised transition sequence, hot
       scopes: {},
       writers: {},
       receipts: {},
-      fields: {},
-      rows: {},
-      fieldsByScope: {},
-      rowsByScope: {},
     });
 
     await sqliteStore.writeSerialized(() => ({ nextState: base, result: undefined }));
@@ -1017,6 +1041,8 @@ function raceScope(counter: number): ScopeState {
     pinnedVersion: null,
     safeRelayTimeMs: 1_700_000_000_000,
     gcClockStatus: "ok",
+    fields: {},
+    rows: {},
   };
 }
 
@@ -1025,10 +1051,6 @@ function raceState(counter: number): RelayState {
     scopes: { [scopeKey(RACE_SCOPE)]: raceScope(counter) },
     writers: {},
     receipts: {},
-    fields: {},
-    rows: {},
-    fieldsByScope: {},
-    rowsByScope: {},
   };
 }
 
@@ -1183,13 +1205,9 @@ function crowdedState(counter: number): RelayState {
     outcomeRelaySeq: counter as RelaySeq,
   };
   return {
-    scopes: { [scopeKey(RACE_SCOPE)]: raceScope(counter) },
+    scopes: { [scopeKey(RACE_SCOPE)]: { ...raceScope(counter), fields, rows } },
     writers: { [writerKey(RACE_SCOPE, RACE_WRITER)]: writer },
     receipts: { [receiptKey(RACE_SCOPE, RACE_WRITER, 1 as DeviceTxnSeq, 0 as AttemptNo)]: receipt },
-    fields,
-    rows,
-    fieldsByScope: deriveScopeIndex(fields),
-    rowsByScope: deriveScopeIndex(rows),
   };
 }
 
@@ -1320,16 +1338,25 @@ for (let round = 1; round < 100000; round += 1) {
     liveness: { state: "live", hlc },
     relaySeq: round,
   };
-  await store.writeSerialized((state) => ({
-    nextState: {
-      scopes: { [scopeKey("kill-scope")]: scope(round) },
-      writers: {},
-      receipts: { ...state.receipts, [receiptKey("kill-scope", "kill-writer", round, 0)]: receipt },
-      fields: { ...state.fields, [fieldKey("kill-scope", field)]: field },
-      rows: { ...state.rows, [rowKey("kill-scope", row)]: row },
-    },
-    result: undefined,
-  }));
+  await store.writeSerialized((state) => {
+    const prior = state.scopes[scopeKey("kill-scope")];
+    const priorFields = prior === undefined ? {} : prior.fields;
+    const priorRows = prior === undefined ? {} : prior.rows;
+    return {
+      nextState: {
+        scopes: {
+          [scopeKey("kill-scope")]: {
+            ...scope(round),
+            fields: { ...priorFields, [fieldKey("kill-scope", field)]: field },
+            rows: { ...priorRows, [rowKey("kill-scope", row)]: row },
+          },
+        },
+        writers: {},
+        receipts: { ...state.receipts, [receiptKey("kill-scope", "kill-writer", round, 0)]: receipt },
+      },
+      result: undefined,
+    };
+  });
   process.stdout.write("ack " + round + "\\n");
 }
 })();
@@ -1407,12 +1434,12 @@ it("keeps every acknowledged write after the writing process is killed", async (
     const rounds = scope.relaySeq;
     const expected = Array.from({ length: rounds }, (_unused, index) => `row-${index + 1}`).sort();
     expect(
-      Object.values(recovered.rows)
+      Object.values(scope.rows)
         .map((row) => String(row.rowUid))
         .sort(),
     ).toStrictEqual(expected);
     expect(
-      Object.values(recovered.fields)
+      Object.values(scope.fields)
         .map((field) => String(field.rowUid))
         .sort(),
     ).toStrictEqual(expected);

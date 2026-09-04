@@ -54,10 +54,10 @@ export interface StagedState {
   readonly dispositions: readonly OpDisposition[];
 }
 
-function initStagedState(state: RelayState, maxCreatedRowSeq: CreatorRowSeq): StagedState {
+function initStagedState(scope: ScopeState, maxCreatedRowSeq: CreatorRowSeq): StagedState {
   return {
-    fields: state.fields,
-    rows: state.rows,
+    fields: scope.fields,
+    rows: scope.rows,
     touchedFieldKeys: new Set(),
     touchedRowKeys: new Set(),
     maxCreatedRowSeq,
@@ -130,8 +130,8 @@ function applyLivenessTransition(
 }
 
 /** §3.19 an explicit abort is terminal and mutates no domain register. */
-export function abortStaged(state: RelayState, maxCreatedRowSeq: CreatorRowSeq, reason: string): StagedState {
-  return failStaged(initStagedState(state, maxCreatedRowSeq), { kind: "aborted", reason });
+export function abortStaged(scope: ScopeState, maxCreatedRowSeq: CreatorRowSeq, reason: string): StagedState {
+  return failStaged(initStagedState(scope, maxCreatedRowSeq), { kind: "aborted", reason });
 }
 
 export function applyOp(
@@ -304,7 +304,7 @@ export function evalAttempt(
   config: RelayConfig,
   protocolVersion: typeof WEFT_PROTOCOL_VERSION,
 ): StagedState {
-  const st0 = initStagedState(state, maxCreatedRowSeq);
+  const st0 = initStagedState(scope, maxCreatedRowSeq);
   const relaySeq = asRelaySeq(scope.relaySeq + 1);
 
   // §3.22: an unsupported protocol version is rejected before any op content is read.

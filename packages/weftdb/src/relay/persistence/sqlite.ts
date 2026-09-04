@@ -15,7 +15,7 @@ import { generateRelayDdl } from "./ddl.ts";
 import { splitSql } from "../../shared/sql/ddl.ts";
 import { fromWireJson, toWireJson } from "../../shared/codec/envelope-json.ts";
 import { decodeHlc, encodeHlc } from "../../shared/codec/hlc.ts";
-import { deriveScopeIndex, fieldKey, receiptKey, rowKey, scopeKey, writerKey } from "../../core/relay/index.ts";
+import { fieldKey, receiptKey, rowKey, scopeKey, writerKey } from "../../core/relay/index.ts";
 import type { LinearizableStore } from "./index.ts";
 import type {
   AttemptHash,
@@ -135,8 +135,8 @@ function decodeGcClockStatus(value: string): ScopeState["gcClockStatus"] {
   return value;
 }
 
-/** `ScopeState` without `schemaRegistry`, which a separate `schema_versions` query supplies. */
-function decodeScopeWithoutRegistry(row: SqlRow): Omit<ScopeState, "schemaRegistry"> {
+/** `ScopeState` without `schemaRegistry`/`fields`/`rows`, which separate queries supply. */
+function decodeScopeWithoutRegistry(row: SqlRow): Omit<ScopeState, "schemaRegistry" | "fields" | "rows"> {
   return {
     scopeId: requiredString(column(row, "scope_id")) as ScopeId,
     epoch: requiredString(column(row, "epoch")) as Epoch,
@@ -213,6 +213,30 @@ export function loadRelayState(executor: SqlExecutor): RelayState {
     registryByScope.set(row.scopeId, registry);
   }
 
+  const fieldsByScope = new Map<string, Record<string, FieldRecord>>();
+  for (const row of executor.all({
+    sql: "SELECT scope_id, table_name, row_uid, field, value, hlc, relay_seq FROM fields",
+    parameters: [],
+    decode: decodeField,
+  })) {
+    const bucket = fieldsByScope.get(row.scopeId) ?? {};
+    bucket[fieldKey(row.scopeId, row)] = row;
+    fieldsByScope.set(row.scopeId, bucket);
+  }
+
+  const rowsByScope = new Map<string, Record<string, RowRecord>>();
+  for (const row of executor.all({
+    sql:
+      "SELECT scope_id, table_name, row_uid, liveness_state, liveness_hlc, tombstone_seq, " +
+      "tombstoned_at_server_ms, relay_seq FROM rows",
+    parameters: [],
+    decode: decodeRow,
+  })) {
+    const bucket = rowsByScope.get(row.scopeId) ?? {};
+    bucket[rowKey(row.scopeId, row)] = row;
+    rowsByScope.set(row.scopeId, bucket);
+  }
+
   const scopes: Record<string, ScopeState> = {};
   for (const row of executor.all({
     sql:
@@ -221,7 +245,12 @@ export function loadRelayState(executor: SqlExecutor): RelayState {
     parameters: [],
     decode: decodeScopeWithoutRegistry,
   })) {
-    scopes[scopeKey(row.scopeId)] = { ...row, schemaRegistry: registryByScope.get(row.scopeId) ?? {} };
+    scopes[scopeKey(row.scopeId)] = {
+      ...row,
+      schemaRegistry: registryByScope.get(row.scopeId) ?? {},
+      fields: fieldsByScope.get(row.scopeId) ?? {},
+      rows: rowsByScope.get(row.scopeId) ?? {},
+    };
   }
 
   const writers: Record<string, WriterState> = {};
@@ -247,35 +276,7 @@ export function loadRelayState(executor: SqlExecutor): RelayState {
     receipts[receiptKey(row.scopeId, row.writerId, row.deviceTxnSeq, row.attemptNo)] = row;
   }
 
-  const fields: Record<string, FieldRecord> = {};
-  for (const row of executor.all({
-    sql: "SELECT scope_id, table_name, row_uid, field, value, hlc, relay_seq FROM fields",
-    parameters: [],
-    decode: decodeField,
-  })) {
-    fields[fieldKey(row.scopeId, row)] = row;
-  }
-
-  const rows: Record<string, RowRecord> = {};
-  for (const row of executor.all({
-    sql:
-      "SELECT scope_id, table_name, row_uid, liveness_state, liveness_hlc, tombstone_seq, " +
-      "tombstoned_at_server_ms, relay_seq FROM rows",
-    parameters: [],
-    decode: decodeRow,
-  })) {
-    rows[rowKey(row.scopeId, row)] = row;
-  }
-
-  return {
-    scopes,
-    writers,
-    receipts,
-    fields,
-    rows,
-    fieldsByScope: deriveScopeIndex(fields),
-    rowsByScope: deriveScopeIndex(rows),
-  };
+  return { scopes, writers, receipts };
 }
 
 /** By-reference dirty check, plus removed values so they can be deleted. */
@@ -469,6 +470,14 @@ export function persistRelayStateDiff(executor: SqlExecutor, previous: RelayStat
   for (const scope of scopeDiff.changed) {
     const previousScope = previous.scopes[scopeKey(scope.scopeId)];
     persistScope(executor, scope, previousScope?.schemaRegistry ?? {});
+
+    const fieldDiff = diffRecord(previousScope?.fields ?? {}, scope.fields);
+    for (const field of fieldDiff.changed) persistField(executor, field);
+    for (const field of fieldDiff.removed) deleteField(executor, field);
+
+    const rowDiff = diffRecord(previousScope?.rows ?? {}, scope.rows);
+    for (const row of rowDiff.changed) persistRow(executor, row);
+    for (const row of rowDiff.removed) deleteRow(executor, row);
   }
   for (const scope of scopeDiff.removed) deleteScope(executor, scope);
 
@@ -479,14 +488,6 @@ export function persistRelayStateDiff(executor: SqlExecutor, previous: RelayStat
   const receiptDiff = diffRecord(previous.receipts, next.receipts);
   for (const receipt of receiptDiff.changed) persistReceipt(executor, receipt);
   for (const receipt of receiptDiff.removed) deleteReceipt(executor, receipt);
-
-  const fieldDiff = diffRecord(previous.fields, next.fields);
-  for (const field of fieldDiff.changed) persistField(executor, field);
-  for (const field of fieldDiff.removed) deleteField(executor, field);
-
-  const rowDiff = diffRecord(previous.rows, next.rows);
-  for (const row of rowDiff.changed) persistRow(executor, row);
-  for (const row of rowDiff.removed) deleteRow(executor, row);
 }
 
 /** In-memory `RelayState` over one SQLite connection; `writeSerialized` persists only the diff. */

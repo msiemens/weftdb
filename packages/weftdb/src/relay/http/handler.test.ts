@@ -30,7 +30,7 @@ function captureLogger(): { readonly logger: Logger; readonly calls: LogCall[] }
 }
 
 function emptyRelayState(): RelayState {
-  return { scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {}, fieldsByScope: {}, rowsByScope: {} };
+  return { scopes: {}, writers: {}, receipts: {} };
 }
 
 function freshRuntime(tokens: ReadonlyMap<string, ReturnType<typeof authContext>>): RelayRuntime<string> {

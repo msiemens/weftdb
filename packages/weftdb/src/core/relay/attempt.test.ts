@@ -49,11 +49,13 @@ function scopeState(): ScopeState {
     pinnedVersion: null,
     safeRelayTimeMs: 0,
     gcClockStatus: "ok",
+    fields: {},
+    rows: {},
   };
 }
 
 function emptyState(): RelayState {
-  return { scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {}, fieldsByScope: {}, rowsByScope: {} };
+  return { scopes: {}, writers: {}, receipts: {} };
 }
 
 const hlc: Hlc = { wallMs: 1, logicalCounter: 0, writerId: WRITER };

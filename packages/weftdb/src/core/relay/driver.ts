@@ -68,6 +68,8 @@ function newScope(scopeId: ScopeId, epoch: Epoch, nowMs: number): ScopeState {
     pinnedVersion: null,
     safeRelayTimeMs: nowMs,
     gcClockStatus: "ok",
+    fields: {},
+    rows: {},
   };
 }
 

@@ -86,7 +86,7 @@ export type ExactFieldBase =
     };
 
 export interface FieldRecord extends FieldAddress {
-  /** See `RelayState.fields` (§2.14). */
+  /** See `ScopeState.fields` (§2.14). */
   readonly scopeId: ScopeId;
   readonly value: CanonicalBytes;
   readonly hlc: Hlc;
@@ -124,7 +124,7 @@ export type LivenessRegister =
     };
 
 export interface RowRecord extends RowAddress {
-  /** See `RelayState.rows` (§2.14). One row sort; there is no stored class. */
+  /** See `ScopeState.rows` (§2.14). One row sort; there is no stored class. */
   readonly scopeId: ScopeId;
   readonly liveness: LivenessRegister;
   readonly relaySeq: RelaySeq;

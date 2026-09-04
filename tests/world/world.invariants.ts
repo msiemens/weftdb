@@ -30,7 +30,6 @@ import type {
   OverlayRowValue,
   PendingTransaction,
 } from "../../packages/weftdb/src/core/client/index.ts";
-import { deriveScopeIndex } from "../../packages/weftdb/src/core/relay/index.ts";
 import type { RelayState, ScopeState, WriterState } from "../../packages/weftdb/src/core/relay/index.ts";
 import {
   compareHlc,
@@ -88,6 +87,14 @@ function theScope(relay: RelayState): ScopeState | null {
   return has(relay.scopes, String(SCOPE_ID)) ? relay.scopes[String(SCOPE_ID)] : null;
 }
 
+function relayFields(relay: RelayState): Readonly<Record<string, FieldRecord>> {
+  return theScope(relay)?.fields ?? {};
+}
+
+function relayRows(relay: RelayState): Readonly<Record<string, RowRecord>> {
+  return theScope(relay)?.rows ?? {};
+}
+
 function receiptSlot(r: AttemptReceipt): string {
   return `${String(r.scopeId)}/${String(r.writerId)}/${String(r.deviceTxnSeq)}`;
 }
@@ -107,13 +114,13 @@ function tombstoneSeqOf(r: RowRecord) {
 
 function relayRowsByAddress(relay: RelayState): Map<string, RowRecord> {
   const out = new Map<string, RowRecord>();
-  for (const r of values(relay.rows)) out.set(rowAddr(r), r);
+  for (const r of values(relayRows(relay))) out.set(rowAddr(r), r);
   return out;
 }
 
 function relayFieldsByAddress(relay: RelayState): Map<string, FieldRecord> {
   const out = new Map<string, FieldRecord>();
-  for (const r of values(relay.fields)) out.set(fieldAddr(r), r);
+  for (const r of values(relayFields(relay))) out.set(fieldAddr(r), r);
   return out;
 }
 
@@ -157,7 +164,7 @@ function isOpen(txn: PendingTransaction): boolean {
 const inv_server_seq_bound = inv("inv_server_seq_bound [§4.1, §8.31]", (w, name) => {
   const scope = theScope(w.relay);
   if (scope === null) return ok();
-  for (const r of values(w.relay.fields)) {
+  for (const r of values(relayFields(w.relay))) {
     if (Number(r.relaySeq) > Number(scope.relaySeq)) {
       return fail(
         name,
@@ -165,7 +172,7 @@ const inv_server_seq_bound = inv("inv_server_seq_bound [§4.1, §8.31]", (w, nam
       );
     }
   }
-  for (const r of values(w.relay.rows)) {
+  for (const r of values(relayRows(w.relay))) {
     if (Number(r.relaySeq) > Number(scope.relaySeq)) {
       return fail(
         name,
@@ -179,7 +186,7 @@ const inv_server_seq_bound = inv("inv_server_seq_bound [§4.1, §8.31]", (w, nam
 /** §2.14. A field register only exists inside a row that exists. */
 const inv_no_orphan_fields = inv("inv_no_orphan_fields [§2.14]", (w, name) => {
   const rows = relayRowsByAddress(w.relay);
-  for (const f of values(w.relay.fields)) {
+  for (const f of values(relayFields(w.relay))) {
     if (!rows.has(rowKey(f))) {
       return fail(name, `field ${fieldAddr(f)} has no row record at ${rowKey(f)}`);
     }
@@ -195,7 +202,7 @@ const inv_no_orphan_fields = inv("inv_no_orphan_fields [§2.14]", (w, name) => {
 const inv_tombstone_floor = inv("inv_tombstone_floor [§6.9, §8.27]", (w, name) => {
   const scope = theScope(w.relay);
   if (scope === null) return ok();
-  for (const r of values(w.relay.rows)) {
+  for (const r of values(relayRows(w.relay))) {
     // A deleted row always has `tombstoneSeq` (`LivenessRegister`'s
     // "deleted" variant), so there is nothing left to check for that case.
     if (r.liveness.state !== "deleted") continue;
@@ -219,7 +226,7 @@ const inv_tombstone_floor = inv("inv_tombstone_floor [§6.9, §8.27]", (w, name)
  * `hist_tombstone_generation_stable`.
  */
 const inv_tombstone_generation_shape = inv("inv_tombstone_generation_shape [§4.12, §4.13, §8.26]", (w, name) => {
-  for (const r of values(w.relay.rows)) {
+  for (const r of values(relayRows(w.relay))) {
     if (r.liveness.state === "live") continue;
     if (Number(r.liveness.tombstoneSeq) <= 0) {
       return fail(name, `deleted row ${rowAddr(r)} has tombstoneSeq=${String(r.liveness.tombstoneSeq)}`);
@@ -246,7 +253,7 @@ const inv_tombstone_generation_shape = inv("inv_tombstone_generation_shape [§4.
 const inv_tombstone_age_relay_sourced = inv("inv_tombstone_age_relay_sourced [§6.6, §8.28]", (w, name) => {
   const scope = theScope(w.relay);
   if (scope === null) return ok();
-  for (const r of values(w.relay.rows)) {
+  for (const r of values(relayRows(w.relay))) {
     if (r.liveness.state === "live") continue;
     if (r.liveness.tombstonedAtRelayMs > scope.safeRelayTimeMs) {
       return fail(
@@ -269,7 +276,7 @@ const inv_tombstone_age_relay_sourced = inv("inv_tombstone_age_relay_sourced [§
  * report flags.
  */
 const inv_row_uid_below_watermark = inv("inv_row_uid_below_watermark [§2.6, §8.8]", (w, name) => {
-  for (const r of values(w.relay.rows)) {
+  for (const r of values(relayRows(w.relay))) {
     const parts = parseRowUid(r.rowUid);
     if (parts === null) continue;
     const writer = findWriter(w.relay, r.scopeId, parts.creatorWriterId);
@@ -678,7 +685,7 @@ const inv_equal_version_agrees = inv("inv_equal_version_agrees [§5.11, §5.12, 
     return null;
   };
 
-  for (const record of values(w.relay.fields)) {
+  for (const record of values(relayFields(w.relay))) {
     const f = consider("relay", record);
     if (f !== null) return f;
   }
@@ -709,7 +716,7 @@ const inv_equal_version_agrees = inv("inv_equal_version_agrees [§5.11, §5.12, 
     rowsByHlc.set(tag, { owner, record });
     return null;
   };
-  for (const record of values(w.relay.rows)) {
+  for (const record of values(relayRows(w.relay))) {
     const f = considerRow("relay", record);
     if (f !== null) return f;
   }
@@ -1304,7 +1311,7 @@ const inv_shadow_complete = inv("inv_shadow_complete [§5.4, §8.21]", (w, name)
     const shadowRows = new Map<string, RowRecord>();
     for (const r of values(d.shadow.rows)) shadowRows.set(rowAddr(r), r);
 
-    for (const record of values(w.relay.rows)) {
+    for (const record of values(scope.rows)) {
       if (Number(record.relaySeq) > cursor) continue;
       if (record.liveness.state === "deleted" && Number(record.liveness.tombstoneSeq) <= clientFloor) {
         continue; // §6.10 removed it locally
@@ -1328,7 +1335,7 @@ const inv_shadow_complete = inv("inv_shadow_complete [§5.4, §8.21]", (w, name)
       }
     }
 
-    for (const record of values(w.relay.fields)) {
+    for (const record of values(scope.fields)) {
       if (Number(record.relaySeq) > cursor) continue;
       const owner = relayRows.get(rowKey(record));
       if (
@@ -1587,7 +1594,7 @@ const inv_converged = inv("inv_converged [§1.3, §2.3, §5.14, §8.33]", (w, na
     if (!quiescent(client, scope)) continue;
 
     const expectedRows = new Set(
-      values(w.relay.rows)
+      values(relayRows(w.relay))
         .filter((r) => r.liveness.state === "live" || Number(r.liveness.tombstoneSeq) > Number(scope.tombstoneFloorSeq))
         .map(rowAddr),
     );
@@ -1884,29 +1891,17 @@ function writersOtherThan(durable: ClientDurableState, exceptHeldKey: string): O
 // Harness hygiene: not §8, but a violation here means the model itself lied
 // ===========================================================================
 
-function setEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  if (a.size !== b.size) return false;
-  for (const key of a) if (!b.has(key)) return false;
-  return true;
-}
-
-const world_relay_scope_index_consistent = inv("world_relay_scope_index_consistent", (w, name) => {
-  const wantFields = deriveScopeIndex(w.relay.fields);
-  const wantRows = deriveScopeIndex(w.relay.rows);
-  const scopeIds = new Set([
-    ...Object.keys(wantFields),
-    ...Object.keys(wantRows),
-    ...Object.keys(w.relay.fieldsByScope),
-    ...Object.keys(w.relay.rowsByScope),
-  ]);
-  for (const scopeId of scopeIds) {
-    const gotFields = w.relay.fieldsByScope[scopeId] ?? new Set<string>();
-    if (!setEqual(wantFields[scopeId] ?? new Set<string>(), gotFields)) {
-      return fail(name, `fieldsByScope[${scopeId}] disagrees with fields`);
+const world_relay_scope_partition_consistent = inv("world_relay_scope_partition_consistent", (w, name) => {
+  for (const [scopeId, scope] of entries(w.relay.scopes)) {
+    for (const [key, field] of entries(scope.fields)) {
+      if (String(field.scopeId) !== scopeId) {
+        return fail(name, `scope ${scopeId} holds field ${key} whose own scopeId is ${String(field.scopeId)}`);
+      }
     }
-    const gotRows = w.relay.rowsByScope[scopeId] ?? new Set<string>();
-    if (!setEqual(wantRows[scopeId] ?? new Set<string>(), gotRows)) {
-      return fail(name, `rowsByScope[${scopeId}] disagrees with rows`);
+    for (const [key, row] of entries(scope.rows)) {
+      if (String(row.scopeId) !== scopeId) {
+        return fail(name, `scope ${scopeId} holds row ${key} whose own scopeId is ${String(row.scopeId)}`);
+      }
     }
   }
   return ok();
@@ -1977,7 +1972,7 @@ export function relayInvariants(config: WorldConfig): readonly WorldInvariant[] 
     inv_schema_selection_is_registered,
     inv_schema_registry_wellformed,
     inv_pinned_selection_stable,
-    world_relay_scope_index_consistent,
+    world_relay_scope_partition_consistent,
     world_network_wellformed,
     world_timers_wellformed,
   ];
@@ -2019,7 +2014,7 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     inv_tombstone_generation_shape,
     inv_tombstone_age_relay_sourced,
     inv_row_uid_below_watermark,
-    world_relay_scope_index_consistent,
+    world_relay_scope_partition_consistent,
     // writer slots and receipts
     makeReceiptBound(config),
     makeRetryBudget(config),

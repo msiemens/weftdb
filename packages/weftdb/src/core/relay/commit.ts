@@ -12,7 +12,7 @@ import type {
 } from "../protocol/index.ts";
 
 import { registerChanged, type StagedState } from "./attempt.ts";
-import { indexAdd, receiptKey, receiptPrefix, scopeKey, writerKey } from "./keys.ts";
+import { receiptKey, receiptPrefix, scopeKey, writerKey } from "./keys.ts";
 import { asDeviceTxnSeq, asRelaySeq } from "./sequences.ts";
 import type { OpenSlotBinding, RelayState, ScopeState, WriterState } from "./types.ts";
 
@@ -107,22 +107,15 @@ export function commitAttempt(
   const wk = writerKey(scope.scopeId, attempt.writerId);
   const rk = receiptKey(scope.scopeId, attempt.writerId, attempt.deviceTxnSeq, attempt.attemptNo);
 
+  // §4.16: discard staged fields/rows on failure.
+  const nextScope: ScopeState = committedChange ? { ...scope, relaySeq, fields: st.fields, rows: st.rows } : scope;
+
   return {
     ...state,
     scopes: {
       ...state.scopes,
-      // §4.1: allocate a new relay sequence only if an authoritative register
-      // changed. A valid transaction whose candidates all lose does not need
-      // one; a rejected or aborted transaction never advances it.
-      [scopeKey(scope.scopeId)]: committedChange ? { ...scope, relaySeq } : scope,
+      [scopeKey(scope.scopeId)]: nextScope,
     },
-    // §4.16: discard staged fields/rows on failure.
-    fields: st.failure === null ? st.fields : state.fields,
-    rows: st.failure === null ? st.rows : state.rows,
-    fieldsByScope:
-      st.failure === null ? indexAdd(state.fieldsByScope, scope.scopeId, st.touchedFieldKeys) : state.fieldsByScope,
-    rowsByScope:
-      st.failure === null ? indexAdd(state.rowsByScope, scope.scopeId, st.touchedRowKeys) : state.rowsByScope,
     writers: { ...state.writers, [wk]: nextWriter },
     receipts: { ...state.receipts, [rk]: receipt },
   };

@@ -1,16 +1,16 @@
 import type { TombstoneSeq } from "../protocol/index.ts";
 import { without } from "../shared/index.ts";
 
-import { entriesInScope, indexRemove, rowKey, scopeKey } from "./keys.ts";
+import { rowKey, scopeKey } from "./keys.ts";
 import { asRelaySeq, asTombstoneSeq } from "./sequences.ts";
 import type { RelayState, ScopeState } from "./types.ts";
 
 // §6.8 Tombstone GC is a prefix sweep.
 
 /** Greatest eligible current tombstone generation, or null if none. */
-export function gcCutoff(state: RelayState, scope: ScopeState, ttlMs: number): TombstoneSeq | null {
+export function gcCutoff(scope: ScopeState, ttlMs: number): TombstoneSeq | null {
   let cutoff: number | null = null;
-  for (const [, row] of entriesInScope(state.rows, state.rowsByScope, scope.scopeId)) {
+  for (const row of Object.values(scope.rows)) {
     if (row.liveness.state !== "deleted") continue;
     if (row.liveness.tombstonedAtRelayMs + ttlMs > scope.safeRelayTimeMs) continue;
     if (cutoff === null || row.liveness.tombstoneSeq > cutoff) cutoff = row.liveness.tombstoneSeq;
@@ -18,23 +18,23 @@ export function gcCutoff(state: RelayState, scope: ScopeState, ttlMs: number): T
   return cutoff === null ? null : asTombstoneSeq(cutoff);
 }
 
-export function gcDoomed(state: RelayState, scope: ScopeState, ttlMs: number): ReadonlySet<string> {
-  const cutoff = gcCutoff(state, scope, ttlMs);
+export function gcDoomed(scope: ScopeState, ttlMs: number): ReadonlySet<string> {
+  const cutoff = gcCutoff(scope, ttlMs);
   // §6.6 an implausible forward clock discontinuity pauses hard deletion
   // rather than making tombstones prematurely eligible.
   if (scope.gcClockStatus !== "ok" || cutoff === null) return new Set();
   return new Set(
-    entriesInScope(state.rows, state.rowsByScope, scope.scopeId)
+    Object.entries(scope.rows)
       .filter(([, r]) => r.liveness.state === "deleted" && r.liveness.tombstoneSeq <= cutoff)
       .map(([k]) => k),
   );
 }
 
 export function relayGc(state: RelayState, scope: ScopeState, ttlMs: number): RelayState {
-  const cutoff = gcCutoff(state, scope, ttlMs);
+  const cutoff = gcCutoff(scope, ttlMs);
   if (scope.gcClockStatus !== "ok" || cutoff === null) return state;
 
-  const doomedRows = gcDoomed(state, scope, ttlMs);
+  const doomedRows = gcDoomed(scope, ttlMs);
   const sk = scopeKey(scope.scopeId);
   if (doomedRows.size === 0) {
     // The floor still advances: the generation is eligible and nothing is
@@ -49,7 +49,7 @@ export function relayGc(state: RelayState, scope: ScopeState, ttlMs: number): Re
 
   // Purge current tombstones with tombstone_seq <= cutoff, and their fields.
   const doomedFields = new Set(
-    entriesInScope(state.fields, state.fieldsByScope, scope.scopeId)
+    Object.entries(scope.fields)
       .filter(([, f]) => doomedRows.has(rowKey(scope.scopeId, f)))
       .map(([k]) => k),
   );
@@ -63,11 +63,9 @@ export function relayGc(state: RelayState, scope: ScopeState, ttlMs: number): Re
         ...scope,
         relaySeq: asRelaySeq(scope.relaySeq + 1),
         tombstoneFloorSeq: cutoff,
+        rows: without(scope.rows, doomedRows),
+        fields: without(scope.fields, doomedFields),
       },
     },
-    rows: without(state.rows, doomedRows),
-    fields: without(state.fields, doomedFields),
-    rowsByScope: indexRemove(state.rowsByScope, scope.scopeId, doomedRows),
-    fieldsByScope: indexRemove(state.fieldsByScope, scope.scopeId, doomedFields),
   };
 }

@@ -53,6 +53,7 @@ import {
   initialScopeState,
   encodeRowUid,
   relayConfigFrom,
+  scopeOf,
   valueDigest,
 } from "./world/world.fixtures.ts";
 
@@ -140,26 +141,34 @@ function clientWithFieldSynced(): ClientDurableState {
 /** The relay already holds another device's value for the field. */
 function relayWithRemoteEdit(): RelayState {
   const relay = initialRelayState(NOW_MS);
+  const scope = scopeOf(relay);
+  if (scope === null) throw new Error("the seeded relay has no scope");
   return {
     ...relay,
-    rows: {
-      [relayRowKey(SCOPE_ID, { table: TABLE, rowUid: ROW_UID })]: {
-        scopeId: SCOPE_ID,
-        table: TABLE,
-        rowUid: ROW_UID,
-        liveness: { state: "live", hlc: stamp(10, 0) },
-        relaySeq: 1 as RelaySeq,
-      } as never,
-    },
-    fields: {
-      [fieldKey(SCOPE_ID, ADDRESS)]: {
-        scopeId: SCOPE_ID,
-        table: TABLE,
-        rowUid: ROW_UID,
-        field: FIELD,
-        value: REMOTE_VALUE,
-        hlc: HLC_M,
-        relaySeq: 2 as RelaySeq,
+    scopes: {
+      ...relay.scopes,
+      [String(SCOPE_ID)]: {
+        ...scope,
+        rows: {
+          [relayRowKey(SCOPE_ID, { table: TABLE, rowUid: ROW_UID })]: {
+            scopeId: SCOPE_ID,
+            table: TABLE,
+            rowUid: ROW_UID,
+            liveness: { state: "live", hlc: stamp(10, 0) },
+            relaySeq: 1 as RelaySeq,
+          } as never,
+        },
+        fields: {
+          [fieldKey(SCOPE_ID, ADDRESS)]: {
+            scopeId: SCOPE_ID,
+            table: TABLE,
+            rowUid: ROW_UID,
+            field: FIELD,
+            value: REMOTE_VALUE,
+            hlc: HLC_M,
+            relaySeq: 2 as RelaySeq,
+          },
+        },
       },
     },
   };
@@ -209,9 +218,10 @@ function push(chain: Chain, id: string): AttemptReceipt["outcome"] | null {
   const txn = chain.durable.pendingTransactions[id];
   const body = currentAttempt(txn)?.semanticBody;
   if (body === undefined || body.kind !== "mutation") throw new Error("no mutation body");
+  const scope = scopeOf(chain.relay) ?? SCOPE;
   const staged = evalAttempt(
     chain.relay,
-    SCOPE,
+    scope,
     body.ops,
     txn.writerId,
     0 as CreatorRowSeq,
@@ -219,7 +229,13 @@ function push(chain: Chain, id: string): AttemptReceipt["outcome"] | null {
     body.protocolVersion,
   );
   if (staged.failure === null) {
-    chain.relay = { ...chain.relay, fields: staged.fields, rows: staged.rows };
+    chain.relay = {
+      ...chain.relay,
+      scopes: {
+        ...chain.relay.scopes,
+        [String(SCOPE_ID)]: { ...scope, fields: staged.fields, rows: staged.rows },
+      },
+    };
     return null;
   }
   return staged.failure;
@@ -304,7 +320,9 @@ describe("§4.10 a queued edit behind a rebased one", () => {
     drain(chain, chain.t1);
     drain(chain, chain.t2);
 
-    const merged = text(chain.relay.fields[fieldKey(SCOPE_ID, ADDRESS)].value);
+    const scope = scopeOf(chain.relay);
+    if (scope === null) throw new Error("the relay has no scope");
+    const merged = text(scope.fields[fieldKey(SCOPE_ID, ADDRESS)].value);
     expect(merged).toContain("base=B");
     expect(merged).toContain("mine=C");
   });
@@ -314,7 +332,9 @@ describe("§4.10 a queued edit behind a rebased one", () => {
     drain(chain, chain.t1);
     drain(chain, chain.t2);
 
-    const final = text(chain.relay.fields[fieldKey(SCOPE_ID, ADDRESS)].value);
+    const scope = scopeOf(chain.relay);
+    if (scope === null) throw new Error("the relay has no scope");
+    const final = text(scope.fields[fieldKey(SCOPE_ID, ADDRESS)].value);
     expect(final).toContain("M-from-remote");
   });
 });

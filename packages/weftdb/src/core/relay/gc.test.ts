@@ -16,7 +16,7 @@ import type {
 } from "../protocol/index.ts";
 import type { RowRecord } from "../protocol/index.ts";
 import { createRelayProtocol } from "./driver.ts";
-import { deriveScopeIndex, rowKey } from "./keys.ts";
+import { rowKey } from "./keys.ts";
 import { DEFAULT_RELAY_LIMITS, type RelayConfig, type RelayLimits, type RelayState, type ScopeState } from "./types.ts";
 
 const SCOPE = "scope-a" as ScopeId;
@@ -47,6 +47,8 @@ function scopeAt(safeRelayTimeMs: number): ScopeState {
     pinnedVersion: null,
     safeRelayTimeMs,
     gcClockStatus: "ok",
+    fields: {},
+    rows: {},
   };
 }
 
@@ -65,13 +67,9 @@ function stateWithTombstone(scope: ScopeState, tombstonedAtRelayMs: number): Rel
   };
   const rows = { [rowKey(SCOPE, row)]: row };
   return {
-    scopes: { [scope.scopeId]: scope },
+    scopes: { [scope.scopeId]: { ...scope, rows } },
     writers: {},
     receipts: {},
-    fields: {},
-    rows,
-    fieldsByScope: {},
-    rowsByScope: deriveScopeIndex(rows),
   };
 }
 
@@ -85,12 +83,12 @@ describe("gcClockStatus", () => {
     const jumped = protocol.step(state, { kind: "gc", scopeId: SCOPE, nowMs: 1_000_000 });
     expect(jumped.state.scopes[SCOPE]?.gcClockStatus).toBe("paused_clock_anomaly");
     expect(jumped.state.scopes[SCOPE]?.safeRelayTimeMs).toBe(0);
-    expect(Object.keys(jumped.state.rows)).toHaveLength(1);
+    expect(Object.keys(jumped.state.scopes[SCOPE]?.rows ?? {})).toHaveLength(1);
 
     // A plausible increment from the frozen safe time clears the anomaly.
     const recovered = protocol.step(jumped.state, { kind: "gc", scopeId: SCOPE, nowMs: 2_000 });
     expect(recovered.state.scopes[SCOPE]?.gcClockStatus).toBe("ok");
-    expect(Object.keys(recovered.state.rows)).toHaveLength(0);
+    expect(Object.keys(recovered.state.scopes[SCOPE]?.rows ?? {})).toHaveLength(0);
   });
 
   it("does not pause GC for a plausible gap, which purges the tombstone normally", () => {
@@ -99,6 +97,6 @@ describe("gcClockStatus", () => {
 
     const next = protocol.step(state, { kind: "gc", scopeId: SCOPE, nowMs: 2_000 });
     expect(next.state.scopes[SCOPE]?.gcClockStatus).toBe("ok");
-    expect(Object.keys(next.state.rows)).toHaveLength(0);
+    expect(Object.keys(next.state.scopes[SCOPE]?.rows ?? {})).toHaveLength(0);
   });
 });

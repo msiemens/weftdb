@@ -1,6 +1,5 @@
 import type { PullRefusalCode, PullRequest, PullResponse } from "../protocol/index.ts";
 
-import { entriesInScope } from "./keys.ts";
 import type { RelayState, ScopeState } from "./types.ts";
 
 // §5.7 Incremental pull from one relay read snapshot.
@@ -34,12 +33,8 @@ export function relayPull(state: RelayState, scope: ScopeState, req: PullRequest
   // §5.4 incremental eligibility: everything the cursor has not seen, and
   // nothing else. A record at or below the cursor is already held by the
   // complete shadow; there is no point read.
-  const fieldChanges = entriesInScope(state.fields, state.fieldsByScope, scope.scopeId)
-    .map(([, v]) => v)
-    .filter((r) => r.relaySeq > req.fromSeq);
-  const rowChanges = entriesInScope(state.rows, state.rowsByScope, scope.scopeId)
-    .map(([, v]) => v)
-    .filter((r) => r.relaySeq > req.fromSeq);
+  const fieldChanges = Object.values(scope.fields).filter((r) => r.relaySeq > req.fromSeq);
+  const rowChanges = Object.values(scope.rows).filter((r) => r.relaySeq > req.fromSeq);
 
   return {
     kind: "pull",

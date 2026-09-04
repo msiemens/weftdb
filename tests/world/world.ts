@@ -886,7 +886,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
             relayBackups: withEntry(world.relayBackups, String(command.backupId), backup),
           },
           traceNotes: [
-            `checkpoint_relay ${String(command.backupId)} (${Object.keys(world.relay.rows).length} rows, ${Object.keys(world.relay.receipts).length} receipts)`,
+            `checkpoint_relay ${String(command.backupId)} (${Object.values(world.relay.scopes).reduce((n, s) => n + Object.keys(s.rows).length, 0)} rows, ${Object.keys(world.relay.receipts).length} receipts)`,
           ],
         };
       }

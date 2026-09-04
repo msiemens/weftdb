@@ -78,6 +78,9 @@ export interface ScopeState {
   readonly pinnedVersion: SchemaVersion | null;
   readonly safeRelayTimeMs: number;
   readonly gcClockStatus: "ok" | "paused_clock_anomaly";
+  /** §2.14 this scope's own field and row registers. */
+  readonly fields: StringKeyed<FieldRecord>;
+  readonly rows: StringKeyed<RowRecord>;
 }
 
 export interface WriterState {
@@ -115,10 +118,6 @@ export interface RelayState {
   readonly scopes: StringKeyed<ScopeState>;
   readonly writers: StringKeyed<WriterState>;
   readonly receipts: StringKeyed<AttemptReceipt>;
-  readonly fields: StringKeyed<FieldRecord>;
-  readonly rows: StringKeyed<RowRecord>;
-  readonly fieldsByScope: StringKeyed<ReadonlySet<string>>;
-  readonly rowsByScope: StringKeyed<ReadonlySet<string>>;
 }
 
 export type RelayEvent =

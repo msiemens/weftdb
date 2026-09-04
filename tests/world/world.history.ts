@@ -141,13 +141,13 @@ function summarize(r: AttemptReceipt): ReceiptSummary {
 
 function fieldsByAddress(relay: RelayState): Map<string, FieldRecord> {
   const out = new Map<string, FieldRecord>();
-  for (const r of values(relay.fields)) out.set(fieldKey(r), r);
+  for (const r of values(scopeOf(relay)?.fields ?? {})) out.set(fieldKey(r), r);
   return out;
 }
 
 function rowsByAddress(relay: RelayState): Map<string, RowRecord> {
   const out = new Map<string, RowRecord>();
-  for (const r of values(relay.rows)) out.set(rowKey(r), r);
+  for (const r of values(scopeOf(relay)?.rows ?? {})) out.set(rowKey(r), r);
   return out;
 }
 
@@ -164,10 +164,11 @@ function receiptsByAttempt(relay: RelayState): Map<string, AttemptReceipt> {
 
 function greatestHlc(relay: RelayState, current: Hlc | null): Hlc | null {
   let best = current;
-  for (const r of values(relay.fields)) {
+  const scope = scopeOf(relay);
+  for (const r of values(scope?.fields ?? {})) {
     if (best === null || compareHlc(r.hlc, best) > 0) best = r.hlc;
   }
-  for (const r of values(relay.rows)) {
+  for (const r of values(scope?.rows ?? {})) {
     if (best === null || compareHlc(r.liveness.hlc, best) > 0) best = r.liveness.hlc;
   }
   return best;
@@ -940,9 +941,9 @@ export function stepHistory<LocalMutation>(
     const d = next.clients[key].durable;
     if (String(d.shadowEpoch) !== nextEpoch) continue;
     const shadow = rowsByAddress({
-      ...next.relay,
-      rows: d.shadow.rows,
-      fields: {},
+      scopes: { [String(SCOPE_ID)]: { ...nextScope, rows: d.shadow.rows, fields: {} } },
+      writers: {},
+      receipts: {},
     });
     if (Number(d.lastRelaySeq) >= Number(nextScope.relaySeq)) {
       for (const addr of [...purgedRows].sort()) {

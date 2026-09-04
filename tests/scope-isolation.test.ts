@@ -112,6 +112,8 @@ function freshScope(scopeId: ScopeId, nowMs: number): ScopeState {
     pinnedVersion: null,
     safeRelayTimeMs: nowMs,
     gcClockStatus: "ok",
+    fields: {},
+    rows: {},
   };
 }
 
@@ -120,10 +122,6 @@ function twoScopeState(nowMs: number): RelayState {
     scopes: { [String(SCOPE_A)]: freshScope(SCOPE_A, nowMs), [String(SCOPE_B)]: freshScope(SCOPE_B, nowMs) },
     writers: {},
     receipts: {},
-    fields: {},
-    rows: {},
-    fieldsByScope: {},
-    rowsByScope: {},
   };
 }
 
@@ -243,12 +241,13 @@ function scopeSlice(state: RelayState, scopeId: ScopeId) {
     }
     return out;
   };
+  const scope = state.scopes[sid] ?? null;
   return {
-    scope: state.scopes[sid] ?? null,
+    scope,
     writers: pick(state.writers),
     receipts: pick(state.receipts),
-    fields: pick(state.fields),
-    rows: pick(state.rows),
+    fields: scope === null ? {} : scope.fields,
+    rows: scope === null ? {} : scope.rows,
   };
 }
 
@@ -390,18 +389,18 @@ function assertScopeNeverLeaks(active: ScopeId): void {
   h = { state: gcState, scope: scopeOf(gcState, active) };
   const purgedRow = base.rows[`${String(active)}:${MAIN}`];
   assert.strictEqual(
-    h.state.rows[rowKey(active, purgedRow)],
+    h.scope.rows[rowKey(active, purgedRow)],
     undefined,
     "the active scope's tombstoned row must be purged",
   );
   assert.strictEqual(
-    h.state.fields[fieldKey(active, { ...purgedRow, field: FIELD })],
+    h.scope.fields[fieldKey(active, { ...purgedRow, field: FIELD })],
     undefined,
     "the purged row's field must go with it",
   );
   const otherPurgedRow = base.rows[`${String(other)}:${MAIN}`];
   assert.notStrictEqual(
-    h.state.rows[rowKey(other, otherPurgedRow)],
+    scopeOf(h.state, other).rows[rowKey(other, otherPurgedRow)],
     undefined,
     "the other scope's identically-timed tombstone must survive this scope's GC sweep",
   );

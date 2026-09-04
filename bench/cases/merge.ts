@@ -73,7 +73,9 @@ async function lwwFieldWrite(config: BenchConfig): Promise<CaseResult> {
     await client.db.setOnline(true);
     await waitForSettled(client.db);
     const elapsed = performance.now() - start;
-    const relayFields = await relay.store.readSnapshot((state) => Object.keys(state.fields).length);
+    const relayFields = await relay.store.readSnapshot((state) =>
+      Object.values(state.scopes).reduce((total, scope) => total + Object.keys(scope.fields).length, 0),
+    );
     if (relayFields === 0) throw new Error("no field reached the relay");
     return elapsed;
   }, config.relayBudget);
