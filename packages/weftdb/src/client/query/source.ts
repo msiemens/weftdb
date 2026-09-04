@@ -91,12 +91,21 @@ export function useWeftQuerySnapshot(
   const store: ExternalStore<readonly MaterializedRow[]> = {
     subscribe: (onStoreChange) => {
       let live = true;
+      let lastRows: readonly MaterializedRow[] | undefined;
+      // Both `watch` resolving and an engine recompute can fire against an
+      // unchanged result; notify only when `getSnapshot` would actually differ.
+      const notifyIfChanged = () => {
+        const rows = context.engine.getSqlSnapshot(query, context.select, context.rows).rows;
+        if (rows === lastRows) return;
+        lastRows = rows;
+        onStoreChange();
+      };
       // `watch` is async; `subscribe` must return synchronously, so the first
       // result arrives as an ordinary store-change notification.
       void context.watch(query).then(() => {
-        if (live) onStoreChange();
+        if (live) notifyIfChanged();
       });
-      const unsubscribe = context.engine.subscribeSql(query, onStoreChange);
+      const unsubscribe = context.engine.subscribeSql(query, notifyIfChanged);
       return () => {
         live = false;
         unsubscribe();
