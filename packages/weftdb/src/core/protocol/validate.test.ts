@@ -4,10 +4,10 @@ import { isMutationOp } from "./validate.ts";
 import type { MutationOp } from "./messages.ts";
 
 const NUL = String.fromCharCode(0);
-const hlc = { wallMs: 0, logicalCounter: 0, writerId: "w:writer-1" };
+const hlc = { wallMs: 1, logicalCounter: 0, writerId: "w:writer-1" };
 
-function createOp(table: string, rowUid: string): unknown {
-  return { kind: "create", table, rowUid, creatorRowSeq: 1, hlc };
+function createOp(table: string, rowUid: string, opHlc: unknown = hlc): unknown {
+  return { kind: "create", table, rowUid, creatorRowSeq: 1, hlc: opHlc };
 }
 
 describe("isMutationOp", () => {
@@ -34,5 +34,14 @@ describe("isMutationOp", () => {
       hlc,
     };
     expect(isMutationOp(op as unknown as MutationOp)).toBe(false);
+  });
+
+  it("rejects an hlc whose wallMs is zero or negative (§3.21: not a valid clock triple)", () => {
+    expect(isMutationOp(createOp("items", "w:writer-1#1", { ...hlc, wallMs: 0 }) as MutationOp)).toBe(false);
+    expect(isMutationOp(createOp("items", "w:writer-1#1", { ...hlc, wallMs: -1 }) as MutationOp)).toBe(false);
+  });
+
+  it("rejects an hlc whose wallMs is not an integer", () => {
+    expect(isMutationOp(createOp("items", "w:writer-1#1", { ...hlc, wallMs: 1.5 }) as MutationOp)).toBe(false);
   });
 });

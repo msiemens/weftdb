@@ -7,7 +7,8 @@ import type { MutationOp } from "./messages.ts";
 function isHlc(value: unknown): value is Hlc {
   if (typeof value !== "object" || value === null) return false;
   const v = value as { readonly [key: string]: unknown };
-  return typeof v.wallMs === "number" && typeof v.logicalCounter === "number" && typeof v.writerId === "string";
+  if (typeof v.wallMs !== "number" || !Number.isInteger(v.wallMs) || v.wallMs <= 0) return false;
+  return typeof v.logicalCounter === "number" && typeof v.writerId === "string";
 }
 
 function isExactFieldBase(value: unknown): value is ExactFieldBase {

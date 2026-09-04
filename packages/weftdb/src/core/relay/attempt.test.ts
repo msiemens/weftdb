@@ -56,7 +56,7 @@ function emptyState(): RelayState {
   return { scopes: {}, writers: {}, receipts: {}, fields: {}, rows: {}, fieldsByScope: {}, rowsByScope: {} };
 }
 
-const hlc: Hlc = { wallMs: 0, logicalCounter: 0, writerId: WRITER };
+const hlc: Hlc = { wallMs: 1, logicalCounter: 0, writerId: WRITER };
 
 function validCreateOp(): MutationOp {
   return { kind: "create", table: TABLE, rowUid: ROW_UID, creatorRowSeq: 1 as CreatorRowSeq, hlc };
@@ -98,6 +98,20 @@ describe("evalAttempt against a structurally invalid op", () => {
 
   it("rejects an unrecognized op kind the same way", () => {
     const badOp = { kind: "wipe", table: TABLE, rowUid: ROW_UID } as unknown as MutationOp;
+    const staged = evalAttempt(
+      emptyState(),
+      scopeState(),
+      [badOp],
+      WRITER,
+      0 as CreatorRowSeq,
+      CONFIG,
+      WEFT_PROTOCOL_VERSION,
+    );
+    expect(staged.failure).toMatchObject({ kind: "rejected", disposition: "malformed_op", failedOpIndex: 0 });
+  });
+
+  it("rejects an hlc whose wallMs is not a valid clock triple (§3.21)", () => {
+    const badOp = { ...validCreateOp(), hlc: { wallMs: -1, logicalCounter: 0, writerId: WRITER } };
     const staged = evalAttempt(
       emptyState(),
       scopeState(),
