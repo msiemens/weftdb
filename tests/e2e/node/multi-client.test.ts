@@ -12,6 +12,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 
+import { copyFileSync } from "node:fs";
+
 import { startTestRelay } from "../support/relay.ts";
 import {
   openClient,
@@ -22,6 +24,7 @@ import {
   waitFor,
   waitForSteadyState,
 } from "../support/client.ts";
+import { nodeSqliteFile } from "../../../packages/weftdb/src/client/storage/node.ts";
 import type { ClientId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 
 describe("two independent clients converging through one relay", () => {
@@ -145,5 +148,69 @@ describe("two independent clients converging through one relay", () => {
     await waitFor(() => readDomainRows(fileB.path, "items")[0]?.["_weft_liveness_state"] === "deleted", {
       timeoutMs: 5_000,
     });
+  });
+});
+
+// §1.4 client database cloning; §3.8/§3.9/§3.13/§3.17 conflict/divergence/recovery; §5.6 session lifetime.
+describe("two clones sharing one writer identity", () => {
+  const cleanups: (() => void)[] = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) cleanups.pop()?.();
+  });
+
+  it("diverges, retires the writer, and re-handshakes for its replacement", async () => {
+    const relay = startTestRelay();
+    relay.authorize("dev-token", "dev-user", ["scope-a"]);
+
+    const fileOriginal = tempDatabaseFile("weft-clone-original");
+    const fileClone = tempDatabaseFile("weft-clone-copy");
+    cleanups.push(fileOriginal.cleanup, fileClone.cleanup);
+
+    const dbSeed = await openClient({
+      file: fileOriginal.path,
+      scopeId: "scope-a",
+      credential: () => "dev-token",
+      relay: relay.transportFor(randomUUID() as ClientId, "dev-token"),
+    });
+    await waitForSteadyState(dbSeed);
+    await dbSeed.create("items", { title: "seed", note: "", done: false });
+    await waitFor(() => dbSeed.status().pendingIntentCount === 0, { timeoutMs: 5_000 });
+    await dbSeed.close();
+
+    copyFileSync(nodeSqliteFile(fileOriginal.path, "scope-a"), nodeSqliteFile(fileClone.path, "scope-a"));
+
+    const dbOriginal = await openClient({
+      file: fileOriginal.path,
+      scopeId: "scope-a",
+      credential: () => "dev-token",
+      relay: relay.transportFor(randomUUID() as ClientId, "dev-token"),
+    });
+    cleanups.push(() => void dbOriginal.close());
+    await waitForSteadyState(dbOriginal);
+
+    const dbClone = await openClient({
+      file: fileClone.path,
+      scopeId: "scope-a",
+      credential: () => "dev-token",
+      relay: relay.transportFor(randomUUID() as ClientId, "dev-token"),
+    });
+    cleanups.push(() => void dbClone.close());
+    await waitForSteadyState(dbClone);
+
+    const sharedWriterId = dbOriginal.status().writerId;
+    expect(dbClone.status().writerId).toBe(sharedWriterId);
+
+    await dbClone.create("items", { title: "from clone", note: "", done: false });
+    await waitFor(() => dbClone.status().pendingIntentCount === 0, { timeoutMs: 5_000 });
+
+    await dbOriginal.create("items", { title: "from original", note: "", done: false });
+
+    await waitFor(() => dbOriginal.status().writerId !== sharedWriterId, { timeoutMs: 5_000 });
+    const replacementWriterId = dbOriginal.status().writerId;
+    expect(replacementWriterId).not.toBe(sharedWriterId);
+
+    await dbOriginal.create("items", { title: "after rotation", note: "", done: false });
+
+    await waitFor(() => dbOriginal.status().pendingIntentCount === 0, { timeoutMs: 5_000 });
   });
 });

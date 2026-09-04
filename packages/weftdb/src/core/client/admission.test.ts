@@ -3,6 +3,8 @@
 import { describe, expect, it } from "vitest";
 
 import { attemptHashOf } from "../../shared/codec/attempt-hash.ts";
+import { digestCanonicalBytes } from "../../shared/codec/digest.ts";
+import { encodeRowUid } from "../../shared/codec/row-uid.ts";
 import type {
   AttemptHash,
   AttemptNo,
@@ -20,7 +22,13 @@ import type {
 } from "../protocol/index.ts";
 import { receiveEnvelope } from "./admission.ts";
 import { emptyEphemeralState, freshAttempts, freshMutationBody } from "./records.ts";
-import type { ClientDurableState, ClientState, PendingTransaction, PersistedAttempt } from "./types.ts";
+import type {
+  ClientAuthoringConfig,
+  ClientDurableState,
+  ClientState,
+  PendingTransaction,
+  PersistedAttempt,
+} from "./types.ts";
 
 const WRITER = "w1" as WriterId;
 const TXN = "txn:1" as TxnId;
@@ -270,5 +278,67 @@ describe("admitTxnStatus: receipt for an attempt this copy never prepared", () =
     const settled = result.state.durable.pendingTransactions["t1"];
     expect(settled?.slotState.kind).toBe("terminal_finalized");
     expect(result.state.durable.quarantine["t1"]).toBeUndefined();
+  });
+});
+
+function stateWithRetireWriter(): ClientState {
+  return {
+    durable: baseDurable(pendingTxn()),
+    ephemeral: {
+      ...emptyEphemeralState(),
+      sessionId: SESSION,
+      serverEpoch: EPOCH,
+      carriers: {
+        retire_writer: { kind: "retire_writer", requestId: REQUEST, openedAtMs: 0, writerId: WRITER },
+      },
+    },
+  };
+}
+
+function retireWriterResponse(
+  disposition: "retired" | "already_retired" | "stale_writer_fence",
+): Parameters<typeof receiveEnvelope>[1] {
+  return {
+    kind: "session_envelope",
+    scopeId: "scope1" as ClientState["durable"]["scopeId"],
+    sessionId: SESSION,
+    requestId: REQUEST,
+    body: { kind: "retire_writer", disposition, writerId: WRITER },
+  };
+}
+
+const testAuthoring: ClientAuthoringConfig = {
+  clientRetryLimit: 5,
+  heldIntentLimitBytes: 1_000_000,
+  resolveMerge: ({ local }) => local,
+  digest: digestCanonicalBytes,
+  encodeRowUid,
+  mintWriter: () => "w2" as WriterId,
+  attemptHash: attemptHashOf,
+  mintIds: (_durable, purpose) => ({
+    localTxnRecordId: `ltr:${purpose}` as PendingTransaction["localTxnRecordId"],
+    logicalIntentId: `li:${purpose}` as PendingTransaction["logicalIntentId"],
+    txnId: `txn:${purpose}` as TxnId,
+  }),
+};
+
+describe("admitRetireWriter (§3.17 / §5.6)", () => {
+  it("restarts the session on stale_writer_fence, so the next handshake re-establishes it", () => {
+    const state = stateWithRetireWriter();
+    const result = receiveEnvelope(state, retireWriterResponse("stale_writer_fence"), {
+      authoring: undefined,
+      nowMs: 0,
+    });
+
+    expect(result.state.ephemeral.sessionId).toBeNull();
+    expect(result.state.durable.writerFence).toBeNull();
+  });
+
+  it("restarts the session on retired, so the replacement writer's handshake acquires a fresh fence", () => {
+    const state = stateWithRetireWriter();
+    const result = receiveEnvelope(state, retireWriterResponse("retired"), { authoring: testAuthoring, nowMs: 0 });
+
+    expect(result.state.ephemeral.sessionId).toBeNull();
+    expect(result.state.durable.writerId).toBe("w2");
   });
 });

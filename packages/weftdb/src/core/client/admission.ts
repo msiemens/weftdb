@@ -628,10 +628,10 @@ function admitRetireWriter(
   const closed = closeCarrier(state, "retire_writer");
   if (body.disposition === "stale_writer_fence") {
     return {
-      state: {
+      state: restartSession({
         durable: { ...closed.durable, revision: bumpRevision(closed.durable.revision), writerFence: null },
         ephemeral: closed.ephemeral,
-      },
+      }),
       effects: [],
       durableChanged: true,
     };
@@ -653,10 +653,14 @@ function admitRetireWriter(
 
   // §2.13: inboxed records leave `pendingTransactions`, so anything left
   // naming one of them is swept into quarantine rather than left dangling.
-  return notifying({
-    durable: settleRemovedIntent(inboxed),
-    ephemeral: closed.ephemeral,
-  });
+  // §5.6: retirement replaces the session, same as the sibling
+  // stale_writer_fence branch above.
+  return notifying(
+    restartSession({
+      durable: settleRemovedIntent(inboxed),
+      ephemeral: closed.ephemeral,
+    }),
+  );
 }
 
 /**
