@@ -4,6 +4,7 @@
  * N connections.
  */
 import { weftDatabaseKey, type DatabaseIdentity } from "../storage/database-key.ts";
+import { RuntimeStoppedError } from "../runtime.ts";
 import { shareDatabase, type SharedDatabase, type SharedDatabaseOptions } from "./database.ts";
 import type { Endpoint, WorkerRequest } from "./transport.ts";
 import { KeyedPool, type PoolHandle } from "../shared/keyed-pool.ts";
@@ -106,6 +107,11 @@ export class DatabaseRouter {
       held.delete(pending);
       if (held.size === 0) this.#held.delete(key);
       await handle.release();
+      port.removeEventListener("message", listener);
+      const stopped = new RuntimeStoppedError("the worker is stopping");
+      for (const request of queued) {
+        port.postMessage({ id: request.id, ok: false, error: stopped.message, errorName: stopped.name });
+      }
       return;
     }
     port.removeEventListener("message", listener);

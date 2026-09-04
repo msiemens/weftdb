@@ -85,3 +85,31 @@ describe("DatabaseRouter open failure", () => {
     expect(attempts).toBe(2);
   });
 });
+
+describe("DatabaseRouter.stop() racing an in-flight open", () => {
+  it("answers a tab whose hydrate raced a shutdown, instead of leaving it to hang forever", async () => {
+    let resolveOpen!: (value: OpenedDatabase) => void;
+    const gate = new Promise<OpenedDatabase>((resolve) => {
+      resolveOpen = resolve;
+    });
+    const router = new DatabaseRouter({
+      openDatabase: (): Promise<OpenedDatabase> => gate,
+    });
+
+    const tab = connectRawTab(router);
+    tab.send(1);
+    await waitFor(() => router.serving.length > 0);
+
+    const stopPromise = router.stop();
+    resolveOpen({
+      host: new FakeDatabaseHost(),
+      rows: new FakeRowSource(),
+      schemaHash: SCHEMA_HASH,
+      close: () => Promise.resolve(),
+    });
+    await stopPromise;
+
+    await waitFor(() => tab.replies.length === 1);
+    expect(tab.replies[0]).toMatchObject({ id: 1, ok: false, errorName: "RuntimeStoppedError" });
+  });
+});
