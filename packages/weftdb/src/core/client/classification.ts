@@ -107,9 +107,16 @@ type ClassificationEffect =
  * held outcome; quarantining on top of it would put two decisions on one
  * slot (§8.24).
  *
- * The exemption is epoch-scoped. §3.18 / §5.16: across an epoch replacement
- * nothing from the abandoned history is comparable, so a committed outcome
- * from an old epoch settles nothing about the new one.
+ * §5.17: the exemption itself is not epoch-scoped, because an old-epoch
+ * receipt still establishes that the transaction committed regardless of
+ * which epoch is now current. What differs by epoch is what the client may
+ * still wait for. Same-epoch, §5.5's ordinary cursor-advancing pull remains
+ * the only thing that finalizes the record, so it is left `pending`
+ * unchanged. Across a replacement there is no cursor left to advance
+ * against: `outcomeRelaySeq` names a position in the abandoned epoch's
+ * changefeed, one the replacement shadow's cursor cannot be compared to. The
+ * record is finalized directly, the same disposition §5.5 gives a committed
+ * outcome once its cursor condition is met.
  */
 export function applyClassification(
   txn: PendingTransaction,
@@ -120,9 +127,15 @@ export function applyClassification(
   const holdsCommitted =
     (slot.kind === "terminal_awaiting_cursor" || slot.kind === "terminal_finalized") &&
     slot.receipt.outcome.kind === "committed";
-  const authoredEpoch = currentAttempt(txn)?.semanticBody.authoredEpoch ?? null;
-  if (holdsCommitted && authoredEpoch === currentEpoch) {
-    return { kind: "pending", transaction: txn };
+  if (holdsCommitted) {
+    const authoredEpoch = currentAttempt(txn)?.semanticBody.authoredEpoch ?? null;
+    if (authoredEpoch === currentEpoch || slot.kind === "terminal_finalized") {
+      return { kind: "pending", transaction: txn };
+    }
+    return {
+      kind: "pending",
+      transaction: { ...txn, slotState: { ...slot, kind: "terminal_finalized" } },
+    };
   }
   if (classification === "historically_ambiguous") {
     return {

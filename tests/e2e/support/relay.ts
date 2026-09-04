@@ -26,7 +26,7 @@ import {
   type RelayResponseSink,
 } from "../../../packages/weftdb/src/relay/index.ts";
 import { authContext, staticTokenAuthenticator } from "../../../packages/weftdb/src/relay/http/handler.ts";
-import type { ClientId, RelayEnvelope, SessionId } from "../../../packages/weftdb/src/core/protocol/index.ts";
+import type { ClientId, Epoch, RelayEnvelope, SessionId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 import type { MessageTransport } from "../../../packages/weftdb/src/shared/transport.ts";
 import type { RelayTransport } from "../../../packages/weftdb/src/client/index.ts";
 
@@ -44,13 +44,18 @@ export interface TestRelay {
  * `ClientRuntime`. A frozen fake relay clock against a live client clock
  * trips §6.1/§6.3 `clock_skew` within a minute. A controlled-clock test must
  * pass the same clock (or lockstep clocks) to both sides.
+ *
+ * `epoch`, when given, replaces the scope-derived `mintEpoch` with a fixed
+ * one. §5.16: a second `startTestRelay` for the same scope with a different
+ * `epoch` models a relay restored from backup.
  */
-export function startTestRelay(options: { readonly nowMs?: () => number } = {}): TestRelay {
+export function startTestRelay(options: { readonly nowMs?: () => number; readonly epoch?: Epoch } = {}): TestRelay {
   const nowMs = options.nowMs ?? Date.now;
 
   const tokens = new Map<string, ReturnType<typeof authContext>>();
   const authenticator = staticTokenAuthenticator(tokens);
 
+  const fixedEpoch = options.epoch;
   const relayConfig: RelayConfig = {
     limits: DEFAULT_RELAY_LIMITS,
     digest: digestCanonicalBytes,
@@ -58,7 +63,7 @@ export function startTestRelay(options: { readonly nowMs?: () => number } = {}):
     // Deterministic per scope so `seedNegotiatedIdentity` can pre-agree.
     // Do not use this in `refresh-quarantine` tests: they need the real
     // bootstrap-vs-relay handshake this would mask.
-    mintEpoch: (scopeId) => negotiatedEpochFor(scopeId),
+    mintEpoch: (scopeId) => fixedEpoch ?? negotiatedEpochFor(scopeId),
   };
 
   const runtime = new RelayRuntime<string>({
