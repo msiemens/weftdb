@@ -119,7 +119,6 @@ export function inboxRecoverableSet(durable: ClientDurableState, retiring: Write
     nextDeviceTxnSeq: 1 as DeviceTxnSeq,
     nextCreatorRowSeq: 1 as CreatorRowSeq,
     receiptAckSeqs,
-    lastEmittedHlc: null,
   };
 }
 

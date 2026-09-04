@@ -24,7 +24,7 @@ import type {
 import { hlcLt } from "../protocol/index.ts";
 import { joinKey } from "../shared/index.ts";
 import { emissionFloor } from "./hlc.ts";
-import { recoverAmbiguous } from "./migration.ts";
+import { inboxRecoverableSet, recoverAmbiguous } from "./migration.ts";
 import type { ClientAuthoringConfig, ClientDurableState, QuarantinedIntent } from "./types.ts";
 
 const WRITER = "w1" as WriterId;
@@ -113,6 +113,19 @@ function testConfig(): ClientAuthoringConfig {
     }),
   };
 }
+
+describe("inboxRecoverableSet emission floor (§2.8, §2.11, §3.17)", () => {
+  it("carries lastEmittedHlc across a same-epoch writer retirement", () => {
+    const durable = baseDurable();
+    const emitted = durable.lastEmittedHlc;
+    expect(emitted).not.toBeNull();
+
+    const rotated: ClientDurableState = { ...durable, writerId: "w2" as WriterId };
+    const inboxed = inboxRecoverableSet(rotated, WRITER);
+
+    expect(inboxed.lastEmittedHlc).toEqual(emitted);
+  });
+});
 
 describe("recoverAmbiguous emission floor", () => {
   it("stamps the recovered chain at or above emissionFloor, not observedHlcFloor alone", () => {

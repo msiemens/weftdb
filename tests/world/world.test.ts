@@ -106,7 +106,11 @@ import { drawsArbitrary, type Draw } from "./world.arbitraries.ts";
 import { fuzz, parseFuzzArgs } from "./world.fuzz.ts";
 import { fuzzCell, searchCell, shrinkViolation } from "./world.harness.ts";
 import { BEYOND_SWEEP_TARGETS, searchToward, traceReaches } from "./world.search.ts";
-import { DUPLICATE_AFTER_MIGRATION_TRACE, RETRY_EXHAUSTED_TRACE } from "./world.fuzz.trace.ts";
+import {
+  DUPLICATE_AFTER_MIGRATION_TRACE,
+  EMISSION_FLOOR_AFTER_RETIREMENT_TRACE,
+  RETRY_EXHAUSTED_TRACE,
+} from "./world.fuzz.trace.ts";
 import { formatRun, runDraws, runFailed } from "./world.run.ts";
 import { initialHistory, stepHistory } from "./world.history.ts";
 import {
@@ -4895,6 +4899,19 @@ describe("§3.20 retry budget", () => {
       !BEYOND_SWEEP_TARGETS.w_relay_retry_cap.hit(result.world),
       "protocol_retry_cap_exceeded appeared under a client whose retry limit is strictly below the relay ceiling",
     );
+  });
+});
+
+// ===========================================================================
+// §2.8 / §2.11 emission floor across a §3.17 same-epoch writer retirement
+// ===========================================================================
+
+describe("§3.17 writer retirement emission floor", () => {
+  test("EMISSION_FLOOR_AFTER_RETIREMENT_TRACE stays legal through the retirement", () => {
+    const result = runDraws(model, invariants, freshWorld(), EMISSION_FLOOR_AFTER_RETIREMENT_TRACE, {
+      stopOnFailure: false,
+    });
+    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
   });
 });
 
