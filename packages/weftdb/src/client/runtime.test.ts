@@ -533,6 +533,48 @@ describe("client transaction commit vs. a concurrent ephemeral step", () => {
   });
 });
 
+describe("beginClientTransaction vs. a concurrent durable commit", () => {
+  it("waits for a reducer step's own durable commit before opening (§5.9)", async () => {
+    const h = harness({
+      domain: {
+        transaction: { run: (fn) => Promise.resolve(fn({})) },
+        materialize: () => undefined,
+      },
+    });
+    await h.runtime.start();
+
+    h.core.script = (state, event) =>
+      event.kind === "wake_sync" ? sendingTransition(state, "r7") : { state, effects: [], durableChanged: false };
+
+    let release = (): void => {};
+    h.store.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const wakePromise = h.runtime.wake();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.trace).toContain("step:wake_sync");
+
+    let began = false;
+    const beginPromise = h.runtime.beginClientTransaction().then((result) => {
+      began = true;
+      return result;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(began).toBe(false);
+
+    h.store.gate = null;
+    release();
+    await wakePromise;
+    await beginPromise;
+    expect(began).toBe(true);
+  });
+});
+
 describe("transport failure, deadlines and reconnection", () => {
   it("turns a refused send into request_timeout, then offline, then backoff", async () => {
     const h = harness();

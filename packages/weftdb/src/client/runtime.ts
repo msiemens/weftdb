@@ -367,6 +367,13 @@ interface OpenClientTxn<DomainTx> {
   finished: Promise<void>;
 }
 
+/**
+ * Exclusive hold on the write path, taken by whichever of `runStep`'s
+ * durable-changing branch or `commitClientTransaction`'s commit-or-rollback
+ * sequence is running.
+ */
+type WriteLock = null | { readonly kind: "durable_commit" } | { readonly kind: "client_txn_commit" };
+
 export class ClientRuntime<DomainTx = unknown> {
   private current: ClientState | null = null;
   private running = false;
@@ -414,14 +421,14 @@ export class ClientRuntime<DomainTx = unknown> {
    * callback: that is the write-exclusion lock.
    */
   private clientTxn: OpenClientTxn<DomainTx> | null = null;
-  private durableCommitDepth = 0;
   /**
-   * True from the start of `commitClientTransaction`'s commit-or-rollback
-   * sequence until `this.current` reflects its outcome, or, on rollback,
-   * until the session is torn down. `finishClientTxn` clears `clientTxn`
-   * one step before that assignment, so this covers the gap it leaves.
+   * `"client_txn_commit"` holds from the start of `commitClientTransaction`'s
+   * commit-or-rollback sequence until `this.current` reflects its outcome,
+   * or, on rollback, until the session is torn down. `finishClientTxn` clears
+   * `clientTxn` one step before that assignment, so this covers the gap it
+   * leaves.
    */
-  private clientTxnCommitInFlight = false;
+  private writeLock: WriteLock = null;
   private writesWaiting = 0;
   private readonly writeWaiters: Array<() => void> = [];
 
@@ -554,7 +561,7 @@ export class ClientRuntime<DomainTx = unknown> {
     if (domain === undefined) {
       throw new Error("client transactions require a domain transaction");
     }
-    await this.waitWhile(() => this.clientTxn !== null || this.durableCommitDepth > 0 || this.clientTxnCommitInFlight);
+    await this.waitWhile(() => this.writePathBusy());
     if (!this.running) throw new RuntimeStoppedError(undefined, this.faultReason);
 
     const unique = crypto.randomUUID();
@@ -654,7 +661,7 @@ export class ClientRuntime<DomainTx = unknown> {
       return { empty: true };
     }
 
-    this.clientTxnCommitInFlight = true;
+    this.writeLock = { kind: "client_txn_commit" };
     try {
       const state = this.requireState();
       const intent: LocalMutationIntent = { ops: session.ops, identity: session.identity };
@@ -688,15 +695,12 @@ export class ClientRuntime<DomainTx = unknown> {
         if (!materialized) {
           await domain.clientTxn?.revert(tx, session.undos);
         }
-        this.durableCommitDepth += 1;
         try {
           await this.deps.store.commit(state.durable.revision, transition.state.durable);
           if (materialized) await domain.materialize(tx, state.durable, transition.state.durable);
         } catch (error) {
           await this.finishClientTxn(session, "rollback");
           throw error;
-        } finally {
-          this.durableCommitDepth -= 1;
         }
       }
 
@@ -710,7 +714,7 @@ export class ClientRuntime<DomainTx = unknown> {
       this.notifyStatus();
       return { empty: false, commit, materialized, createCount };
     } finally {
-      this.clientTxnCommitInFlight = false;
+      this.writeLock = null;
       this.wakeWriteWaiters();
     }
   }
@@ -778,6 +782,18 @@ export class ClientRuntime<DomainTx = unknown> {
   private tableOfCreated(opIndex: number): TableName | undefined {
     const op = this.clientTxn?.ops[opIndex];
     return op?.kind === "create" ? op.table : undefined;
+  }
+
+  private writePathBusy(): boolean {
+    return this.clientTxn !== null || this.writeLock !== null;
+  }
+
+  private writePathHeldByClientTxn(): boolean {
+    return this.clientTxn !== null || this.writeLock?.kind === "client_txn_commit";
+  }
+
+  private clientTxnCommitSettling(): boolean {
+    return this.writeLock?.kind === "client_txn_commit";
   }
 
   private async waitWhile(blocked: () => boolean): Promise<void> {
@@ -920,13 +936,13 @@ export class ClientRuntime<DomainTx = unknown> {
       const event = entry.makeEvent(this.deps.nowMs());
       const transition: ClientTransition = this.deps.core.step(state, event);
 
-      if (transition.durableChanged && (this.clientTxn !== null || this.clientTxnCommitInFlight)) {
+      if (transition.durableChanged && this.writePathHeldByClientTxn()) {
         // Write exclusion: the open SQL txn holds the store. Wait, then
         // reload and re-step so §5.9 revalidation sees committed state.
         this.writesWaiting += 1;
         this.notifyStatus();
         try {
-          await this.waitWhile(() => this.clientTxn !== null || this.clientTxnCommitInFlight);
+          await this.waitWhile(() => this.writePathHeldByClientTxn());
         } finally {
           this.writesWaiting -= 1;
           this.notifyStatus();
@@ -935,17 +951,17 @@ export class ClientRuntime<DomainTx = unknown> {
         continue;
       }
 
-      if (!transition.durableChanged && this.clientTxnCommitInFlight) {
+      if (!transition.durableChanged && this.clientTxnCommitSettling()) {
         // An in-flight `commitClientTransaction` still has to assign
         // `this.current` itself; wait so this ephemeral-only step lands on
         // top of that assignment instead of being overwritten by it.
-        await this.waitWhile(() => this.clientTxnCommitInFlight);
+        await this.waitWhile(() => this.clientTxnCommitSettling());
         state = this.requireState();
         continue;
       }
 
       if (transition.durableChanged) {
-        this.durableCommitDepth += 1;
+        this.writeLock = { kind: "durable_commit" };
         try {
           await this.commit(state.durable, transition.state.durable);
         } catch (error) {
@@ -959,7 +975,7 @@ export class ClientRuntime<DomainTx = unknown> {
           state = { durable: await this.deps.store.load(), ephemeral: state.ephemeral };
           continue;
         } finally {
-          this.durableCommitDepth -= 1;
+          this.writeLock = null;
           this.wakeWriteWaiters();
         }
       }
