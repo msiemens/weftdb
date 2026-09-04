@@ -391,6 +391,17 @@ function admitPushResponse(
     if (repaired === null) return untouched;
     return notifying({ durable: repaired, ephemeral: closed.ephemeral });
   }
+  // §3.7 / §3.10. `writer_retired` applies to the whole writer, so every
+  // attempt on this slot answers to the same fault and admission needs no
+  // attempt-number gate.
+  if (body.kind === "push_protocol_error" && body.disposition === "writer_retired") {
+    if (carrier.kind !== "push") return untouched;
+    const found = findSlotRecord(closed.durable, carrier.writerId, carrier.deviceTxnSeq);
+    if (found === null) return untouched;
+    const [id, txn] = found;
+    if (!slotAcceptsOutcome(txn)) return untouched;
+    return divergeSlot(closed, id, txn, "writer retired");
+  }
   // §3.8 / §3.9.
   if (body.kind === "attempt_identity_conflict") {
     const found = findSlotRecord(closed.durable, body.writerId, body.deviceTxnSeq);

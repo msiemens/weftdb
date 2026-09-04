@@ -212,6 +212,58 @@ describe("admitPushResponse: attempt_identity_conflict (§3.8 / §3.9)", () => {
   });
 });
 
+function writerRetired(): Parameters<typeof receiveEnvelope>[1] {
+  return {
+    kind: "session_envelope",
+    scopeId: "scope1" as ClientState["durable"]["scopeId"],
+    sessionId: SESSION,
+    requestId: REQUEST,
+    body: { kind: "push_protocol_error", disposition: "writer_retired", detail: null },
+  };
+}
+
+describe("admitPushResponse: writer_retired (§3.7 / §3.10)", () => {
+  it("diverges the slot regardless of which attempt is outstanding", () => {
+    const txn = unprocessedTxn([attemptAt(0 as AttemptNo), attemptAt(1 as AttemptNo)]);
+    const state = stateWithPush(txn, 1 as AttemptNo);
+    const result = receiveEnvelope(state, writerRetired(), { authoring: undefined, nowMs: 0 });
+
+    expect(result.state.durable.pendingTransactions["t1"]?.slotState.kind).toBe("diverged");
+  });
+
+  it("leaves an already-diverged slot untouched", () => {
+    const txn = pendingTxn();
+    const state = stateWithPush(txn, 0 as AttemptNo);
+    const result = receiveEnvelope(state, writerRetired(), { authoring: undefined, nowMs: 0 });
+
+    expect(result.state.durable.pendingTransactions["t1"]?.slotState).toEqual(txn.slotState);
+  });
+
+  it("leaves state untouched when the carrier names no pending slot", () => {
+    const txn = unprocessedTxn([attemptAt(0 as AttemptNo)]);
+    const state = stateWithPush(txn, 0 as AttemptNo);
+    const otherWriter: ClientState = {
+      durable: state.durable,
+      ephemeral: {
+        ...state.ephemeral,
+        carriers: {
+          push: {
+            kind: "push",
+            requestId: REQUEST,
+            openedAtMs: 0,
+            writerId: "w2" as WriterId,
+            deviceTxnSeq: 5 as DeviceTxnSeq,
+            attemptNo: 0 as AttemptNo,
+          },
+        },
+      },
+    };
+    const result = receiveEnvelope(otherWriter, writerRetired(), { authoring: undefined, nowMs: 0 });
+
+    expect(result.state.durable.pendingTransactions["t1"]?.slotState).toEqual(txn.slotState);
+  });
+});
+
 describe("admitTxnStatus: receipt for an attempt this copy never prepared", () => {
   it("quarantines a retryable receipt for its own txnId as writer_diverged, rather than leaving the slot diverged forever", () => {
     const state = stateWithScan(pendingTxn());
