@@ -16,7 +16,7 @@ import { configureClient } from "../../../packages/weftdb/src/client/open.ts";
 import type { OpenOptions } from "../../../packages/weftdb/src/client/host.ts";
 import type { WeftDatabase } from "../../../packages/weftdb/src/client/api.ts";
 import type { DebugSnapshot } from "../../../packages/weftdb/src/client/debug.ts";
-import { nodeSqlite } from "../../../packages/weftdb/src/client/storage/node.ts";
+import { nodeSqlite, nodeSqliteFile } from "../../../packages/weftdb/src/client/storage/node.ts";
 import { buildSchemaDescriptor } from "../../../packages/weftdb/src/codegen/runtime.ts";
 import type { RelayTransport } from "../../../packages/weftdb/src/client/transport/relay.ts";
 import type { TimerScheduler } from "../../../packages/weftdb/src/client/runtime.ts";
@@ -109,7 +109,7 @@ export function negotiatedEpochFor(scopeId: string): Epoch {
  * sentinel-epoch bootstrap a no-op.
  */
 export async function seedNegotiatedIdentity(file: string, scopeId: string): Promise<void> {
-  const raw = openSqliteExecutor(file);
+  const raw = openSqliteExecutor(nodeSqliteFile(file, scopeId));
   try {
     const executor = asyncSqlExecutor(raw);
     await installClientSchema(executor, testSchema);
@@ -161,8 +161,8 @@ export async function waitForSteadyState(db: TestDatabase, options?: { readonly 
  * Reads domain columns from the SQLite file, bypassing the query layer.
  * A second connection seeing what `materialize.ts` actually wrote.
  */
-export function readDomainRows(file: string, table: string): readonly Record<string, unknown>[] {
-  const executor = openSqliteExecutor(file);
+export function readDomainRows(file: string, scopeId: string, table: string): readonly Record<string, unknown>[] {
+  const executor = openSqliteExecutor(nodeSqliteFile(file, scopeId));
   try {
     return executor.all({ sql: `SELECT * FROM "${table}"`, parameters: [], decode: (row) => ({ ...row }) });
   } finally {

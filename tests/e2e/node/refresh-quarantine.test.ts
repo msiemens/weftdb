@@ -90,7 +90,7 @@ describe("refresh-quarantine: epoch on the wire (§3.13/§3.18)", () => {
     // before any attempt exists. §2.6 needs only the writer and local
     // creation sequence. Assert before grounding: after the drain the
     // row would be visible even if hold-time visibility had failed.
-    const beforeGrounding = readDomainRows(file.path, "items");
+    const beforeGrounding = readDomainRows(file.path, "scope-a", "items");
     expect(beforeGrounding).toHaveLength(1);
     expect(beforeGrounding[0]?.["title"]).toBe("hello");
     expect(created.rowUid).toBe(beforeGrounding[0]?.["_weft_row_uid"]);
@@ -106,7 +106,7 @@ describe("refresh-quarantine: epoch on the wire (§3.13/§3.18)", () => {
     expect(drained.identity.schemaGeneration).not.toBeNull();
     expect(drained.session.authoringPaused).toBe(false);
     expect(db.quarantine.count()).toBe(0);
-    const rows = readDomainRows(file.path, "items");
+    const rows = readDomainRows(file.path, "scope-a", "items");
     expect(rows).toHaveLength(1);
     expect(rows[0]?.["title"]).toBe("hello");
   });

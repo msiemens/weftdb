@@ -41,7 +41,7 @@ describe("domain-column CRUD", () => {
     expect(created.held).toBe(false);
     expect(created.rowUid).not.toBeNull();
 
-    const rows = readDomainRows(file, "items");
+    const rows = readDomainRows(file, "scope-a", "items");
     expect(rows).toHaveLength(1);
     expect(rows[0]?.["_weft_row_uid"]).toBe(String(created.rowUid));
     expect(rows[0]?.["title"]).toBe("first item");
@@ -55,7 +55,7 @@ describe("domain-column CRUD", () => {
     const created = await db.create("items", { title: "no archive date", note: "", done: false });
     expect(created.held).toBe(false);
 
-    const rows = readDomainRows(file, "items");
+    const rows = readDomainRows(file, "scope-a", "items");
     expect(rows[0]?.["archivedAt"]).toBeNull();
   });
 
@@ -68,7 +68,7 @@ describe("domain-column CRUD", () => {
     const result = await db.set("items", created.rowUid, "title", "after");
     expect(result.held).toBe(false);
 
-    const rows = readDomainRows(file, "items");
+    const rows = readDomainRows(file, "scope-a", "items");
     expect(rows[0]?.["title"]).toBe("after");
   });
 
@@ -78,13 +78,13 @@ describe("domain-column CRUD", () => {
     expect(created.rowUid).not.toBeNull();
     if (created.rowUid === null) throw new Error("unreachable");
 
-    const before = readDomainRows(file, "items");
+    const before = readDomainRows(file, "scope-a", "items");
     expect(before[0]?.["_weft_liveness_state"]).toBe("live");
 
     const result = await db.delete("items", created.rowUid);
     expect(result.held).toBe(false);
 
-    const after = readDomainRows(file, "items");
+    const after = readDomainRows(file, "scope-a", "items");
     expect(after).toHaveLength(1); // liveness tombstone; the row stays
     expect(after[0]?.["_weft_liveness_state"]).toBe("deleted");
     expect(after[0]?.["title"]).toBe("to be archived"); // field survives the tombstone
@@ -96,11 +96,11 @@ describe("domain-column CRUD", () => {
     expect(created.rowUid).not.toBeNull();
     if (created.rowUid === null) throw new Error("unreachable");
     await db.delete("items", created.rowUid);
-    expect(readDomainRows(file, "items")[0]?.["_weft_liveness_state"]).toBe("deleted");
+    expect(readDomainRows(file, "scope-a", "items")[0]?.["_weft_liveness_state"]).toBe("deleted");
 
     const restored = await db.restore("items", created.rowUid);
     expect(restored.held).toBe(false);
-    expect(readDomainRows(file, "items")[0]?.["_weft_liveness_state"]).toBe("live");
+    expect(readDomainRows(file, "scope-a", "items")[0]?.["_weft_liveness_state"]).toBe("live");
   });
 
   it("a diff3 field (note) round-trips through set()", async () => {
@@ -109,7 +109,7 @@ describe("domain-column CRUD", () => {
     expect(created.rowUid).not.toBeNull();
     if (created.rowUid === null) throw new Error("unreachable");
     await db.set("items", created.rowUid, "note", "v2");
-    expect(readDomainRows(file, "items")[0]?.["note"]).toBe("v2");
+    expect(readDomainRows(file, "scope-a", "items")[0]?.["note"]).toBe("v2");
   });
 
   it("set() on an unknown field throws MutationError", async () => {

@@ -86,13 +86,13 @@ describe("two independent clients converging through one relay", () => {
     await waitForSteadyState(dbA);
     await waitForSteadyState(dbB);
 
-    await waitFor(() => readDomainRows(fileA.path, "items").length === 2, { timeoutMs: 5_000 });
-    await waitFor(() => readDomainRows(fileB.path, "items").length === 2, { timeoutMs: 5_000 });
+    await waitFor(() => readDomainRows(fileA.path, "scope-a", "items").length === 2, { timeoutMs: 5_000 });
+    await waitFor(() => readDomainRows(fileB.path, "scope-a", "items").length === 2, { timeoutMs: 5_000 });
 
-    const titlesInA = readDomainRows(fileA.path, "items")
+    const titlesInA = readDomainRows(fileA.path, "scope-a", "items")
       .map((r) => r["title"])
       .sort();
-    const titlesInB = readDomainRows(fileB.path, "items")
+    const titlesInB = readDomainRows(fileB.path, "scope-a", "items")
       .map((r) => r["title"])
       .sort();
     expect(titlesInA).toEqual(["from A", "from B"]);
@@ -129,7 +129,7 @@ describe("two independent clients converging through one relay", () => {
     // B opens after A's create already committed, so B's first handshake
     // already includes it. No restart needed here.
     await waitForSteadyState(dbB);
-    await waitFor(() => readDomainRows(fileB.path, "items").length === 1, { timeoutMs: 5_000 });
+    await waitFor(() => readDomainRows(fileB.path, "scope-a", "items").length === 1, { timeoutMs: 5_000 });
 
     await dbA.delete("items", created.rowUid);
     await waitFor(() => dbA.status().pendingIntentCount === 0, { timeoutMs: 5_000 });
@@ -145,7 +145,7 @@ describe("two independent clients converging through one relay", () => {
     cleanups.push(() => void dbB.close());
     await waitForSteadyState(dbB);
 
-    await waitFor(() => readDomainRows(fileB.path, "items")[0]?.["_weft_liveness_state"] === "deleted", {
+    await waitFor(() => readDomainRows(fileB.path, "scope-a", "items")[0]?.["_weft_liveness_state"] === "deleted", {
       timeoutMs: 5_000,
     });
   });

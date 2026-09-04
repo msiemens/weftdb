@@ -62,7 +62,7 @@ describe("restart over the same storage", () => {
     expect(after.pending.find((txn) => txn.logicalIntentId === created.handle.logicalIntentId)?.slot).toBe(
       "terminal_finalized",
     );
-    expect(readDomainRows(file.path, "items")).toHaveLength(1);
+    expect(readDomainRows(file.path, "scope-a", "items")).toHaveLength(1);
   });
 
   it("never-transmitted pending work stays pending across restart, not quarantined", async () => {
@@ -106,7 +106,7 @@ describe("restart over the same storage", () => {
     // is already visible. A client offline from first launch never ends
     // the hold, so a row withheld until authoring is a row it never sees.
     expect(created.rowUid).not.toBeNull();
-    const offlineRows = readDomainRows(file.path, "items");
+    const offlineRows = readDomainRows(file.path, "scope-a", "items");
     expect(offlineRows).toHaveLength(1);
     expect(offlineRows[0]?.["title"]).toBe("offline only");
 
@@ -118,7 +118,7 @@ describe("restart over the same storage", () => {
       "offline, renamed",
     );
     expect(renamed.held).toBe(true);
-    expect(readDomainRows(file.path, "items")[0]?.["title"]).toBe("offline, renamed");
+    expect(readDomainRows(file.path, "scope-a", "items")[0]?.["title"]).toBe("offline, renamed");
 
     const db2 = await restartClient(db1, {
       file: file.path,
@@ -139,7 +139,7 @@ describe("restart over the same storage", () => {
     expect(heldAfter.quarantine).toEqual([]);
     expect(heldAfter.session.authoringPaused).toBe(true);
     expect(heldAfter.overlayDiff.find((d) => d.field === "title")?.overlay).toBe("offline, renamed");
-    expect(readDomainRows(file.path, "items")[0]?.["title"]).toBe("offline, renamed");
+    expect(readDomainRows(file.path, "scope-a", "items")[0]?.["title"]).toBe("offline, renamed");
     void relay; // relay is running; this client never reaches it
   });
 
@@ -183,7 +183,7 @@ describe("restart over the same storage", () => {
     expect(after.identity.writerFence).not.toBeNull();
     expect(after.identity.schemaGeneration).toBe(before.identity.schemaGeneration);
 
-    const rows = readDomainRows(file.path, "items");
+    const rows = readDomainRows(file.path, "scope-a", "items");
     expect(rows).toHaveLength(1);
     expect(rows[0]?.["_weft_row_uid"]).toBe(String(created.rowUid));
   });

@@ -57,7 +57,7 @@ describe("client transactions", () => {
     expect(after.pending.filter((txn) => txn.slot !== "terminal_finalized")).toHaveLength(1);
     expect(after.held).toEqual([]);
 
-    const rows = readDomainRows(file, "items");
+    const rows = readDomainRows(file, "scope-a", "items");
     expect(rows[0]?.["title"]).toBe("after");
     expect(rows[0]?.["done"]).toBe(1);
   });
@@ -91,7 +91,7 @@ describe("client transactions", () => {
       (error: unknown) => error instanceof MutationError && error.refusal.kind === "schema_violation",
     );
 
-    expect(readDomainRows(file, "items")).toHaveLength(0);
+    expect(readDomainRows(file, "scope-a", "items")).toHaveLength(0);
     const after = await inspect(db);
     expect(after.held).toEqual(before.held);
     expect(after.pending.map((txn) => txn.logicalIntentId)).toEqual(before.pending.map((txn) => txn.logicalIntentId));
@@ -104,7 +104,7 @@ describe("client transactions", () => {
       tx.rollback();
     });
     expect(result.kind).toBe("rolled_back");
-    expect(readDomainRows(file, "items")).toHaveLength(0);
+    expect(readDomainRows(file, "scope-a", "items")).toHaveLength(0);
     const after = await inspect(db);
     expect(after.held).toEqual([]);
     expect(after.pending.every((txn) => txn.slot === "terminal_finalized")).toBe(true);
@@ -129,8 +129,8 @@ describe("client transactions", () => {
     expect(updated.held).toBe(false);
     const after = await inspect(db);
     expect(after.pending.filter((txn) => txn.slot !== "terminal_finalized")).toHaveLength(1);
-    expect(readDomainRows(file, "items")[0]?.["title"]).toBe("after");
-    expect(readDomainRows(file, "items")[0]?.["done"]).toBe(1);
+    expect(readDomainRows(file, "scope-a", "items")[0]?.["title"]).toBe("after");
+    expect(readDomainRows(file, "scope-a", "items")[0]?.["done"]).toBe(1);
   });
 
   it("nested transact throws transaction_open", async () => {
@@ -173,7 +173,7 @@ describe("client transactions", () => {
     expect(snap.held).toHaveLength(1);
     expect(snap.pending).toEqual([]);
     expect(snap.session.authoringPaused).toBe(true);
-    expect(readDomainRows(file.path, "items")).toHaveLength(1);
+    expect(readDomainRows(file.path, "scope-a", "items")).toHaveLength(1);
   });
 
   it("create then set on the returned uid in one transact", async () => {
@@ -191,7 +191,7 @@ describe("client transactions", () => {
     const after = await inspect(db);
     expect(after.pending.filter((txn) => txn.slot !== "terminal_finalized")).toHaveLength(1);
 
-    const rows = readDomainRows(file, "items");
+    const rows = readDomainRows(file, "scope-a", "items");
     expect(rows).toHaveLength(1);
     expect(rows[0]?.["_weft_row_uid"]).toBe(String(result.value));
     expect(rows[0]?.["title"]).toBe("ready");

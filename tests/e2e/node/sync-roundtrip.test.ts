@@ -103,9 +103,9 @@ describe("sync round trip", () => {
     // `wake()` is an unambiguous trigger rather than the idle poll timer.
     await dbB.wake();
 
-    await waitFor(() => readDomainRows(fileB.path, "items").length === 1, { timeoutMs: 5_000 });
+    await waitFor(() => readDomainRows(fileB.path, "scope-a", "items").length === 1, { timeoutMs: 5_000 });
 
-    const rows = readDomainRows(fileB.path, "items");
+    const rows = readDomainRows(fileB.path, "scope-a", "items");
     expect(rows[0]?.["title"]).toBe("from A");
   });
 });

@@ -71,7 +71,7 @@ describe("offline writes queue and drain on reconnect", () => {
 
     // Domain columns are visible locally even offline (§7.13: domain write
     // and intent commit together, independent of the network).
-    expect(readDomainRows(file.path, "items")).toHaveLength(2);
+    expect(readDomainRows(file.path, "scope-a", "items")).toHaveLength(2);
 
     // Still offline, so the relay must not have a receipt.
     const beforeOnline = await relay.store.readSnapshot((s) => Object.keys(s.receipts).length);
