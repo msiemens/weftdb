@@ -193,3 +193,83 @@ describe("codegen", () => {
     ).toThrow(/diff3/);
   });
 });
+
+describe("S.rank", () => {
+  it("declares a plain lww string field, indexed, with no merge option to override", () => {
+    const ranked = defineSchema({
+      items: S.collection({
+        listId: S.string(),
+        rank: S.rank({ scope: "listId" }),
+      }),
+    });
+    const field = ranked.collections["items"]?.fields["rank"];
+    expect(field?.type).toBe("string");
+    expect(field?.merge).toBe("lww");
+    expect(field?.nullable).toBe(false);
+    expect(field?.index).toBe(true);
+    expect(field?.rank).toEqual({ scope: "listId" });
+  });
+
+  it("rejects a scope field the collection does not declare", () => {
+    expect(() =>
+      defineSchema({
+        items: S.collection({
+          rank: S.rank({ scope: "listId" }),
+        }),
+      }),
+    ).toThrow(/listId/);
+  });
+
+  it("rejects a rank field scoped by itself", () => {
+    expect(() =>
+      defineSchema({
+        items: S.collection({
+          rank: S.rank({ scope: "rank" }),
+        }),
+      }),
+    ).toThrow(/scopes its rank by itself/);
+  });
+
+  it("emits one composite (scope, rank) index, not a single-column index on either field", () => {
+    const ranked = defineSchema({
+      items: S.collection({
+        listId: S.string(),
+        rank: S.rank({ scope: "listId" }),
+      }),
+    });
+    const ddl = generateClientIndexDdl(ranked);
+    expect(ddl).toContain('CREATE INDEX IF NOT EXISTS "items_listId_rank" ON "items" ("listId", "rank")');
+    expect(ddl).not.toContain('"items_rank"');
+    expect(ddl).not.toContain('"items_listId"');
+  });
+
+  /**
+   * `generateClientIndexDdl` filtering `field.rank === undefined` out of the
+   * single-column pass is what keeps this from also emitting `items_rank`;
+   * dropping that filter turns this red.
+   */
+  it("does not emit a redundant single-column index for the rank field", () => {
+    const ranked = defineSchema({
+      items: S.collection({
+        listId: S.string(),
+        rank: S.rank({ scope: "listId" }),
+      }),
+    });
+    const statements = generateClientIndexDdl(ranked)
+      .split("\n\n")
+      .filter((statement) => statement.includes("CREATE INDEX"));
+    expect(statements).toHaveLength(2);
+  });
+
+  it("refuses a rank field's composite index name colliding with another field's single-column index", () => {
+    expect(() =>
+      defineSchema({
+        items: S.collection({
+          a: S.string(),
+          b: S.rank({ scope: "a" }),
+          a_b: S.string({ index: true }),
+        }),
+      }),
+    ).toThrow(/items_a_b/);
+  });
+});

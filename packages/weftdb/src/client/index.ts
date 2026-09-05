@@ -33,6 +33,24 @@ export { websocket, http, type RelayTransport } from "./transport/relay.ts";
 // §4.10 can leave conflict markers in application-visible text.
 export { hasConflictMarkers, diff3MergeResolver } from "./diff3.ts";
 
+// `S.rank()`'s key algorithm: the demos' `weftdb-demo-shared/rank` ported to
+// the library.
+export {
+  RANK_CORE_LIMIT,
+  RANK_TIE_BREAK_SEPARATOR,
+  rankAfterLast,
+  rankBetween,
+  ranksForAppend,
+  ranksForInsertion,
+  ranksForMove,
+  ranksForNarrowedMove,
+  rebalanceRanks,
+  type MoveDirection,
+  type RankChange,
+  type RankInsertion,
+  type Ranked,
+} from "./rank.ts";
+
 // A text editor over a synchronized field needs somewhere to hold an arriving
 // value while the caret is in the box. Application-facing for the same reason
 // `hasConflictMarkers` is.
@@ -86,6 +104,7 @@ export type { FieldCodec, FieldMergeMode, FieldOf, RowOf, SchemaDescriptor, Sche
 export type {
   FieldRecord,
   Hlc,
+  InstallationId,
   LivenessState,
   MutationOp,
   RowRecord,

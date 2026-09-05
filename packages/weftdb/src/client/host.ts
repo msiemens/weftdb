@@ -10,7 +10,7 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../core/client/index.ts";
-import type { RowUid, ScopeId, TableName } from "../core/protocol/index.ts";
+import type { InstallationId, RowUid, ScopeId, TableName } from "../core/protocol/index.ts";
 import type {
   ClientTxnApplyResult,
   ClientTxnBeginResult,
@@ -72,6 +72,9 @@ export interface DatabaseHost {
    * `startWeftWorker({ openOptions: { debug: true } })`.
    */
   readonly debug?: WeftDebug;
+
+  /** §2.1 diagnostic identity, once durable state has loaded. */
+  readonly installationId?: InstallationId;
 }
 
 /**

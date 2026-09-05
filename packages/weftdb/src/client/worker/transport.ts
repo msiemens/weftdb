@@ -10,7 +10,7 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../../core/client/index.ts";
-import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
+import type { InstallationId, RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import {
   MutationError,
   type ChangeSet,
@@ -225,6 +225,8 @@ export interface WorkerHydrated {
   readonly status: SyncStatus;
   /** True when the worker runtime was opened with `debug: true`. */
   readonly debug: boolean;
+  /** `DatabaseHost.installationId`, forwarded once at hydrate. */
+  readonly installationId?: InstallationId;
 }
 
 /** Answer to `watch` and `once`: current matches, decoded and ready to cache. */

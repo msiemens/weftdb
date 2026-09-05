@@ -17,6 +17,7 @@ import {
 } from "./index.ts";
 import { generateMutators } from "./mutators.ts";
 import { generateHooks } from "./hooks.ts";
+import { generateRankHelpers, hasAnyRank } from "./ranks.ts";
 import type { SchemaDefinition } from "./dsl.ts";
 
 export interface GenerateOptions extends ClientBindingOptions {
@@ -30,6 +31,7 @@ const CLIENT_FILE = "client.ts";
 const MUTATORS_FILE = "mutators.ts";
 const HOOKS_FILE = "hooks.ts";
 const RELATIONSHIPS_FILE = "relationships.ts";
+const RANKS_FILE = "ranks.ts";
 
 function hasAnyRelationship(schema: SchemaDefinition): boolean {
   return Object.values(schema.collections).some((collection) => Object.keys(collection.relationships).length > 0);
@@ -61,6 +63,15 @@ export function generate(schema: SchemaDefinition, options: GenerateOptions): Re
 
   if (hasAnyRelationship(schema)) {
     files[RELATIONSHIPS_FILE] = generateRelationshipHelpers(schema, { clientModule: options.clientModule });
+  }
+
+  if (hasAnyRank(schema)) {
+    files[RANKS_FILE] = generateRankHelpers(schema, {
+      clientModule: options.clientModule,
+      queryModule: options.queryModule,
+      databaseModule: `./${DATABASE_FILE}`,
+      appSchemaModule: `./${CLIENT_FILE}`,
+    });
   }
 
   return files;

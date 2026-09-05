@@ -9,7 +9,7 @@
  */
 
 import type { LocalMutationCommit, LocalMutationOp } from "../core/client/index.ts";
-import type { RowUid, TableName } from "../core/protocol/index.ts";
+import type { InstallationId, RowUid, TableName } from "../core/protocol/index.ts";
 import type { ClientTxnCommitResult, ClientTxnPreviewRow } from "./runtime.ts";
 import type { MaterializedRow, QueryContext, ReactiveSqlQuery } from "./query/index.ts";
 import type { SchemaDescriptor, SchemaShape, TableOf, RowOf, FieldOf } from "./schema.ts";
@@ -76,6 +76,12 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
 
   get debug(): WeftDebug | undefined {
     return this.conn.host.debug;
+  }
+
+  get installationId(): InstallationId {
+    const value = this.conn.host.installationId;
+    if (value === undefined) throw new Error("this database is not started");
+    return value;
   }
 
   // ---- lifecycle -------------------------------------------------------

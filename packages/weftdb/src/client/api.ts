@@ -16,6 +16,7 @@ import type {
   Epoch,
   FieldName,
   FieldRecord,
+  InstallationId,
   LocalTxnRecordId,
   LogicalIntentId,
   MutationOp,
@@ -747,6 +748,13 @@ export interface QuarantineView {
  */
 export interface WeftDatabase<S extends SchemaShape> extends TableMutations<S>, SyncLifecycle, AsyncDisposable {
   readonly schema: SchemaDescriptor;
+
+  /**
+   * §2.1 diagnostic identity, stable across a writer or epoch change. A
+   * rank field's tie-break source (`client/rank.ts`); `debug.identity`
+   * exposes the same value behind the opt-in `debug` view.
+   */
+  readonly installationId: InstallationId;
 
   /**
    * What generated hooks execute against. Behind an accessor so it does not

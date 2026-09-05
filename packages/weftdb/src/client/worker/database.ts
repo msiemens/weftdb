@@ -178,7 +178,11 @@ export class SharedDatabase {
     switch (request.type) {
       case "hydrate":
         this.#requireMatchingSchema(request.schemaHash);
-        return { status: this.#host.status(), debug: this.#host.debug !== undefined };
+        return {
+          status: this.#host.status(),
+          debug: this.#host.debug !== undefined,
+          ...(this.#host.installationId === undefined ? {} : { installationId: this.#host.installationId }),
+        };
       case "auth": {
         const apply = this.#setCredential;
         if (apply === undefined) {

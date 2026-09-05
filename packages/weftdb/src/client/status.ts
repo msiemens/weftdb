@@ -125,6 +125,9 @@ export function localHost<DomainTx>(
       });
       return () => subscription.unsubscribe();
     },
+    get installationId() {
+      return runtime.state?.durable.installationId;
+    },
     ...(extras?.debug === undefined ? {} : { debug: extras.debug }),
   };
 }

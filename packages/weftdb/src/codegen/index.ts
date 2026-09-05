@@ -36,6 +36,7 @@ import {
   ROW_UID_LINK,
   type CollectionDefinition,
   type FieldDefinition,
+  type RankFieldOptions,
   type RelationshipDefinition,
   type SchemaDefinition,
 } from "./dsl.ts";
@@ -256,10 +257,16 @@ export function generateClientIndexDdl(schema: SchemaDefinition): string {
     return [
       `CREATE INDEX IF NOT EXISTS ${quoteIdent(`${tableName}__weft_liveness_state`)} ON ${quoteIdent(tableName)} (${quoteIdent("_weft_liveness_state")});`,
       ...fields
-        .filter(([, field]) => field.index === true)
+        .filter(([, field]) => field.index === true && field.rank === undefined)
         .map(
           ([name]) =>
             `CREATE INDEX IF NOT EXISTS ${quoteIdent(`${tableName}_${name}`)} ON ${quoteIdent(tableName)} (${quoteIdent(name)});`,
+        ),
+      ...fields
+        .filter((entry): entry is [string, FieldDefinition & { rank: RankFieldOptions }] => entry[1].rank !== undefined)
+        .map(
+          ([name, field]) =>
+            `CREATE INDEX IF NOT EXISTS ${quoteIdent(`${tableName}_${field.rank.scope}_${name}`)} ON ${quoteIdent(tableName)} (${quoteIdent(field.rank.scope)}, ${quoteIdent(name)});`,
         ),
     ];
   });

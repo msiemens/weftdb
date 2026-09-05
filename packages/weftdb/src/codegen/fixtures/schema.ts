@@ -29,6 +29,7 @@ export const schema = defineSchema({
   items: S.collection({
     todoId: S.string(),
     label: S.string(),
+    rank: S.rank({ scope: "todoId" }),
   }),
   events: S.eventLog({
     kind: S.string(),

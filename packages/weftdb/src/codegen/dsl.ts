@@ -15,6 +15,13 @@ export interface FieldDefinition {
   jsonType?: JsonTypeReference;
   /** Read-time value for an absent field. Never persisted or transmitted. */
   default?: WireValue;
+  /** `S.rank()`'s partition field. Excluded from the wire schema. */
+  rank?: RankFieldOptions;
+}
+
+/** Field in the same collection a rank field's ordering is partitioned by. */
+export interface RankFieldOptions {
+  readonly scope: string;
 }
 
 /** SQLite representation for a domain field. */
@@ -175,6 +182,15 @@ export const S = {
     assertMergeableType("enum", options?.merge ?? "lww");
     return { ...field("enum", options), type: "enum", values };
   },
+  /**
+   * Fractional-index ordering field: `lww` string, indexed, ordering
+   * compared only within one `scope` field's value. No `merge` option:
+   * `diff3`'s line-splitting merge would corrupt a rank key.
+   */
+  rank: (options: RankFieldOptions): FieldOf<"string", false> & { readonly rank: RankFieldOptions } => {
+    if (options.scope.trim().length === 0) throw new Error("S.rank requires a non-empty scope field name");
+    return { ...field("string", { index: true }), rank: { scope: options.scope } };
+  },
   collection: <
     const Fields extends Record<string, FieldDefinition>,
     const Relationships extends Record<string, RelationshipDefinition> = Record<string, never>,
@@ -280,8 +296,24 @@ export function defineSchema<const Collections extends Record<string, Collection
     for (const [relationshipName, relationship] of Object.entries(collection.relationships)) {
       assertResolvableRelationship(collections, tableName, relationshipName, relationship);
     }
+    assertResolvableRank(tableName, collection);
   }
   return { collections, schemaVersion };
+}
+
+function assertResolvableRank(tableName: string, collection: CollectionDefinition): void {
+  for (const [fieldName, definition] of Object.entries(collection.fields)) {
+    if (definition.rank === undefined) continue;
+    const path = `${tableName}.${fieldName}`;
+    if (definition.rank.scope === fieldName) {
+      throw new Error(`${path} scopes its rank by itself; name a different field`);
+    }
+    if (!Object.hasOwn(collection.fields, definition.rank.scope)) {
+      throw new Error(
+        `${path} scopes its rank by ${JSON.stringify(definition.rank.scope)}, which ${tableName} does not declare`,
+      );
+    }
+  }
 }
 
 function assertResolvableRelationship(
@@ -372,26 +404,32 @@ export function assertDistinctSqlNames(collections: Readonly<Record<string, Coll
   }
 
   const indexes = new Map<string, string>();
+  const claimIndexName = (path: string, indexName: string): void => {
+    const identity = sqlIdentity(indexName);
+    const table = tables.get(identity);
+    if (table !== undefined || isReservedTableName(identity)) {
+      throw new Error(
+        `the index on ${path} is named ${JSON.stringify(indexName)}, which is already the table ` +
+          `${JSON.stringify(table ?? identity)}; SQLite keeps indexes and tables in one namespace`,
+      );
+    }
+    const claimed = indexes.get(identity);
+    if (claimed !== undefined) {
+      throw new Error(
+        `the indexes on ${claimed} and ${path} are both named ${JSON.stringify(indexName)}, so only the first of ` +
+          "the two is ever created",
+      );
+    }
+    indexes.set(identity, path);
+  };
   for (const [tableName, collection] of Object.entries(collections)) {
     for (const [fieldName, definition] of Object.entries(collection.fields)) {
+      if (definition.rank !== undefined) {
+        claimIndexName(`${tableName}.${fieldName}`, `${tableName}_${definition.rank.scope}_${fieldName}`);
+        continue;
+      }
       if (definition.index !== true) continue;
-      const indexName = `${tableName}_${fieldName}`;
-      const identity = sqlIdentity(indexName);
-      const table = tables.get(identity);
-      if (table !== undefined || isReservedTableName(identity)) {
-        throw new Error(
-          `the index on ${tableName}.${fieldName} is named ${JSON.stringify(indexName)}, which is already the table ` +
-            `${JSON.stringify(table ?? identity)}; SQLite keeps indexes and tables in one namespace`,
-        );
-      }
-      const claimed = indexes.get(identity);
-      if (claimed !== undefined) {
-        throw new Error(
-          `the indexes on ${claimed} and ${tableName}.${fieldName} are both named ${JSON.stringify(indexName)}, so ` +
-            "only the first of the two is ever created",
-        );
-      }
-      indexes.set(identity, `${tableName}.${fieldName}`);
+      claimIndexName(`${tableName}.${fieldName}`, `${tableName}_${fieldName}`);
     }
   }
 }

@@ -11,7 +11,7 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../../core/client/index.ts";
-import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
+import type { InstallationId, RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
 import { joinKey } from "../../core/shared/index.ts";
 import {
   sameSyncStatus,
@@ -79,6 +79,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
   #hydrated: Promise<void> | null = null;
   #disposed = false;
   #debugEnabled = false;
+  #installationId: InstallationId | undefined;
 
   constructor(options: WorkerMirrorOptions) {
     this.#namespace = options.namespace;
@@ -267,6 +268,10 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
     return this.#debugEnabled ? this.#debugApi : undefined;
   }
 
+  get installationId(): InstallationId | undefined {
+    return this.#installationId;
+  }
+
   // ---- Connection-building surface (not part of DatabaseHost/QueryContext) --
 
   /** Routing handshake and `status()` seed. Idempotent; `start()` shares the same request. */
@@ -304,6 +309,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
     }
     this.#applyStatus(reply.status);
     this.#debugEnabled = reply.debug === true;
+    this.#installationId = reply.installationId;
   }
 
   async #register(query: ReactiveSqlQuery, entry: MirrorWatch): Promise<void> {

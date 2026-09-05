@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { RowUid, TableName } from "../core/protocol/index.ts";
+import type { InstallationId, RowUid, TableName } from "../core/protocol/index.ts";
 import { S, defineSchema } from "../codegen/dsl.ts";
 import { buildSchemaDescriptor } from "../codegen/runtime.ts";
 import { reactiveSqlQuery, LIVENESS_STATE_COLUMN, type ReactiveSqlQuery } from "./query/index.ts";
@@ -121,5 +121,20 @@ describe("ClientTransaction.once", () => {
     const value = rows.kind === "authored" || rows.kind === "empty" ? rows.value : null;
     expect(value?.map((row) => row.rowUid)).toEqual(["row-1"]);
     expect(value?.[0]?.fields.get("title" as never)).toBe("first");
+  });
+});
+
+describe("WeftDatabase.installationId", () => {
+  it("reads DatabaseHost.installationId", async () => {
+    const { db, host } = await openTestDatabase();
+    (host as FakeDatabaseHost & { installationId?: InstallationId }).installationId = "inst:test" as InstallationId;
+
+    expect(db.installationId).toBe("inst:test");
+  });
+
+  it("throws when the host does not report an installationId", async () => {
+    const { db } = await openTestDatabase();
+
+    expect(() => db.installationId).toThrow(/not started/);
   });
 });
