@@ -29,7 +29,7 @@ import { decodeSnapshotLine, encodeFieldLine, encodeRowLine } from "./snapshot-l
 const LOCK_FILE = "weft.lock.json";
 const MERGE_MODES = ["lww", "diff3", "immutable"] as const;
 const FIELD_TYPES = ["string", "number", "boolean", "json", "date", "enum"] as const;
-const COLLECTION_KINDS = ["collection", "eventLog"] as const;
+const COLLECTION_KINDS = ["collection", "log"] as const;
 
 const USAGE = `usage: weft <command> [options]
 

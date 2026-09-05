@@ -74,7 +74,7 @@ identifiers at a NUL.
 ## Codegen
 
 `tests/property-codegen.test.ts` generates schemas rather than using only fixed fixtures.
-It covers names that collide once punctuation is dropped, event logs, nullable fields, and
+It covers names that collide once punctuation is dropped, logs, nullable fields, and
 derived fields. The checked claims are that generated DDL is valid SQLite, every field is
 declared, generation is deterministic, schema reconciliation adds missing columns, and
 ambiguous collection names are refused.

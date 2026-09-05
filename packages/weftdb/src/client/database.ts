@@ -217,10 +217,10 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
   async delete<T extends TableOf<S>>(table: T, rowUid: RowUid): Promise<MutationCommit> {
     this.assertWritable();
     const descriptor = this.requireTable(table);
-    if (descriptor.kind === "eventLog") {
+    if (descriptor.kind === "log") {
       throw new MutationError({
         kind: "schema_violation",
-        detail: `${String(table)} is an event log; its rows cannot be deleted`,
+        detail: `${String(table)} is a log; its rows cannot be deleted`,
       });
     }
     return this.emit({
@@ -232,10 +232,10 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
   async restore<T extends TableOf<S>>(table: T, rowUid: RowUid): Promise<MutationCommit> {
     this.assertWritable();
     const descriptor = this.requireTable(table);
-    if (descriptor.kind === "eventLog") {
+    if (descriptor.kind === "log") {
       throw new MutationError({
         kind: "schema_violation",
-        detail: `${String(table)} is an event log; its rows cannot be restored`,
+        detail: `${String(table)} is a log; its rows cannot be restored`,
       });
     }
     return this.emit({
@@ -373,10 +373,10 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
 
   private setOp(table: string, rowUid: RowUid, field: string, value: unknown): LocalMutationOp {
     const descriptor = this.requireTable(table);
-    if (descriptor.kind === "eventLog") {
+    if (descriptor.kind === "log") {
       throw new MutationError({
         kind: "schema_violation",
-        detail: `${String(table)} is an event log; its rows cannot be set`,
+        detail: `${String(table)} is a log; its rows cannot be set`,
       });
     }
     const declared = descriptor.fields.find((f) => String(f.field) === String(field));
@@ -403,10 +403,10 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
 
   private updateOps(table: string, rowUid: RowUid, fields: object): LocalMutationOp[] {
     const descriptor = this.requireTable(table);
-    if (descriptor.kind === "eventLog") {
+    if (descriptor.kind === "log") {
       throw new MutationError({
         kind: "schema_violation",
-        detail: `${String(table)} is an event log; its rows cannot be updated`,
+        detail: `${String(table)} is a log; its rows cannot be updated`,
       });
     }
     const entries = Object.entries(fields).filter(([, value]) => value !== undefined);

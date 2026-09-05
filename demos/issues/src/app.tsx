@@ -652,7 +652,7 @@ function Body({ db, issue }: { readonly db: IssueDatabase; readonly issue: Issue
 }
 
 /**
- * There is nothing to edit here. `comments` is an event log, so §4.4 makes the
+ * There is nothing to edit here. `comments` is a log, so §4.4 makes the
  * row append-class from the transaction that wrote it. Codegen emits `create`
  * alone, and the relay refuses a later `set` or `delete` whatever a client
  * sends.

@@ -60,7 +60,7 @@ export const schema = defineSchema({
     done: S.boolean(),
     rank: S.string({ index: true }),
   }),
-  task_events: S.eventLog({
+  task_events: S.log({
     task_id: S.string(),
     status: S.string(),
   }),

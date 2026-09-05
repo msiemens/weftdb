@@ -84,7 +84,7 @@ A schema-conformant client:
 - chooses the merge primitive required by its local schema;
 - does not intentionally treat a `diff3` field as ordinary LWW;
 - does not intentionally mutate an application field declared immutable;
-- does not emit `set`, `delete`, or `restore` against a collection its schema treats as an event log;
+- does not emit `set`, `delete`, or `restore` against a collection its schema treats as a log;
 - does not invent application fields outside its schema;
 - follows the schema generation negotiated for the scope.
 
@@ -4383,7 +4383,7 @@ restore R @ H40
 GC purge of R ; later set R.title
     → missing-row rejection
 
-conformant client creates an event-log row
+conformant client creates a log row
 buggy client sets a field on that row
     → relay applies the set (ordinary LWW)
     → no append row-class rejection

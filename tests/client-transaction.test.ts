@@ -38,7 +38,7 @@ const ITEMS = "items" as TableName;
 
 const definition = defineSchema({
   items: S.collection({ title: S.string(), projectId: S.string(), tags: S.json({ nullable: true }) }),
-  item_events: S.eventLog({ item_id: S.string(), kind: S.string() }),
+  item_events: S.log({ item_id: S.string(), kind: S.string() }),
 });
 
 type Shape = {

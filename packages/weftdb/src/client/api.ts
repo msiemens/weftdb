@@ -190,7 +190,7 @@ export type MutationRefusal =
     }
   | {
       /**
-       * §1.3 schema conformance refused locally: set against an event-log
+       * §1.3 schema conformance refused locally: set against a log
        * table, set against `immutable` (§7.2), or an undeclared field. The
        * relay cannot see the declaration, so refusing here is required to
        * stay inside the convergence theorem.

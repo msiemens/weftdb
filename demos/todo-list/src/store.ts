@@ -164,8 +164,8 @@ async function writeTodo(tx: TodoTransaction, identity: TabIdentity, todo: NewTo
  * One todo, the history entry recording it, and whatever respacing the new key
  * needed, as one §7.13 transaction.
  *
- * `transact` makes them durable together or neither, which is what keeps an
- * event log honest: an entry naming a row nobody created would outlive the
+ * `transact` makes them durable together or neither, which is what keeps a
+ * log honest: an entry naming a row nobody created would outlive the
  * write it claims to describe. It is the same guarantee a respacing needs, so
  * no other device reads a list where some of the run has been rewritten and
  * some has not.

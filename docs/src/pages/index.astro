@@ -1,23 +1,4 @@
 ---
-/*
- * The landing page, from `site/index.html`.
- *
- * The markup is the same page. What the move to Astro changed is where the work happens: the
- * samples are highlighted and the benchmark figures written in at build time rather than on
- * load, so both are in the HTML that ships and a reader without JavaScript sees them. The tab
- * pattern and the copy buttons stay on the client, because they are responses to somebody doing
- * something.
- *
- * Two things the old page meant to show and did not: `renderBenchmarks` looked for a
- * `#benchmark-caveat` that was never in the markup and returned early every time, so the
- * conditions the figures were taken under never appeared — and `aria-labelledby="numbers"`
- * pointed at an id that did not exist. The caveat is rendered below, and the section names
- * itself.
- *
- * This page is deliberately not a Starlight route: it has no sidebar, no search, and its own
- * furniture. It shares the palette with the docs through `loom.css` and nothing else.
- */
-import { BENCHMARKS } from "../data/benchmarks.js";
 import { DEMOS } from "../demos/registry.ts";
 import { highlight } from "../lib/highlight.js";
 import "../styles/loom.css";
@@ -28,7 +9,6 @@ const DESCRIPTION =
   "weftdb is a self-hosted TypeScript toolkit for local-first apps: SQLite persistence, " +
   "schema codegen, offline writes, and HTTP/WebSocket sync.";
 
-/** The three samples behind the tabs, in the order they are shown. */
 const SAMPLES = [
   {
     id: "schema",
@@ -46,7 +26,7 @@ export const schema = defineSchema({
     done: S.boolean(),
     rank: S.string({ merge: "fracIndex" }),
   }),
-  todo_events: S.eventLog({
+  todo_events: S.log({
     todo_id: S.string(),
     kind: S.string(),
     actor: S.string(),
@@ -146,8 +126,6 @@ node packages/weftdb/src/server/main.ts`,
     <li class="chip">React binding</li>
     <li class="chip">v0.0.0</li>
   </ul>
-  <!-- The one link from the landing page into the docs. `.actions`/`.button` were already in
-       `site/style.css` with nothing using them; this is what they were written for. -->
   <div class="actions">
     <a class="button primary" href="/introduction/">Read the docs</a>
     {DEMOS[0] !== undefined && <a class="button" href={`/demos/${DEMOS[0].slug}/`}>Try the demo</a>}
@@ -185,27 +163,6 @@ node packages/weftdb/src/server/main.ts`,
       </div>
     ))}
   </div>
-</section>
-
-<section aria-label="Benchmarks">
-  <div class="numbers">
-    {BENCHMARKS.metrics.map((metric) => {
-      const measured = BENCHMARKS.measured && metric.value !== null && metric.value !== undefined;
-      return (
-        <div class="metric">
-          <p class={measured ? "value" : "value pending"}>
-            {measured ? <>{metric.value}<span class="unit">{metric.unit}</span></> : "—"}
-          </p>
-          <p class="label">{measured ? metric.label : `${metric.label} — not measured`}</p>
-          {/* A figure carries a note only where one earns its space; most say enough as a label. */}
-          {metric.note !== undefined && <p class="metric-note">{metric.note}</p>}
-        </div>
-      );
-    })}
-  </div>
-  {!BENCHMARKS.measured && (
-    <p class="caveat"><strong>No figures yet.</strong> Nothing on this page has been measured.</p>
-  )}
 </section>
 
 <section aria-labelledby="how">
@@ -255,7 +212,7 @@ node packages/weftdb/src/server/main.ts`,
     </div>
     <div>
       <dt>Append-only history</dt>
-      <dd><code>eventLog</code> rows are written once, then protected from later edits, deletes, and restores.</dd>
+      <dd><code>log</code> rows are written once, then protected from later edits, deletes, and restores.</dd>
     </div>
   </dl>
 </section>

@@ -27,7 +27,7 @@ export const schema = defineSchema({
   // §4.4 append-class rows are created once and never edited or deleted, so
   // two tabs writing history at the same moment add two rows and have nothing
   // to merge. Codegen emits `create` alone for these.
-  todo_events: S.eventLog({
+  todo_events: S.log({
     todo_id: S.string(),
     // The activity panel selects on it, so the statement it runs after every
     // mutation reads an index.

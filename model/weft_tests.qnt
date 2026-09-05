@@ -194,7 +194,7 @@ module weftTests {
         thm_8_9,
       })
 
-  run eventLogSetIsOrdinaryLwwTest =
+  run logSetIsOrdinaryLwwTest =
     init
       .then(clientHandshake("c1"))
       .then(clientTxnCreateP("c1", "t", "title", "a", 1000))

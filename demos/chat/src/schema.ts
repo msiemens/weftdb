@@ -10,7 +10,7 @@ export const schema = defineSchema({
   // so two devices posting at the same moment add two rows. The relay rejects
   // a later `set`, `delete` or `restore` against them for every client, and
   // codegen emits `create` alone.
-  messages: S.eventLog({
+  messages: S.log({
     body: S.string(),
     /** The writing device, so a tab can find its own messages in the log. */
     device: S.string(),

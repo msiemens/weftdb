@@ -188,7 +188,7 @@ test("a create and its history entry commit together as one transaction", async 
 
   await add(a, "with history", listA.rows());
 
-  // The event log names the row uid the same transaction allocated, which is
+  // The log names the row uid the same transaction allocated, which is
   // what a bare create plus a set could not guarantee.
   await eventually(() => listA.rows().length === 1, "the row was never written");
   const rowUid = listA.rows()[0].rowUid;

@@ -49,7 +49,7 @@ export interface JsonTypeReference {
 }
 
 export interface CollectionDefinition {
-  kind: "collection" | "eventLog";
+  kind: "collection" | "log";
   fields: Record<string, FieldDefinition>;
   relationships: Record<string, RelationshipDefinition>;
 }
@@ -205,7 +205,7 @@ export const S = {
     fields,
     relationships,
   }),
-  eventLog: <
+  log: <
     const Fields extends Record<string, FieldDefinition>,
     const Relationships extends Record<string, RelationshipDefinition> = Record<string, never>,
   >(
@@ -215,7 +215,7 @@ export const S = {
     readonly fields: Fields;
     readonly relationships: Relationships;
   } => ({
-    kind: "eventLog",
+    kind: "log",
     fields,
     relationships,
   }),

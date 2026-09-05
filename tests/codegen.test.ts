@@ -55,7 +55,7 @@ test("an index is invisible to the schema hash, so adding one syncs no different
 test("the columns SQLite ends up with are the columns the Database type declares", () => {
   const schema = defineSchema({
     todos: S.collection({ title: S.string(), done: S.boolean(), priority: S.number({ nullable: true }) }),
-    todo_events: S.eventLog({ kind: S.string() }),
+    todo_events: S.log({ kind: S.string() }),
   });
 
   using database = new DatabaseSync(":memory:");
@@ -487,7 +487,7 @@ const APPLICATION = defineSchema({
     },
     { events: S.hasMany("todo_events", "id", "item_id") },
   ),
-  todo_events: S.eventLog({ item_id: S.string(), kind: S.string() }),
+  todo_events: S.log({ item_id: S.string(), kind: S.string() }),
 });
 
 const LABEL_MODULE = [
@@ -590,8 +590,8 @@ test("the generated types refuse what the schema does not allow", () => {
     'await mutators.setTodoItems(db, rowUid, "status", "shipped");',
     "set accepted a value outside the enum the schema declares",
   );
-  refused("await mutators.deleteTodoEvents(db, rowUid);", "an event log was given a delete mutator");
-  refused("await mutators.updateTodoEvents(db, rowUid, {});", "an event log was given an update mutator");
+  refused("await mutators.deleteTodoEvents(db, rowUid);", "a log was given a delete mutator");
+  refused("await mutators.updateTodoEvents(db, rowUid, {});", "a log was given an update mutator");
 });
 
 test("an enum is worth its values everywhere they can be enforced", () => {
@@ -654,7 +654,7 @@ test("a table's generated members are named for it, and no member keeps its snak
   expect(hooks).toMatch(/const todoItemsQuery = todoItemsQueryFor\(\);/u);
   expect(hooks, "a generated member kept its snake_case table name").not.toMatch(/\btodo_itemsQuery\b/u);
   expect(files["mutators.ts"]).toMatch(/export function createTodoItems\(/u);
-  expect(files["mutators.ts"], "an event log was given a mutator it cannot use").not.toMatch(/function setTodoEvents/u);
+  expect(files["mutators.ts"], "a log was given a mutator it cannot use").not.toMatch(/function setTodoEvents/u);
 });
 
 test("the emitted cross-file imports name the files the generator writes", () => {

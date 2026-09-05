@@ -124,7 +124,7 @@ test("a JSON schema missing kind or relationships is rejected instead of crashin
 
   assert.equal(loaded.ok, false, "a collection with neither kind nor relationships was accepted");
   const errors = loaded.ok ? [] : loaded.errors;
-  assert.match(errors.join("\n"), /tasks\.kind must be one of collection, eventLog/u);
+  assert.match(errors.join("\n"), /tasks\.kind must be one of collection, log/u);
   assert.match(errors.join("\n"), /tasks\.relationships must be an object/u);
 });
 
@@ -144,7 +144,7 @@ test("a JSON schema with a malformed relationship is rejected", () => {
 
   assert.equal(loaded.ok, false, "an invalid kind and an incomplete relationship were accepted");
   const errors = loaded.ok ? [] : loaded.errors;
-  assert.match(errors.join("\n"), /tasks\.kind must be one of collection, eventLog/u);
+  assert.match(errors.join("\n"), /tasks\.kind must be one of collection, log/u);
   assert.match(errors.join("\n"), /tasks\.owner\.foreignField must be a non-empty string/u);
   assert.match(errors.join("\n"), /tasks\.owner\.many must be a boolean/u);
 });

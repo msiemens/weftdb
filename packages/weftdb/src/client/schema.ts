@@ -60,12 +60,12 @@ export interface FieldDescriptor {
 }
 
 /**
- * Event-log vs ordinary collection. Codegen omits set/delete/restore for
- * `eventLog`; a non-conformant `set` is ordinary LWW at the relay.
+ * Log vs ordinary collection. Codegen omits set/delete/restore for
+ * `log`; a non-conformant `set` is ordinary LWW at the relay.
  */
 export interface TableDescriptor {
   readonly table: TableName;
-  readonly kind: "collection" | "eventLog";
+  readonly kind: "collection" | "log";
   readonly fields: readonly FieldDescriptor[];
 }
 

@@ -295,7 +295,7 @@ logical counter, so most scenarios author everything at wall 1000.
 | `missingPredecessorTest` | §2.3 writer sequencing, §3.10 slot not consumed |
 | `lowerHlcLosesButCommitsTest` | §4.6 losing LWW candidate still commits; §4.1 no allocation |
 | `hlcReuseIsRejectedTest` | §2.8 / §4.6 `hlc_reuse` as permanent rejection |
-| `eventLogSetIsOrdinaryLwwTest` | a `set` on an ordinary created row is LWW; no stored append class |
+| `logSetIsOrdinaryLwwTest` | a `set` on an ordinary created row is LWW; no stored append class |
 | `staleSetCannotCrossDeleteTest` | §8.23 field/liveness independence: `set` while deleted commits; restore shows the LWW field winner |
 | `setAfterHardPurgeIsMissingRowTest` | `set` after hard purge is terminal `missing_row`; §5.19 quarantine |
 | `exactBaseMergeAndRebaseTest` | §4.7, §4.8, §4.9 exact base, `merge_required`, rebase, §3.8 predecessor chain |

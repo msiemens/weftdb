@@ -1,7 +1,7 @@
 /**
  * `generateMutators`: wrappers over `db.create`/`db.set`/`db.delete`/
  * `db.restore`/`update`, overloaded for `WeftDatabase` vs `ClientTransaction`.
- * `eventLog` tables get `create` only: set/delete/restore are omitted so a
+ * `log` tables get `create` only: set/delete/restore are omitted so a
  * generated client cannot emit them. Local schema conformance refuses them.
  */
 import { describe, expect, it } from "vitest";
@@ -15,7 +15,7 @@ const schema = defineSchema({
     notes: S.string({ merge: "diff3" }),
     done: S.boolean(),
   }),
-  events: S.eventLog({
+  events: S.log({
     kind: S.string(),
   }),
 });
@@ -54,7 +54,7 @@ describe("generateMutators", () => {
     expect(output).not.toMatch(/TodosSettableField = "id"/);
   });
 
-  it("generates create only for an eventLog table, no set/delete/restore/update", () => {
+  it("generates create only for a log table, no set/delete/restore/update", () => {
     expect(output).toContain("export function createEvents(");
     expect(output).not.toContain("EventsSettableField");
     expect(output).not.toContain("function setEvents");

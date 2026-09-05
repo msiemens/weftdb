@@ -48,7 +48,7 @@ while sync is in flight, so the page renders it rather than failing.
 
 ## Append-only comments
 
-`comments` is declared with `S.eventLog`, so its rows are append-class: they are written once and
+`comments` is declared with `S.log`, so its rows are append-class: they are written once and
 are immutable from the next transaction on. The generated mutators carry `create` alone. The
 client refuses a `set` or a `delete` on such a row before it reaches the outbox, and the relay
 applies the same rule to anything a client sends. The thread renders as text.

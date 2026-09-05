@@ -2,7 +2,7 @@
 
 A chat room you open in two tabs. Each tab is a separate device with its own database, outbox,
 clock and sync cursor, and the relay pushes to each of them, so a message posted in one tab arrives
-in the other as soon as the relay says the room moved. The message log is an event log: rows are created once and are never
+in the other as soon as the relay says the room moved. The messages table is a log: rows are created once and are never
 edited or deleted.
 
 Both tabs are the same person: they share one scope, and what the demo shows is a device talking to
@@ -27,7 +27,7 @@ Open the printed URL in two tabs.
 ## How it is put together
 
 ```
-src/schema.ts          the schema: one event log, one mutable collection
+src/schema.ts          the schema: one log, one mutable collection
 src/generated/         weft generate output: row types, decoders, watches, mutators
 src/scope.ts           what this demo calls itself, and what its scopes are prefixed with
 src/store.ts           what codegen cannot know: the statements, the writes, the presence rule
@@ -42,11 +42,11 @@ dev.ts                 the page, through Vite's API
 Two collections, and the difference between them is the point:
 
 ```ts title="src/schema.ts"
-messages: S.eventLog({ body: S.string(), device: S.string(), author: S.string(), created: S.number() }),
+messages: S.log({ body: S.string(), device: S.string(), author: S.string(), created: S.number() }),
 devices: S.collection({ device_id: S.string({ merge: "immutable" }), label: S.string(), last_seen: S.number() }),
 ```
 
-`S.eventLog` declares an append-class collection. The generated mutators for `messages` carry
+`S.log` declares an append-class collection. The generated mutators for `messages` carry
 `create` and nothing else: there is no `update` and no `delete`, because the rows accept no write
 after the transaction that created them, and the relay rejects one that arrives anyway. Two devices posting at the same moment produce two rows, so nothing has
 to merge. `devices` is an ordinary collection, rewritten by each tab every 5 seconds, and its

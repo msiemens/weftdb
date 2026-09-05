@@ -52,7 +52,7 @@ export const schema = defineSchema({
   ),
   // §4.4 append-class rows, so the relay refuses any later `set` or `delete`
   // against them for every client and codegen emits `create` alone.
-  comments: S.eventLog(
+  comments: S.log(
     {
       id: S.string({ merge: "immutable" }),
       // Every statement against this collection narrows to one issue's thread,

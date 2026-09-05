@@ -1,5 +1,5 @@
 /**
- * Fixture schema: imported `json` type, `hasMany`, and an `eventLog` beside
+ * Fixture schema: imported `json` type, `hasMany`, and a `log` beside
  * ordinary collections. `fixtures/generate.ts` runs `generate()`;
  * `pnpm typecheck` compiles `fixtures/generated/`.
  */
@@ -31,7 +31,7 @@ export const schema = defineSchema({
     label: S.string(),
     rank: S.rank({ scope: "todoId" }),
   }),
-  events: S.eventLog({
+  events: S.log({
     kind: S.string(),
   }),
 });

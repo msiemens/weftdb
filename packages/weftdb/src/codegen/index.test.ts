@@ -24,7 +24,7 @@ const demoSchema = defineSchema({
     status: S.enum(["open", "closed"]),
     tags: S.json<readonly string[]>(),
   }),
-  events: S.eventLog({
+  events: S.log({
     kind: S.string(),
   }),
 });
@@ -139,7 +139,7 @@ describe("codegen", () => {
     expect(todos).toBeDefined();
     expect(todos?.kind).toBe("collection");
     const events = descriptor.tables.find((t) => t.table === "events");
-    expect(events?.kind).toBe("eventLog");
+    expect(events?.kind).toBe("log");
     const notes = todos?.fields.find((f) => f.field === "notes");
     expect(notes?.merge).toBe("diff3");
     expect(notes?.storage).toBe("text");

@@ -4,8 +4,8 @@
  * returns a commit; a `ClientTransaction` joins the ambient transaction and
  * `create` returns the tentative uid.
  *
- * Event-log vs ordinary collection (§7.2):
- * - `eventLog` gets `create` only. Codegen omits set/delete/restore so a
+ * Log vs ordinary collection (§7.2):
+ * - `log` gets `create` only. Codegen omits set/delete/restore so a
  *   generated client cannot emit them. `Database.set` refuses at runtime as
  *   schema conformance; the relay treats a non-conformant `set` as ordinary
  *   LWW.
@@ -63,9 +63,9 @@ function generateTableMutators(tableName: string, collection: CollectionDefiniti
     }),
   ];
 
-  // Event-log tables are create-only. Generating set/delete/restore would
+  // Log tables are create-only. Generating set/delete/restore would
   // compile then fail locally as schema conformance.
-  if (collection.kind !== "eventLog") {
+  if (collection.kind !== "log") {
     const settable = Object.entries(collection.fields)
       .filter(([, field]) => field.merge !== "immutable")
       .map(([name]) => name);
