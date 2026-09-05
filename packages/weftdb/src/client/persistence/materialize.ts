@@ -9,6 +9,8 @@
  * and queued for deletion: §5.14 without a separate `replacesAll` path.
  */
 
+import { Temporal } from "@js-temporal/polyfill";
+
 import {
   bodyOps,
   currentAttempt,
@@ -231,6 +233,7 @@ function encodeForStorage(value: unknown, storage: GeneratedFieldDescriptor["sto
       if (typeof value !== "boolean") throw new Error(`expected a boolean for a "boolean" column, got ${typeof value}`);
       return value ? 1 : 0;
     case "text":
+      if (value instanceof Temporal.Instant) return value.toString();
       if (typeof value !== "string") throw new Error(`expected a string for a "text" column, got ${typeof value}`);
       return value;
     case "json":

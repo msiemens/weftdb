@@ -9,6 +9,8 @@
 export { configureClient, WeftOpenError, type WeftClient } from "./open.ts";
 export type { ClientConfig, OpenOptions } from "./host.ts";
 
+export type { Temporal } from "@js-temporal/polyfill";
+
 // `nodeSqlite` is omitted: re-exporting it would pull `node:sqlite` into every
 // browser bundle. Import it from `client/storage/node`.
 export { sqlite, type SqliteConnectorOptions } from "./connectors/sqlite.ts";

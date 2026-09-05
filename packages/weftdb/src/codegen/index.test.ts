@@ -3,10 +3,12 @@
  * names. Nothing else in this tree checks that statically.
  */
 import { describe, expect, it } from "vitest";
+import { Temporal } from "@js-temporal/polyfill";
 
 import { S, defineSchema } from "./dsl.ts";
 import {
   generateClientAddMissingColumnDdl,
+  generateClientBinding,
   generateClientDdl,
   generateClientIndexDdl,
   generateDatabaseTypes,
@@ -271,5 +273,55 @@ describe("S.rank", () => {
         }),
       }),
     ).toThrow(/items_a_b/);
+  });
+});
+
+describe("S.date", () => {
+  const dateSchema = defineSchema({
+    notes: S.collection({
+      archivedAt: S.date({ nullable: true }),
+    }),
+  });
+
+  it("stays a TEXT-backed string column in the Kysely Database type", () => {
+    const types = generateDatabaseTypes(dateSchema);
+    expect(types).toContain("archivedAt: string | null;");
+    expect(types).not.toContain("Temporal");
+  });
+
+  it("decodes to Temporal.Instant in the generated application row type", () => {
+    const client = generateClientBinding(dateSchema, {
+      clientModule: "weftdb/client",
+      runtimeModule: "weftdb/schema",
+      schemaModule: "./schema.ts",
+    });
+    expect(client).toContain("archivedAt: Temporal.Instant | null | undefined;");
+    expect(client).toContain("type Temporal");
+  });
+
+  it("rejects a diff3 date field, the same restriction S.rank relies on for its own field", () => {
+    expect(() =>
+      defineSchema({
+        notes: S.collection({
+          archivedAt: S.date({ merge: "diff3" }),
+        }),
+      }),
+    ).toThrow(/diff3/);
+  });
+
+  it("field codec encodes a Temporal.Instant deterministically and decodes it back", () => {
+    const descriptor = buildSchemaDescriptor(dateSchema, { scopeId: "scope-1" as ScopeId });
+    const archivedAt = descriptor.tables[0]?.fields.find((f) => f.field === "archivedAt");
+    const instant = Temporal.Instant.from("2024-01-01T00:00:00Z");
+    const sameInstantByOtherPath = Temporal.Instant.fromEpochMilliseconds(instant.epochMilliseconds);
+
+    const encoded = archivedAt?.codec.encode(instant);
+    expect(encoded).toBeInstanceOf(Uint8Array);
+    expect(archivedAt?.codec.decode(encoded as Uint8Array)).toBeInstanceOf(Temporal.Instant);
+    expect((archivedAt?.codec.decode(encoded as Uint8Array) as Temporal.Instant).equals(instant)).toBe(true);
+
+    // §4.6 duplicate detection is decided bytewise, so two `Temporal.Instant`
+    // instances for the same point in time must encode identically.
+    expect(archivedAt?.codec.encode(sameInstantByOtherPath)).toEqual(encoded);
   });
 });

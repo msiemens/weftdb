@@ -7,6 +7,8 @@
  * table, field and value on a mismatch.
  */
 
+import { Temporal } from "@js-temporal/polyfill";
+
 import type { MaterializedRow } from "./subscriptions.ts";
 import type { FieldName } from "../../core/protocol/index.ts";
 
@@ -15,6 +17,14 @@ export type WeftFieldKind = "string" | "number" | "boolean" | "json" | "date" | 
 export function weftDecodeError(table: string, field: string, expected: string, value: unknown): never {
   const got = value === null ? `null` : typeof value;
   throw new TypeError(`${table}.${field}: schema declares ${expected}, stored value is ${got} (${String(value)})`);
+}
+
+function decodeDateText(table: string, field: string, text: string): Temporal.Instant {
+  try {
+    return Temporal.Instant.from(text);
+  } catch {
+    return weftDecodeError(table, field, "parseable date text", text);
+  }
 }
 
 /**
@@ -36,7 +46,11 @@ export function weftField(
   const value = row.fields.get(field as FieldName) ?? null;
   if (!present) {
     // §2.10 absence: the read-time default, else undefined when nullable.
-    if (fallback !== undefined) return fallback;
+    if (fallback !== undefined) {
+      if (kind !== "date") return fallback;
+      if (typeof fallback !== "string") weftDecodeError(table, field, "date text", fallback);
+      return decodeDateText(table, field, fallback);
+    }
     if (nullable) return undefined;
     weftDecodeError(table, field, kind, value);
   }
@@ -58,6 +72,10 @@ export function weftField(
     } catch {
       weftDecodeError(table, field, "parseable json text", value);
     }
+  }
+  if (kind === "date") {
+    if (typeof value !== "string") weftDecodeError(table, field, "date text", value);
+    return decodeDateText(table, field, value);
   }
   const expected = kind === "number" ? "number" : "string";
   if (typeof value !== expected) weftDecodeError(table, field, expected, value);

@@ -62,13 +62,13 @@ stored in:
 | `S.string()`  | `string`                         | `TEXT`                |
 | `S.number()`  | `number`                         | `INTEGER`             |
 | `S.boolean()` | `boolean`                        | `INTEGER`, 0 or 1     |
-| `S.date()`    | `string`                         | `TEXT`                |
+| `S.date()`    | `Temporal.Instant`               | `TEXT`                |
 | `S.enum()`    | the union of the declared values | `TEXT` with a `CHECK` |
 | `S.json()`    | the declared type, or `unknown`  | `TEXT`                |
 
 `S.enum()` takes a non-empty array of strings as its first argument and refuses a repeated value.
-`S.date()` stores whatever string the application writes and imposes no format. Passing
-`{ nullable: true }` to any builder adds `| null` to the decoded type.
+`S.date()` decodes to a `Temporal.Instant` and stores it as the canonical string its `toString()`
+produces. Passing `{ nullable: true }` to any builder adds `| null` to the decoded type.
 
 Every domain column is declared without `NOT NULL`, whatever the field's `nullable` flag says. A
 field left out of a `create` is stored as absent rather than as null, and

@@ -3,6 +3,8 @@
  * `client/schema.ts` requires. `createClientProtocol` takes it as `authoring`.
  */
 
+import { Temporal } from "@js-temporal/polyfill";
+
 import type { SchemaVersion, ScopeId, WriterId } from "../core/protocol/index.ts";
 import type { AuthoredIdentity, ClientDurableState } from "../core/client/index.ts";
 import type { FieldCodec, FieldDescriptor, TableDescriptor, SchemaDescriptor } from "../client/schema.ts";
@@ -51,8 +53,17 @@ function diff3FieldCodec(): FieldCodec<string> {
   };
 }
 
+function temporalInstantFieldCodec(): FieldCodec<Temporal.Instant> {
+  return {
+    encode: (value) => encoder.encode(value.toString()),
+    decode: (bytes) => Temporal.Instant.from(decoder.decode(bytes)),
+  };
+}
+
 function codecFor(field: FieldDefinition): FieldCodec {
-  return field.merge === "diff3" ? diff3FieldCodec() : jsonFieldCodec();
+  if (field.merge === "diff3") return diff3FieldCodec();
+  if (field.type === "date") return temporalInstantFieldCodec();
+  return jsonFieldCodec();
 }
 
 // ===========================================================================

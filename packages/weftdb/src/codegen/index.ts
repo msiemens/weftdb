@@ -49,6 +49,7 @@ import {
   quoteIdent,
   tsType,
   typeName,
+  usesTemporalInstant,
 } from "./shared.ts";
 
 export { assertDistinctGeneratedNames, quoteIdent };
@@ -413,12 +414,13 @@ export function generateClientBinding(schema: SchemaDefinition, options: ClientB
 
   const imports = jsonTypeImports(schema);
   const header = imports.length === 0 ? "" : `${imports.join("\n")}\n`;
+  const temporalImport = usesTemporalInstant(schema) ? ",\n  type Temporal" : "";
 
   return `${header}import {
   configureClient as configureWeftClient,
   type ClientConfig,
   type ScopeId,
-  type WeftClient,
+  type WeftClient${temporalImport},
 } from ${JSON.stringify(options.clientModule)};
 import { buildSchemaDescriptor } from ${JSON.stringify(options.runtimeModule)};
 import { schema } from ${JSON.stringify(options.schemaModule)};

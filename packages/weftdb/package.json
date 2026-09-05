@@ -38,6 +38,7 @@
     "vitest": "^4.1.11"
   },
   "dependencies": {
+    "@js-temporal/polyfill": "^0.5.1",
     "kysely": "^0.29.5",
     "wa-sqlite": "github:rhashimoto/wa-sqlite#2bf1c59d89eb6497535a4217bc62fec68a0bb994"
   }

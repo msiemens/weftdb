@@ -52,17 +52,21 @@ export function assertDistinctGeneratedNames(schema: SchemaDefinition): void {
 // Field TypeScript types
 // ===========================================================================
 
+/** The domain SQL column always stores `date` as TEXT; `Temporal.Instant` is a decode-time type. */
+function storedTsType(field: FieldDefinition): string {
+  return field.values !== undefined
+    ? field.values.map((value) => JSON.stringify(value)).join(" | ")
+    : field.type === "number"
+      ? "number"
+      : field.type === "boolean"
+        ? "boolean"
+        : field.type === "json"
+          ? (field.jsonType?.as ?? "unknown")
+          : "string";
+}
+
 export function tsType(field: FieldDefinition): string {
-  const base =
-    field.values !== undefined
-      ? field.values.map((value) => JSON.stringify(value)).join(" | ")
-      : field.type === "number"
-        ? "number"
-        : field.type === "boolean"
-          ? "boolean"
-          : field.type === "json"
-            ? (field.jsonType?.as ?? "unknown")
-            : "string";
+  const base = storedTsType(field);
   return field.nullable ? `${base} | null` : base;
 }
 
@@ -70,10 +74,21 @@ export function tsType(field: FieldDefinition): string {
  * §2.10: a nullable field with no read-time default decodes to `undefined`
  * when ABSENT, which a stored null is not. Only the decoded row shape admits
  * that third state; the SQL column type (`tsType`) stays `T | null`.
+ *
+ * `date` decodes to `Temporal.Instant` (`codegen/runtime.ts`'s
+ * `temporalInstantFieldCodec`); the domain SQL column still stores TEXT.
  */
 export function decodedTsType(field: FieldDefinition): string {
-  const base = tsType(field);
-  return field.nullable === true && field.default === undefined ? `${base} | undefined` : base;
+  const base = field.type === "date" ? "Temporal.Instant" : storedTsType(field);
+  const withNullability = field.nullable ? `${base} | null` : base;
+  return field.nullable === true && field.default === undefined ? `${withNullability} | undefined` : withNullability;
+}
+
+/** Whether any field in `schema` needs `Temporal.Instant` in the decoded row shape. */
+export function usesTemporalInstant(schema: SchemaDefinition): boolean {
+  return Object.values(schema.collections).some((collection) =>
+    Object.values(collection.fields).some((field) => field.type === "date"),
+  );
 }
 
 // ===========================================================================

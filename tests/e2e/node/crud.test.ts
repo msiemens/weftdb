@@ -7,6 +7,7 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
+import { Temporal } from "@js-temporal/polyfill";
 
 import { MutationError } from "../../../packages/weftdb/src/client/index.ts";
 import { startTestRelay } from "../support/relay.ts";
@@ -57,6 +58,16 @@ describe("domain-column CRUD", () => {
 
     const rows = readDomainRows(file, "scope-a", "items");
     expect(rows[0]?.["archivedAt"]).toBeNull();
+  });
+
+  it("a Temporal.Instant archivedAt materializes as its canonical string in the TEXT column", async () => {
+    const { db, file } = await harness();
+    const archivedAt = Temporal.Instant.from("2024-01-01T00:00:00Z");
+    const created = await db.create("items", { title: "archived", note: "", done: false, archivedAt });
+    expect(created.held).toBe(false);
+
+    const rows = readDomainRows(file, "scope-a", "items");
+    expect(rows[0]?.["archivedAt"]).toBe(archivedAt.toString());
   });
 
   it("set() updates the field the domain column reads", async () => {

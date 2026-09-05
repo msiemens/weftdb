@@ -12,7 +12,7 @@
  */
 
 import { assertDistinctGeneratedNames, assertDistinctRelationshipNames } from "./index.ts";
-import { decodedTsType, jsonTypeImports, propertyName, typeName } from "./shared.ts";
+import { decodedTsType, jsonTypeImports, propertyName, typeName, usesTemporalInstant } from "./shared.ts";
 import type { CollectionDefinition, RelationshipDefinition, SchemaDefinition } from "./dsl.ts";
 
 export interface HookOptions {
@@ -52,8 +52,9 @@ export function generateHooks(schema: SchemaDefinition, options: HookOptions): s
 
   const imports = jsonTypeImports(schema);
   const query = JSON.stringify(options.queryModule);
+  const temporalImport = usesTemporalInstant(schema) ? ", Temporal" : "";
   const header = [
-    `import type { RowUid } from ${JSON.stringify(options.clientModule)};`,
+    `import type { RowUid${temporalImport} } from ${JSON.stringify(options.clientModule)};`,
     `import type { Database } from ${JSON.stringify(options.databaseModule)};`,
     `import type { ExternalStore, MaterializedRow, QueryContext, ReactiveSqlQuery, RowUidQuery, TableName } from ${query};`,
     // `combineExternalStores` is only used by joined hooks. Importing it for

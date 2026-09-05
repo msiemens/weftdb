@@ -12,6 +12,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { Temporal } from "@js-temporal/polyfill";
+
 import { configureClient } from "../../../packages/weftdb/src/client/open.ts";
 import type { OpenOptions } from "../../../packages/weftdb/src/client/host.ts";
 import type { WeftDatabase } from "../../../packages/weftdb/src/client/api.ts";
@@ -38,7 +40,7 @@ type TestSchemaShape = {
       readonly title: string;
       readonly note: string;
       readonly done: boolean;
-      readonly archivedAt: string | null;
+      readonly archivedAt: Temporal.Instant | null;
     };
   };
 };
