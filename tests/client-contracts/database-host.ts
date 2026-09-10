@@ -128,8 +128,6 @@ function fakeStatus(overrides: Partial<SyncStatus> = {}): SyncStatus {
     quarantinedCount: 0,
     cursor: 0 as never,
     epoch: "e1" as never,
-    schemaGeneration: 1 as never,
-    schemaRefusal: null,
     writerId: "writer-1" as never,
     ...overrides,
   };

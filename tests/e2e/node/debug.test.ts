@@ -43,7 +43,7 @@ describe("debug inspect on the assembled client", () => {
     expect(db.debug).toBeUndefined();
   });
 
-  it("separates writerEpoch, writerFence, and schemaGeneration after handshake", async () => {
+  it("separates writerEpoch and writerFence after handshake", async () => {
     const relay = startTestRelay();
     relay.authorize("dev-token", "dev-user", ["scope-a"]);
     const file = tempDatabaseFile("weft-debug-identity");
@@ -63,7 +63,6 @@ describe("debug inspect on the assembled client", () => {
     const snap = await db.debug!.inspect();
     expect(snap.identity.writerEpoch).not.toBeNull();
     expect(snap.identity.writerFence).not.toBeNull();
-    expect(snap.identity.schemaGeneration).not.toBeNull();
     expect(snap.session.authoringPaused).toBe(false);
     expect(snap.session.transmissionPaused).toBe(false);
     expect(snap.held).toEqual([]);

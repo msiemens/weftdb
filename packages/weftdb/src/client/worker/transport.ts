@@ -10,7 +10,8 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../../core/client/index.ts";
-import type { InstallationId, RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
+import type { InstallationId, RowUid, TableName } from "../../core/protocol/index.ts";
+import type { SchemaArtifactHash } from "../schema.ts";
 import {
   MutationError,
   type ChangeSet,
@@ -28,10 +29,10 @@ import type {
   ClientTxnCommitResult,
   ClientTxnPreviewRow,
 } from "../runtime.ts";
-import type { DebugSnapshot, DebugWireEvent } from "../debug.ts";
+import type { DebugSnapshot, DebugUndeclaredValue, DebugWireEvent } from "../debug.ts";
 
-/** `error.name` a `hydrate` rejection carries when `schemaHash` does not match the worker's own. */
-export const SCHEMA_MISMATCH_ERROR_NAME = "SchemaMismatch";
+/** Error name for schema artifact hash mismatch in `hydrate` rejection. */
+export const ARTIFACT_MISMATCH_ERROR_NAME = "ArtifactMismatch";
 
 // ===========================================================================
 // 1. The endpoint this transport runs over
@@ -64,7 +65,7 @@ interface HydrateRequest {
   readonly namespace: string;
   readonly scopeId: string;
   /** This tab's build; checked against the schema the worker was started with. */
-  readonly schemaHash: SchemaHash;
+  readonly artifactHash: SchemaArtifactHash;
 }
 
 /** §7.13, forwarded to `DatabaseHost.mutate`. */
@@ -192,6 +193,11 @@ interface WireLogRequest {
   readonly type: "wireLog";
 }
 
+/** `WeftDebug.undeclared`, forwarded to the runtime that owns state. */
+interface UndeclaredRequest {
+  readonly type: "undeclared";
+}
+
 export type WorkerRequestBody =
   | AuthRequest
   | HydrateRequest
@@ -212,7 +218,8 @@ export type WorkerRequestBody =
   | TransactCommitRequest
   | TransactRollbackRequest
   | InspectRequest
-  | WireLogRequest;
+  | WireLogRequest
+  | UndeclaredRequest;
 
 /** Request body plus the correlation id `WorkerPortTransport` assigns. */
 export type WorkerRequest = WorkerRequestBody & { readonly id: number };
@@ -252,6 +259,7 @@ export type WorkerResponseValue =
   | readonly RowUid[]
   | DebugSnapshot
   | readonly DebugWireEvent[]
+  | readonly DebugUndeclaredValue[]
   | null;
 
 export type WorkerResponse =

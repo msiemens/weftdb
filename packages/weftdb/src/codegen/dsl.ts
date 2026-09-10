@@ -1,8 +1,7 @@
 /** Application schema DSL consumed by code generation. */
 
-import type { SchemaHash } from "../core/protocol/index.ts";
 import type { FieldMergeMode } from "../client/schema.ts";
-import { stableHash, type WireValue } from "../shared/codec/json-value.ts";
+import type { WireValue } from "../shared/codec/json-value.ts";
 
 export interface FieldDefinition {
   type: "string" | "number" | "boolean" | "json" | "date" | "enum";
@@ -17,6 +16,37 @@ export interface FieldDefinition {
   default?: WireValue;
   /** `S.rank()`'s partition field. Excluded from the wire schema. */
   rank?: RankFieldOptions;
+  /** §7.3 identity name. Defaults to the field name. */
+  wire?: string;
+}
+
+/** §7.3 wire codec token appended after `~` by `identityOf`. Enum shares `string`. */
+export type IdentityCodec = "string" | "number" | "boolean" | "json" | "date";
+
+export function identityCodec(field: FieldDefinition): IdentityCodec {
+  return field.type === "enum" ? "string" : field.type;
+}
+
+/** §7.3 wire identity combining `wire ?? localName`, `~`, and the codec token. */
+export function identityOf(localName: string, field: FieldDefinition): string {
+  return `${field.wire ?? localName}~${identityCodec(field)}`;
+}
+
+const IDENTITY_CODECS: readonly IdentityCodec[] = ["string", "number", "boolean", "json", "date"];
+
+/** §7.3 wire identity split by `~` into wire name and codec token. */
+export interface IdentityParts {
+  readonly wire: string;
+  readonly codec: IdentityCodec;
+}
+
+/** `undefined` if identity lacks a recognized codec suffix. */
+export function parseIdentity(identity: string): IdentityParts | undefined {
+  const at = identity.lastIndexOf("~");
+  if (at < 0) return undefined;
+  const codec = identity.slice(at + 1);
+  if (!IDENTITY_CODECS.includes(codec as IdentityCodec)) return undefined;
+  return { wire: identity.slice(0, at), codec: codec as IdentityCodec };
 }
 
 /** Field in the same collection a rank field's ordering is partitioned by. */
@@ -52,6 +82,12 @@ export interface CollectionDefinition {
   kind: "collection" | "log";
   fields: Record<string, FieldDefinition>;
   relationships: Record<string, RelationshipDefinition>;
+  /** §7.3 field identities retired from this collection. */
+  retired: readonly string[];
+}
+
+export interface CollectionOptions {
+  readonly retired?: readonly string[];
 }
 
 export interface RelationshipDefinition {
@@ -85,7 +121,12 @@ export type RelationshipTo<
 
 export interface SchemaDefinition {
   collections: Record<string, CollectionDefinition>;
-  schemaVersion: number;
+  /** §7.3 identities absent from `collections` on this schema. */
+  retired: readonly string[];
+}
+
+export interface DefineSchemaOptions {
+  readonly retired?: readonly string[];
 }
 
 /** Field definition with literal `type` and `nullable`. */
@@ -98,7 +139,7 @@ export type FieldOf<Type extends FieldDefinition["type"], Nullable extends boole
 };
 
 type FieldOptions<Nullable extends boolean = boolean> = Partial<
-  Pick<FieldDefinition, "merge" | "index" | "default">
+  Pick<FieldDefinition, "merge" | "index" | "default" | "wire">
 > & {
   readonly nullable?: Nullable;
 };
@@ -132,6 +173,7 @@ function field<Type extends FieldDefinition["type"], const Nullable extends bool
   };
   if (options.index !== undefined) definition.index = options.index;
   if (options.default !== undefined) definition.default = options.default;
+  if (options.wire !== undefined) definition.wire = options.wire;
   return definition as FieldOf<Type, Nullable>;
 }
 
@@ -197,6 +239,7 @@ export const S = {
   >(
     fields: Fields,
     relationships: Relationships = {} as Relationships,
+    options: CollectionOptions = {},
   ): CollectionDefinition & {
     readonly fields: Fields;
     readonly relationships: Relationships;
@@ -204,6 +247,7 @@ export const S = {
     kind: "collection",
     fields,
     relationships,
+    retired: options.retired ?? [],
   }),
   log: <
     const Fields extends Record<string, FieldDefinition>,
@@ -211,6 +255,7 @@ export const S = {
   >(
     fields: Fields,
     relationships: Relationships = {} as Relationships,
+    options: CollectionOptions = {},
   ): CollectionDefinition & {
     readonly fields: Fields;
     readonly relationships: Relationships;
@@ -218,6 +263,7 @@ export const S = {
     kind: "log",
     fields,
     relationships,
+    retired: options.retired ?? [],
   }),
   hasMany: <const Table extends string, const LocalField extends string, const ForeignField extends string>(
     table: Table,
@@ -283,22 +329,69 @@ type CheckedName<Declared, Allowed extends string> = string extends Declared ? D
 
 export function defineSchema<const Collections extends Record<string, CollectionDefinition>>(
   collections: Collections & NoInfer<ValidRelationships<Collections>>,
-  schemaVersion = 1,
-): SchemaDefinition & { readonly collections: Collections; readonly schemaVersion: number } {
-  for (const [tableName, collection] of Object.entries(collections)) {
-    assertUsableName(tableName, tableName);
-    for (const fieldName of Object.keys(collection.fields)) {
-      assertUsableName(`${tableName}.${fieldName}`, fieldName);
-    }
-  }
-  assertDistinctSqlNames(collections);
+  options: DefineSchemaOptions = {},
+): SchemaDefinition & { readonly collections: Collections } {
+  const retired = options.retired ?? [];
+  assertSchemaDefinition({ collections, retired });
   for (const [tableName, collection] of Object.entries(collections)) {
     for (const [relationshipName, relationship] of Object.entries(collection.relationships)) {
       assertResolvableRelationship(collections, tableName, relationshipName, relationship);
     }
     assertResolvableRank(tableName, collection);
   }
-  return { collections, schemaVersion };
+  return { collections, retired };
+}
+
+/**
+ * §7.3 identity, wire, and reserved-name validation shared by `defineSchema`
+ * and `.json` schema validation. Relationship and rank resolvability are
+ * reported as `doctor` warnings, checked separately.
+ */
+export function assertSchemaDefinition(schema: SchemaDefinition): void {
+  for (const [tableName, collection] of Object.entries(schema.collections)) {
+    assertUsableName(tableName, tableName);
+    for (const [fieldName, field] of Object.entries(collection.fields)) {
+      assertUsableName(`${tableName}.${fieldName}`, fieldName);
+      if (field.wire !== undefined) assertUsableWire(`${tableName}.${fieldName}`, field.wire);
+    }
+  }
+  assertDistinctSqlNames(schema.collections);
+  assertDistinctIdentities(schema.collections);
+  for (const tableName of schema.retired) {
+    if (Object.hasOwn(schema.collections, tableName)) {
+      throw new Error(`retired names ${JSON.stringify(tableName)}, which this schema still declares as a collection`);
+    }
+  }
+}
+
+/**
+ * Per §7.3, identities (`wire ?? localName` plus codec token) must be unique
+ * within a collection. An identity a collection retires must not also be one
+ * it currently declares.
+ */
+function assertDistinctIdentities(collections: Readonly<Record<string, CollectionDefinition>>): void {
+  for (const [tableName, collection] of Object.entries(collections)) {
+    const identities = new Map<string, string>();
+    for (const [fieldName, field] of Object.entries(collection.fields)) {
+      const identity = identityOf(fieldName, field);
+      const claimed = identities.get(identity);
+      if (claimed !== undefined) {
+        throw new Error(
+          `${tableName}.${claimed} and ${tableName}.${fieldName} both resolve to the identity ` +
+            `${JSON.stringify(identity)}`,
+        );
+      }
+      identities.set(identity, fieldName);
+    }
+    for (const identity of collection.retired) {
+      const claimed = identities.get(identity);
+      if (claimed !== undefined) {
+        throw new Error(
+          `${tableName}.retired names ${JSON.stringify(identity)}, which ${tableName}.${claimed} still declares`,
+        );
+      }
+    }
+  }
 }
 
 function assertResolvableRank(tableName: string, collection: CollectionDefinition): void {
@@ -355,6 +448,16 @@ function assertUsableName(path: string, name: string): void {
   if (name.length === 0) throw new Error(`${path || "a collection"} has an empty name`);
   if (hasControlCharacter(name)) {
     throw new Error(`${path} contains a control character, which cannot survive as a column name`);
+  }
+  if (name.includes("~")) {
+    throw new Error(`${path} contains "~", which §7.3 reserves as the wire-identity separator`);
+  }
+}
+
+function assertUsableWire(path: string, wire: string): void {
+  if (wire.length === 0) throw new Error(`${path}.wire is empty`);
+  if (wire.includes("~")) {
+    throw new Error(`${path}.wire contains "~", which §7.3 reserves as the wire-identity separator`);
   }
 }
 
@@ -432,45 +535,4 @@ export function assertDistinctSqlNames(collections: Readonly<Record<string, Coll
       claimIndexName(`${tableName}.${fieldName}`, `${tableName}_${fieldName}`);
     }
   }
-}
-
-export function schemaHash(schema: SchemaDefinition): SchemaHash {
-  return stableHash(toWireSchema(schema)) as SchemaHash;
-}
-
-function toWireSchema(schema: SchemaDefinition): WireValue {
-  return {
-    schemaVersion: schema.schemaVersion,
-    collections: Object.fromEntries(
-      Object.entries(schema.collections).map(([name, collection]) => [
-        name,
-        {
-          kind: collection.kind,
-          fields: Object.fromEntries(
-            Object.entries(collection.fields).map(([fieldName, field]) => [
-              fieldName,
-              {
-                type: field.type,
-                merge: field.merge,
-                nullable: field.nullable,
-                // Wire schema: write validation and schema identity. `index` and `jsonType` are client-only.
-                values: field.values === undefined ? null : [...field.values],
-              },
-            ]),
-          ),
-          relationships: Object.fromEntries(
-            Object.entries(collection.relationships).map(([relationshipName, relationship]) => [
-              relationshipName,
-              {
-                table: relationship.table,
-                localField: relationship.localField,
-                foreignField: relationship.foreignField,
-                many: relationship.many,
-              },
-            ]),
-          ),
-        },
-      ]),
-    ),
-  };
 }

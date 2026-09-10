@@ -12,15 +12,13 @@ module weft {
   const CLIENTS: Set[str]
   const INIT_WRITERS: str -> int
   const FIRST_FREE_WRITER: int
+  const CLIENT_SCHEMAS: str -> ClientSchema
 
   const TABLES: Set[str]
   const LWW_FIELDS: Set[str]
   const EXACT_FIELDS: Set[str]
   const VALUES: Set[str]
   const WALLS: Set[int]
-
-  const SCHEMA_VERSIONS: Set[int]
-  const SCHEMA_HASHES: Set[int]
 
   const MAX_PENDING: int
 
@@ -71,12 +69,6 @@ module weft {
     unusableFenceGrants: int,
 
     tombSeqAtOpen: RowRef -> { epoch: int, seq: int, atMs: int },
-
-    schemaHistory: Set[{ epoch: int, version: int, hash: int }],
-
-    schemaGenHigh: { epoch: int, gen: int },
-
-    badExecGen: bool,
 
     thm: {
       staleFenceExecuted: bool,
@@ -183,14 +175,13 @@ module weft {
                       | _ => NO_PEND_FIELD })))
 
   pure def mkBody(c: ClientState, txnId: int, ops: List[Op],
-                  epoch: int, gen: int): Body = {
+                  epoch: int): Body = {
     protocolVersion: 1,
     writerId: c.writerId,
     dseq: c.nextWriterSeq,
     txnId: txnId,
     attemptNo: 0,
     authoredEpoch: epoch,
-    authoredSchemaGen: gen,
     ops: ops,
     isAbort: false,
   }
@@ -219,13 +210,12 @@ module weft {
 
   pure def canAuthor(c: ClientState): bool =
     and { c.active, c.writerId != 0, not(c.authorPaused), c.writerEpoch != 0,
-          c.schemaGen != 0, openCount(c) < MAX_PENDING }
+          openCount(c) < MAX_PENDING }
 
   pure def ctOpen(c: ClientState): bool = c.openCt.open
 
   pure def genesisOrPaused(c: ClientState): bool =
-    or { not(c.active), c.authorPaused, c.writerEpoch == 0,
-         c.schemaGen == 0, c.writerId == 0 }
+    or { not(c.active), c.authorPaused, c.writerEpoch == 0, c.writerId == 0 }
 
   pure def ctCreates(ops: List[DraftOp]): int =
     ops.foldl(0, (n, d) => n + if (d.kind == "create") 1 else 0)
@@ -352,7 +342,7 @@ module weft {
   }
 
   pure def authorDrafts(c: ClientState, drafts: List[DraftOp], txnId: int,
-                        wall: int, localId: int, epoch: int, gen: int): AuthoredTxn =
+                        wall: int, localId: int, epoch: int): AuthoredTxn =
     val acc0: AuthorAcc = {
       ops: List(), baseSrc: Map(),
       prev: c.lastEmittedHlc, nextRow: c.nextRowSeq,
@@ -361,7 +351,7 @@ module weft {
     }
     val acc = range(0, drafts.length()).foldl(acc0, (st, i) =>
       authorOne(c, st, drafts.nth(i), i, wall, localId))
-    { body: mkBody(c, txnId, acc.ops, epoch, gen),
+    { body: mkBody(c, txnId, acc.ops, epoch),
       baseSrc: acc.baseSrc,
       lastHlc: acc.prev, nextRow: acc.nextRow,
       appPuts: acc.appPuts, emits: acc.emits }
@@ -479,18 +469,13 @@ module weft {
     observedFloorHlc: NO_HLC, lastEmittedHlc: NO_HLC, blockedClock: false,
     knownServerSeq: 0, lastPullSafeTime: safeTime,
     activePull: 0, activePush: 0, activeSnap: 0,
-    snapTargetEpoch: -1, snapTargetGen: -1, mustResync: false,
+    snapTargetEpoch: -1, mustResync: false,
 
-    schemaGen: if (wid != 0) 1 else 0,
-    schemaVersion: 1, schemaHash: 1, lastSchemaErr: "",
     openCt: EMPTY_CT,
   }
 
   pure val EMPTY_RELAY: RelayState = {
     epoch: 1, serverSeq: 0, tombFloor: 0,
-    schemaHash: 1, schemaVersion: 1, schemaGen: 1,
-    schemaRegistry: Map(1 -> { hash: 1, firstGen: 1 }),
-    schemaPinned: false, pinnedVersion: 0,
     safeTime: 1000, gcPaused: false,
     fields: Map(), rows: Map(), writers: Map(), receipts: Map(),
     notifyPending: false,
@@ -513,9 +498,6 @@ module weft {
       fieldHigh: Map(), fenceHigh: Map(),
       unusableFenceGrants: 0,
       tombSeqAtOpen: Map(),
-      schemaHistory: Set({ epoch: 1, version: 1, hash: 1 }),
-      schemaGenHigh: { epoch: 1, gen: 1 },
-      badExecGen: false,
       thm: { staleFenceExecuted: false, retiredWriterExecuted: false,
              staleEpochExecuted: false, seqSkipped: false,
              receiptMutated: false, slotIdentityBypassed: false,
@@ -542,26 +524,21 @@ module weft {
   pure def bumpFence(g: Ghost, rl: RelayState, wid: int, f: int): Ghost =
     { ...g, fenceHigh: g.fenceHigh.put(wid, { epoch: rl.epoch, fence: f }) }
 
-  pure def hasUnclassifiedIntent(c: ClientState): bool =
-    c.txns.keys().exists(d =>
-      and { not(txSettled(c.txns.get(d))), c.txns.get(d).classification == "" })
-
+  // §3.6 Whether a client may be issued a fence.
   pure def entitledToFence(c: ClientState, rl: RelayState): bool =
-    or { schemaHandshake(rl, c.schemaVersion, c.schemaHash).ok,
-         c.paused and hasUnclassifiedIntent(c) }
+    or {
+      recoverableSet(c).length() > 0,
+      c.writerEpoch == 0,
+      earliestOpen(c) != 0,
+      not(genesisOrPaused(c)),
+    }
 
-  // §5.6. A session is established once and replaced only by §3.13's fenced
-  // status scan, writer retirement, or a pull refused epoch_mismatch or
-  // schema_generation_changed. `c.sessionId == 0` is that no-session state.
-  // It is true at genesis, and re-armed at exactly those three points, in
-  // clientFencedStatusScan, clientRetireWriter and clientAdmitPullErrorMsg.
+  // §5.6 establishes a session. `c.sessionId == 0` is the no-session state, entered by a fenced status scan, writer retirement, or a pull refused epoch_mismatch.
   action clientHandshakeP(cid: str, wantFence: bool): bool = {
     val c = clients.get(cid)
     val ok = c.active and c.writerId != 0 and relay.writers.has(c.writerId)
                 and c.sessionId == 0
     val w = if (ok) relay.writers.get(c.writerId) else newWriter("", -1)
-
-    val schemaOk = schemaHandshake(relay, c.schemaVersion, c.schemaHash).ok
 
     val fenced = if (wantFence) w.fence + 1 else w.fence
     all {
@@ -578,14 +555,9 @@ module weft {
         writerEpoch: relay.epoch,
         sessionId: ghost.nextSession,
 
-        schemaGen: if (schemaOk) relay.schemaGen else c.schemaGen,
-        lastSchemaErr:
-          if (schemaOk) ""
-          else schemaHandshake(relay, c.schemaVersion, c.schemaHash).err,
-
         knownServerSeq: max(c.knownServerSeq, relay.serverSeq),
         activePull: 0, activePush: 0, activeSnap: 0,
-        snapTargetEpoch: -1, snapTargetGen: -1 }),
+        snapTargetEpoch: -1 }),
       ghost' = { ...bumpFence(ghost, relay, c.writerId, fenced),
                  nextSession: ghost.nextSession + 1,
 
@@ -644,7 +616,7 @@ module weft {
     val c = clients.get(cid)
     val drafts = c.openCt.ops
     val authored = authorDrafts(c, drafts, ghost.nextTxn, wall,
-                                c.nextLocalTxnId, c.writerEpoch, c.schemaGen)
+                                c.nextLocalTxnId, c.writerEpoch)
     val body = authored.body
     val rewritten = heldRewrite(drafts)
     val deferred = draftsHaveCreate(rewritten)
@@ -699,7 +671,7 @@ module weft {
     val c = clients.get(cid)
     val t = if (d != 0 and c.txns.has(d)) c.txns.get(d) else noTxn
     val authored = authorDrafts(c, t.drafts, ghost.nextTxn, wall,
-                                d, c.writerEpoch, c.schemaGen)
+                                d, c.writerEpoch)
     val body = { ...authored.body, dseq: c.nextWriterSeq }
     val t2 = { ...mkTxnAt(d, t.logicalId, body, internHash(ghost, body),
                           authored.baseSrc),
@@ -733,7 +705,7 @@ module weft {
     val h = emitHlc(c, wall)
     val row: RowRef = { table: tbl, creator: c.writerId, cseq: c.nextRowSeq }
     val op = OpCreate({ row: row, fields: Map(f -> v), hlc: h })
-    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch, c.schemaGen)
+    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch)
     any {
       all {
         ctOpen(c), c.active, c.openCt.ops.length() < 3,
@@ -782,7 +754,7 @@ module weft {
     val src = if (not(EXACT_FIELDS.contains(f))) SRC_RELAY
               else if (present) SRC_RELAY else SRC_ABSENT
     val op = OpSet({ row: row, field: f, value: v, hlc: h, base: base })
-    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch, c.schemaGen)
+    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch)
     any {
       all {
         ctOpen(c), c.active, row != NO_ROW, c.openCt.ops.length() < 3,
@@ -840,7 +812,7 @@ module weft {
       else srcPending(pr.dseq, pr.opIdx)
     val op = OpSet({ row: pr.row, field: f, value: v, hlc: h,
                      base: base })
-    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch, c.schemaGen)
+    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch)
     all {
       canAuthor(c), not(ctOpen(c)),
       pr != NO_PEND_ROW,
@@ -870,7 +842,7 @@ module weft {
     val srcIdx = draftCreateIdxOf(c.openCt.ops, row)
     val h = emitHlc(c, wall)
     val body = mkBody(c, ghost.nextTxn, List(OpDelete({ row: row, hlc: h })),
-                      c.writerEpoch, c.schemaGen)
+                      c.writerEpoch)
     any {
       all {
         ctOpen(c), c.active, row != NO_ROW, c.openCt.ops.length() < 3,
@@ -905,7 +877,7 @@ module weft {
     val c = clients.get(cid)
     val h = emitHlc(c, wall)
     val body = mkBody(c, ghost.nextTxn, List(OpRestore({ row: row, hlc: h })),
-                      c.writerEpoch, c.schemaGen)
+                      c.writerEpoch)
     any {
       all {
         ctOpen(c), c.active, row != NO_ROW, c.openCt.ops.length() < 3,
@@ -946,7 +918,7 @@ module weft {
     val op2 = OpSet({ row: r2, field: f, value: v, hlc: h2,
                       base: BLww })
     val body = mkBody(c, ghost.nextTxn, List(op1, op2),
-                      c.writerEpoch, c.schemaGen)
+                      c.writerEpoch)
     all {
       canAuthor(c), not(ctOpen(c)),
       r1 != NO_ROW, r2 != NO_ROW, r1 != r2,
@@ -1074,8 +1046,6 @@ module weft {
     {
       ...g,
 
-      badExecGen: g.badExecGen
-        or and { createdReceipt, b.authoredSchemaGen != pre.schemaGen },
       evaluated:
         if (createdReceipt)
           g.evaluated.union(Set({ epoch: pre.epoch, wid: wid, dseq: b.dseq,
@@ -1213,7 +1183,7 @@ module weft {
   pure val NO_PREPARED: PreparedPush =
     { req: NO_PUSH, sawReceipt: false,
       auth: { known: false, w: newWriter("", -1),
-              epoch: -1, schemaGen: -1 } }
+              epoch: -1 } }
 
   pure def receiptSeen(rl: RelayState, p: PushReq): bool =
     rl.receipts.keys().contains(
@@ -1740,12 +1710,12 @@ module weft {
   }
 
   pure val NO_PULL: PullReq = {
-    sessionId: -1, requestId: -1, from: "", epoch: -1, schemaGen: -1,
+    sessionId: -1, requestId: -1, from: "", epoch: -1,
     fromSeq: -1 }
 
   pure val NO_PULL_RESP: PullResp = {
     sessionId: -1, requestId: -1, to: "", ok: false, err: "", epoch: -1,
-    schemaGen: -1, fromSeq: -1, throughSeq: -1, floor: -1,
+    fromSeq: -1, throughSeq: -1, floor: -1,
     fields: Map(), rows: Map() }
 
   action clientPull(cid: str): bool = {
@@ -1754,7 +1724,7 @@ module weft {
       c.active, c.sessionId != 0,
       net' = { ...net, pulls: net.pulls.union(Set({
         sessionId: c.sessionId, requestId: ghost.nextRequest, from: cid,
-        epoch: c.shadowEpoch, schemaGen: c.schemaGen,
+        epoch: c.shadowEpoch,
         fromSeq: c.lastServerSeq })) },
       clients' = clients.set(cid, { ...c, activePull: ghost.nextRequest }),
       ghost' = { ...ghost, nextRequest: ghost.nextRequest + 1 },
@@ -1781,7 +1751,7 @@ module weft {
       c.active, c.sessionId != 0, c.activePull == 0, pullDue(c, relay.safeTime),
       net' = { ...net, pulls: net.pulls.union(Set({
         sessionId: c.sessionId, requestId: ghost.nextRequest, from: cid,
-        epoch: c.shadowEpoch, schemaGen: c.schemaGen,
+        epoch: c.shadowEpoch,
         fromSeq: c.lastServerSeq })) },
       clients' = clients.set(cid, { ...c,
         activePull: ghost.nextRequest, lastPullSafeTime: relay.safeTime }),
@@ -1822,7 +1792,6 @@ module weft {
       r.sessionId == c.sessionId,
       r.requestId == c.activePull,
       r.epoch == c.shadowEpoch,
-      r.schemaGen == c.schemaGen,
       r.fromSeq == c.lastServerSeq,
 
       clients' = clients.set(cid, c2),
@@ -1846,10 +1815,8 @@ module weft {
 
   action clientAdmitPullErrorMsg(cid: str, r: PullResp): bool = {
     val c = clients.get(cid)
-    // §5.6: a pull refused epoch_mismatch or the model's schema-generation
-    // analogue ("schema_mismatch") is one of the three replacements admitted
-    // through `clientHandshakeP`'s guard.
-    val needsHandshake = or { r.err == "epoch_mismatch", r.err == "schema_mismatch" }
+    // §5.6 epoch_mismatch resets the session.
+    val needsHandshake = r.err == "epoch_mismatch"
     all {
       r != NO_PULL_RESP, not(r.ok),
       r.to == cid, r.sessionId == c.sessionId, r.requestId == c.activePull,
@@ -1878,11 +1845,11 @@ module weft {
 
   pure val NO_SNAP: SnapReq = {
     sessionId: -1, requestId: -1, from: "",
-    targetEpoch: -1, targetGen: -1 }
+    targetEpoch: -1 }
 
   pure val NO_SNAP_RESP: SnapResp = {
     sessionId: -1, requestId: -1, to: "", epoch: -1,
-    schemaGen: -1, schemaHash: -1, throughSeq: -1, floor: -1,
+    throughSeq: -1, floor: -1,
     fields: Map(), rows: Map() }
 
   action clientSnapshot(cid: str): bool = {
@@ -1892,11 +1859,11 @@ module weft {
       net' = { ...net, snaps: net.snaps.union(Set({
         sessionId: c.sessionId, requestId: ghost.nextRequest,
         from: cid,
-        targetEpoch: relay.epoch, targetGen: relay.schemaGen })) },
+        targetEpoch: relay.epoch })) },
       clients' = clients.set(cid, { ...c,
         activeSnap: ghost.nextRequest,
 
-        snapTargetEpoch: relay.epoch, snapTargetGen: relay.schemaGen }),
+        snapTargetEpoch: relay.epoch }),
       ghost' = { ...ghost, nextRequest: ghost.nextRequest + 1 },
       noRelay,
     }
@@ -1911,11 +1878,11 @@ module weft {
       net' = { ...net, snaps: net.snaps.union(Set({
         sessionId: c.sessionId, requestId: ghost.nextRequest,
         from: cid,
-        targetEpoch: relay.epoch, targetGen: relay.schemaGen })) },
+        targetEpoch: relay.epoch })) },
       clients' = clients.set(cid, { ...c,
         activeSnap: ghost.nextRequest,
 
-        snapTargetEpoch: relay.epoch, snapTargetGen: relay.schemaGen }),
+        snapTargetEpoch: relay.epoch }),
       ghost' = { ...ghost, nextRequest: ghost.nextRequest + 1 },
       noRelay,
     }
@@ -1957,7 +1924,7 @@ module weft {
 
       r.to == cid, r.sessionId == c.sessionId,
       r.requestId == c.activeSnap,
-      r.epoch == c.snapTargetEpoch, r.schemaGen == c.snapTargetGen,
+      r.epoch == c.snapTargetEpoch,
       clients' = clients.set(cid, c2),
 
       ghost' = { ...ghost,
@@ -2195,7 +2162,7 @@ module weft {
     val t = if (d != 0) c.txns.get(d) else noTxn
     val rec = recoverOps(c, t.body.ops, wall)
     val body2 = mkBody(c, ghost.nextTxn, rec.ops,
-                       c.writerEpoch, c.schemaGen)
+                       c.writerEpoch)
     all {
       d != 0, c.active, c.writerId != 0, canAuthor(c), not(ctOpen(c)),
       txIsQuarantined(t.state),
@@ -2343,78 +2310,6 @@ module weft {
     noClients, noNet, noGhost,
   }
 
-  pure def noteSchema(g: Ghost, rl: RelayState, ver: int, hash: int,
-                      gen: int): Ghost =
-    { ...g,
-      schemaHistory: g.schemaHistory.union(
-        Set({ epoch: rl.epoch, version: ver, hash: hash })),
-      schemaGenHigh:
-        if (g.schemaGenHigh.epoch != rl.epoch) { epoch: rl.epoch, gen: gen }
-        else { epoch: rl.epoch, gen: max(g.schemaGenHigh.gen, gen) } }
-
-  action clientSchemaHandshakeP(cid: str, ver: int, hash: int): bool = {
-    val c = clients.get(cid)
-    val v = schemaHandshake(relay, ver, hash)
-    val newGen = if (v.bumpGen) relay.schemaGen + 1 else relay.schemaGen
-    val rl1 = if (v.adopt)
-                { ...relay, schemaVersion: ver, schemaHash: hash, schemaGen: newGen }
-              else relay
-
-    val rl2 = if (v.register)
-                { ...rl1, schemaRegistry:
-                    rl1.schemaRegistry.put(ver, { hash: hash, firstGen: newGen }) }
-              else rl1
-    all {
-      c.active,
-      ver > 0,
-      relay' = rl2,
-      clients' = clients.set(cid,
-        if (v.ok)
-
-          { ...c, schemaVersion: rl2.schemaVersion, schemaHash: rl2.schemaHash,
-                  schemaGen: rl2.schemaGen, lastSchemaErr: "" }
-        else
-
-          { ...c, schemaVersion: ver, schemaHash: hash, lastSchemaErr: v.err }),
-      ghost' = if (v.ok) noteSchema(ghost, rl2, rl2.schemaVersion, rl2.schemaHash,
-                                    rl2.schemaGen)
-               else ghost,
-      noNet,
-    }
-  }
-
-  action clientSchemaHandshake(cid: str): bool = {
-    nondet ver = oneOf(SCHEMA_VERSIONS)
-    nondet hash = oneOf(SCHEMA_HASHES)
-    clientSchemaHandshakeP(cid, ver, hash)
-  }
-
-  def schemaRollbackAdmissible(ver: int, hash: int): bool =
-    and { relay.schemaRegistry.keys().contains(ver),
-          relay.schemaRegistry.get(ver).hash == hash }
-
-  action relaySchemaRollbackP(ver: int, hash: int): bool = all {
-    schemaRollbackAdmissible(ver, hash),
-    or { ver != relay.schemaVersion, not(relay.schemaPinned) },
-    relay' = { ...relay, schemaVersion: ver, schemaHash: hash,
-               schemaGen: relay.schemaGen + 1,
-               schemaPinned: true, pinnedVersion: ver },
-    ghost' = noteSchema(ghost, relay, ver, hash, relay.schemaGen + 1),
-    noClients, noNet,
-  }
-
-  action relaySchemaRollback: bool = {
-    nondet ver = oneOf(relay.schemaRegistry.keys().union(Set(0)))
-    all { ver != 0,
-          relaySchemaRollbackP(ver, relay.schemaRegistry.get(ver).hash) }
-  }
-
-  action relaySchemaUnpin: bool = all {
-    relay.schemaPinned,
-    relay' = { ...relay, schemaPinned: false },
-    noClients, noNet, noGhost,
-  }
-
   action relayTakeBackup: bool = all {
     ghost' = { ...ghost, relayBackup: relay, hasRelayBackup: true },
     noRelay, noClients, noNet,
@@ -2428,13 +2323,7 @@ module weft {
 
     ghost' = { ...ghost, hasRelayBackup: false,
                relayHlcHigh: { epoch: relay.epoch + 1,
-                               hlc: relayTopHlc(ghost.relayBackup) },
-               schemaHistory: ghost.schemaHistory.union(
-                 ghost.relayBackup.schemaRegistry.keys().map(v =>
-                   { epoch: relay.epoch + 1, version: v,
-                     hash: ghost.relayBackup.schemaRegistry.get(v).hash })),
-               schemaGenHigh: { epoch: relay.epoch + 1,
-                                gen: ghost.relayBackup.schemaGen } },
+                               hlc: relayTopHlc(ghost.relayBackup) } },
     noClients, noNet,
   }
 
@@ -2501,7 +2390,7 @@ module weft {
     val h = emitHlc(c, wall)
     val op = OpSet({ row: row, field: f, value: v, hlc: h,
                      base: b })
-    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch, c.schemaGen)
+    val body = mkBody(c, ghost.nextTxn, List(op), c.writerEpoch)
     all {
       canAuthor(c), c.shadowRows.has(row),
       clients' = clients.set(cid, { ...c,
@@ -2544,11 +2433,6 @@ module weft {
       all { d != 0, t.latestEvaluatedAttemptNo >= 0,
             tsClientForgeBranch(cid, d, t.latestEvaluatedAttemptNo + 2) },
     }
-  }
-
-  action tsRelayClearSchema: bool = all {
-    relay' = { ...relay, schemaVersion: 0, schemaHash: 0 },
-    noClients, noNet, noGhost,
   }
 
   action tsClientRetryIgnoringPolicy(cid: str, d: int, v: str): bool = {
@@ -2607,7 +2491,6 @@ module weft {
     nondet cid = oneOf(CLIENTS)
     any {
       clientHandshake(cid),
-      clientSchemaHandshake(cid),
       clientSetPaused(cid),
       clientBeginCt(cid),
       clientRollbackCt(cid),
@@ -2661,8 +2544,6 @@ module weft {
     relayClockRecover,
     relayGcStep,
     relayNotify,
-    relaySchemaRollback,
-    relaySchemaUnpin,
     relayTakeBackup,
     relayRestoreBackup,
   }
@@ -2673,7 +2554,6 @@ module weft {
     nondet cid = oneOf(CLIENTS)
     any {
       clientHandshake(cid),
-      clientSchemaHandshake(cid),
       clientSetPaused(cid),
       clientTxnCreate(cid),
       clientTxnSet(cid),
@@ -2735,7 +2615,6 @@ module weft {
     nondet cid = oneOf(CLIENTS)
     any {
       clientHandshake(cid),
-      clientSchemaHandshake(cid),
       clientRetireWriter(cid),
       clientTxnCreate(cid),
       clientTxnSet(cid),
@@ -2747,7 +2626,6 @@ module weft {
       relayPreparePush,
       relayCommitPush,
       relayHandlePull,
-      relaySchemaRollback,
       relayRestoreBackup,
       relayTakeBackup,
     }
@@ -2757,7 +2635,6 @@ module weft {
     nondet cid = oneOf(CLIENTS)
     any {
       clientHandshake(cid),
-      clientSchemaHandshake(cid),
       clientRetireWriter(cid),
       clientTxnCreate(cid),
       clientTxnSet(cid),
@@ -2880,7 +2757,7 @@ module weft {
   action stepBenign: bool = {
     nondet cid = oneOf(CLIENTS)
     any {
-      clientHandshake(cid), clientSchemaHandshake(cid), clientSetPaused(cid),
+      clientHandshake(cid), clientSetPaused(cid),
       clientTxnCreate(cid), clientTxnSet(cid), clientTxnSetPending(cid),
       clientTxnDelete(cid), clientTxnRestore(cid), clientTxnMulti(cid),
       clientSendGated(cid), clientAdmitPushResp(cid),
@@ -3078,32 +2955,6 @@ module weft {
           and { ra.outcome == rb.outcome, ra.changed == rb.changed,
                 ra.failed == rb.failed }))))
 
-  val inv_schema_generation_fencing: bool = not(ghost.badExecGen)
-
-  val inv_schema_generation_monotone: bool =
-    or { ghost.schemaGenHigh.epoch != relay.epoch,
-         relay.schemaGen >= ghost.schemaGenHigh.gen }
-
-  val inv_schema_version_binds_one_hash: bool =
-    ghost.schemaHistory.forall(a =>
-      ghost.schemaHistory.forall(b =>
-        or { a.epoch != b.epoch, a.version != b.version, a.hash == b.hash }))
-
-  val inv_schema_registry_append_only: bool =
-    ghost.schemaHistory.forall(s =>
-      or { s.epoch != relay.epoch,
-           and { relay.schemaRegistry.keys().contains(s.version),
-                 relay.schemaRegistry.get(s.version).hash == s.hash } })
-
-  val inv_schema_selection_is_registered: bool =
-    or { relay.schemaVersion == 0,
-         and { relay.schemaRegistry.keys().contains(relay.schemaVersion),
-               relay.schemaRegistry.get(relay.schemaVersion).hash
-                 == relay.schemaHash } }
-
-  val inv_pinned_selection_stable: bool =
-    not(relay.schemaPinned) or relay.schemaVersion == relay.pinnedVersion
-
   val liveHlcs: Set[Hlc] =
     relay.fields.keys().map(k => relay.fields.get(k).hlc)
       .union(relay.rows.keys().map(k => relay.rows.get(k).registerHlc))
@@ -3221,12 +3072,6 @@ module weft {
       clients.get(cid).txns.keys().forall(d =>
         val t = clients.get(cid).txns.get(d)
         txIsHeld(t.state) or t.body.authoredEpoch != 0))
-
-  val inv_no_ungrounded_schema_stamp: bool =
-    CLIENTS.forall(cid =>
-      clients.get(cid).txns.keys().forall(d =>
-        val t = clients.get(cid).txns.get(d)
-        txIsHeld(t.state) or t.body.authoredSchemaGen != 0))
 
   val inv_fence_grant_needs_authority: bool = ghost.unusableFenceGrants == 0
 
@@ -3390,12 +3235,6 @@ module weft {
     inv_ambiguous_quarantined,
     inv_client_retry_limit,
     inv_relay_is_schema_blind,
-    inv_schema_generation_fencing,
-    inv_schema_generation_monotone,
-    inv_schema_version_binds_one_hash,
-    inv_schema_registry_append_only,
-    inv_schema_selection_is_registered,
-    inv_pinned_selection_stable,
     inv_converged,
     inv_hlc_order_total,
     inv_committed_intent_has_own_receipt,
@@ -3415,7 +3254,6 @@ module weft {
     inv_below_floor_needs_snapshot,
     inv_overlay_matches_authoritative,
     inv_no_ungrounded_epoch_stamp,
-    inv_no_ungrounded_schema_stamp,
     inv_fence_grant_needs_authority,
     allTheorems,
   }
@@ -3429,7 +3267,6 @@ module weft {
     not(ghost.thm.staleFenceExecuted),
     not(ghost.thm.retiredWriterExecuted),
     not(ghost.thm.staleEpochExecuted),
-    not(ghost.badExecGen),
     not(ghost.thm.seqSkipped),
     not(ghost.thm.slotIdentityBypassed),
     not(ghost.thm.stalePredExecuted),
@@ -3540,8 +3377,6 @@ module weft {
     inv_tombstone_age_provenance,
   }
 
-  val thm_8_30: bool = inv_schema_generation_fencing
-
   val thm_8_31: bool = and {
     not(ghost.thm.seqSpread),
     inv_server_seq_bound,
@@ -3571,9 +3406,9 @@ module weft {
 
   val thm_8_38: bool = inv_no_ungrounded_epoch_stamp
 
-  val thm_8_39: bool = inv_no_ungrounded_schema_stamp
-
   val thm_8_40: bool = inv_fence_grant_needs_authority
+
+  val thm_8_41: bool = inv_visible_converged
 
   val thm_notify_1: bool = and {
     not(ghost.thm.notifyOwedMissed),
@@ -3586,8 +3421,8 @@ module weft {
     thm_8_2, thm_8_3, thm_8_4, thm_8_5, thm_8_6, thm_8_7, thm_8_8, thm_8_9,
     thm_8_12, thm_8_13, thm_8_16, thm_8_17, thm_8_18, thm_8_19, thm_8_20,
     thm_8_21, thm_8_22, thm_8_23, thm_8_24, thm_8_25, thm_8_26, thm_8_27, thm_8_28,
-    thm_8_30, thm_8_31, thm_8_33, thm_8_34, thm_8_35, thm_8_36, thm_8_38,
-    thm_8_39, thm_8_40,
+    thm_8_31, thm_8_33, thm_8_34, thm_8_35, thm_8_36, thm_8_38,
+    thm_8_40, thm_8_41,
     thm_notify_1,
   }
 
@@ -3623,20 +3458,6 @@ module weft {
   val w_invalid_progression: bool  = anyErr("invalid_attempt_progression")
   val w_receipt_window_full: bool  = anyErr("receipt_window_full")
   val w_epoch_mismatch: bool       = anyErr("epoch_mismatch")
-  val w_schema_mismatch: bool      = anyErr("schema_mismatch")
-
-  val w_schema_hash_mismatch: bool =
-    CLIENTS.exists(cid => clients.get(cid).lastSchemaErr == "schema_hash_mismatch")
-  val w_schema_lower_version: bool =
-    CLIENTS.exists(cid => clients.get(cid).lastSchemaErr == "schema_mismatch")
-  val w_schema_upgrade_blocked: bool =
-    CLIENTS.exists(cid => clients.get(cid).lastSchemaErr == "schema_upgrade_blocked")
-  val w_schema_generation_advanced: bool = relay.schemaGen > 1
-  val w_schema_pinned: bool = relay.schemaPinned
-  val w_schema_rolled_back: bool =
-    ghost.schemaHistory.exists(s =>
-      and { s.epoch == relay.epoch, s.version > relay.schemaVersion })
-  val w_schema_registry_multi: bool = relay.schemaRegistry.keys().size() > 1
 
   val w_ante_8_13: bool =
     CLIENTS.exists(cid => clients.get(cid).txns.keys().exists(d =>
@@ -3677,7 +3498,6 @@ module weft {
     net.prepared.exists(e =>
       val wid = e.req.body.writerId
       or { e.auth.epoch != relay.epoch,
-           e.auth.schemaGen != relay.schemaGen,
            not(relay.writers.keys().contains(wid)) != not(e.auth.known),
            relay.writers.keys().contains(wid) and e.auth.known and
              or { relay.writers.get(wid).fence != e.auth.w.fence,
@@ -3747,7 +3567,6 @@ module weft {
     relay.rows.keys().exists(k =>
       val r = relay.rows.get(k)
       not(rowIsLive(r)) and r.tombAtMs > 0)
-  val w_ante_8_30: bool = relay.schemaGen > 1
   val w_ante_8_31: bool = relay.serverSeq > 0
   val w_ante_8_33: bool = w_converged_nonempty
   val w_ante_8_34: bool = ghost.hasClientBackup.size() > 0
@@ -3768,21 +3587,29 @@ module weft {
       val c = clients.get(cid)
       c.active and c.writerEpoch == 0)
 
-  val w_ante_8_39: bool =
-    CLIENTS.exists(cid =>
-      val c = clients.get(cid)
-      and { c.active, c.writerEpoch != 0, c.schemaGen == 0 })
-
   val w_ante_8_40: bool =
     CLIENTS.exists(a => CLIENTS.exists(b =>
       val ca = clients.get(a)
       val cb = clients.get(b)
       and { a != b, ca.active, cb.active,
             ca.writerId != 0, ca.writerId == cb.writerId,
-            not(schemaHandshake(relay, cb.schemaVersion, cb.schemaHash).ok),
             relay.writers.has(ca.writerId),
             ca.fence > 0,
             relay.writers.get(ca.writerId).fence == ca.fence }))
+
+  val w_ante_8_41: bool =
+    CLIENTS.exists(a => CLIENTS.exists(b =>
+      val ca = clients.get(a)
+      val cb = clients.get(b)
+      and {
+        a != b,
+        ca.active, ca.shadowEpoch == relay.epoch, ca.lastServerSeq == relay.serverSeq,
+        ca.floor == relay.tombFloor, openCount(ca) == 0,
+        cb.active, cb.shadowEpoch == relay.epoch, cb.lastServerSeq == relay.serverSeq,
+        cb.floor == relay.tombFloor, openCount(cb) == 0,
+        CLIENT_SCHEMAS.get(a) == CLIENT_SCHEMAS.get(b),
+        visible(ca, CLIENT_SCHEMAS.get(a)).keys().size() > 0,
+      }))
 
   val w_ante_notify_1: bool = relay.notifyPending
 
@@ -3830,7 +3657,6 @@ module weft {
       or {
         not(c.active),
         c.shadowEpoch != relay.epoch,
-        c.schemaGen != relay.schemaGen,
         c.lastServerSeq != relay.serverSeq,
         c.floor != relay.tombFloor,
         openCount(c) > 0,
@@ -3843,6 +3669,42 @@ module weft {
             .mapBy(k => relay.rows.get(k)),
         },
       })
+
+  // §7.11 hides a row on a stored null, and on absence unless the field declares a default.
+  pure def rowHiddenBySchema(c: ClientState, schema: ClientSchema, rw: RowRef): bool =
+    schema.fields.keys().exists(f =>
+      val k: FieldKey = { row: rw, field: f }
+      val hasEntry = c.shadowFields.keys().contains(k)
+      and {
+        not(schema.fields.get(f).nullable),
+        if (hasEntry) c.shadowFields.get(k).value == "NULL"
+        else not(schema.fields.get(f).hasDefault),
+      })
+
+  // §7.11 The visible projection of a client's shadow under its declared schema.
+  pure def visible(c: ClientState, schema: ClientSchema): FieldKey -> str =
+    val visibleRows = c.shadowRows.keys().filter(k =>
+      rowIsLive(c.shadowRows.get(k)) and not(rowHiddenBySchema(c, schema, k)))
+    c.shadowFields.keys()
+      .filter(k => visibleRows.contains(k.row) and schema.fields.keys().contains(k.field))
+      .mapBy(k => c.shadowFields.get(k).value)
+
+  // §8.41 Quiescent clients with the same schema have identical visible rows.
+  val inv_visible_converged: bool =
+    CLIENTS.forall(a => CLIENTS.forall(b =>
+      val ca = clients.get(a)
+      val cb = clients.get(b)
+      or {
+        a == b,
+        not(ca.active), ca.shadowEpoch != relay.epoch,
+        ca.lastServerSeq != relay.serverSeq, ca.floor != relay.tombFloor,
+        openCount(ca) > 0,
+        not(cb.active), cb.shadowEpoch != relay.epoch,
+        cb.lastServerSeq != relay.serverSeq, cb.floor != relay.tombFloor,
+        openCount(cb) > 0,
+        CLIENT_SCHEMAS.get(a) != CLIENT_SCHEMAS.get(b),
+        visible(ca, CLIENT_SCHEMAS.get(a)) == visible(cb, CLIENT_SCHEMAS.get(b)),
+      }))
 }
 
 module weftSmall {
@@ -3854,14 +3716,26 @@ module weftSmall {
     CLIENTS = Set("c1", "c2", "c3"),
     INIT_WRITERS = Map("c1" -> 1, "c2" -> 2, "c3" -> 0),
     FIRST_FREE_WRITER = 3,
+    CLIENT_SCHEMAS = Map(
+      "c1" -> { fields: Map(
+        "title" -> { nullable: false, hasDefault: false },
+        "tag" -> { nullable: true, hasDefault: false },
+      ) },
+      "c2" -> { fields: Map(
+        "title" -> { nullable: false, hasDefault: true },
+        "notes" -> { nullable: true, hasDefault: false },
+      ) },
+      "c3" -> { fields: Map(
+        "title" -> { nullable: false, hasDefault: false },
+        "tag" -> { nullable: true, hasDefault: false },
+      ) },
+    ),
     TABLES = Set("t"),
     LWW_FIELDS = Set("title", "tag", "label"),
     EXACT_FIELDS = Set("notes"),
     VALUES = Set("a", "b", "NULL", "EMPTY"),
     WALLS = Set(1000, 1004, 1020),
 
-    SCHEMA_VERSIONS = Set(1, 2),
-    SCHEMA_HASHES = Set(1, 2),
     MAX_PENDING = 3,
     CLIENT_RETRY_LIMIT = 2
   ).*
@@ -3877,6 +3751,10 @@ module weftTiny {
     CLIENTS = Set("c1", "c2"),
     INIT_WRITERS = Map("c1" -> 1, "c2" -> 0),
     FIRST_FREE_WRITER = 2,
+    CLIENT_SCHEMAS = Map(
+      "c1" -> { fields: Map("title" -> { nullable: false, hasDefault: false }) },
+      "c2" -> { fields: Map("title" -> { nullable: false, hasDefault: false }) },
+    ),
 
     TABLES = Set("t"),
 
@@ -3886,9 +3764,6 @@ module weftTiny {
     VALUES = Set("a", "NULL", "EMPTY"),
 
     WALLS = Set(1000, 1004),
-
-    SCHEMA_VERSIONS = Set(1),
-    SCHEMA_HASHES = Set(1),
 
     MAX_PENDING = 1,
     CLIENT_RETRY_LIMIT = 1

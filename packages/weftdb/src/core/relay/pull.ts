@@ -13,7 +13,6 @@ export function relayPull(state: RelayState, scope: ScopeState, req: PullRequest
     kind: "pull",
     disposition,
     epoch: scope.epoch,
-    schemaGeneration: scope.schemaGeneration,
     fromSeq: req.fromSeq,
     throughSeq,
     tombstoneFloorSeq,
@@ -22,9 +21,6 @@ export function relayPull(state: RelayState, scope: ScopeState, req: PullRequest
   });
 
   if (req.epoch !== scope.epoch) return refuse("epoch_mismatch");
-  if (req.schemaGeneration !== scope.schemaGeneration) {
-    return refuse("schema_generation_changed");
-  }
   if (req.fromSeq > throughSeq) return refuse("cursor_ahead");
   // §5.7: from_seq >= tombstone_floor_seq, else the client missed a hard
   // purge and must take a snapshot.
@@ -40,7 +36,6 @@ export function relayPull(state: RelayState, scope: ScopeState, req: PullRequest
     kind: "pull",
     disposition: null,
     epoch: scope.epoch,
-    schemaGeneration: scope.schemaGeneration,
     fromSeq: req.fromSeq,
     throughSeq,
     tombstoneFloorSeq,

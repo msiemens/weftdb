@@ -230,11 +230,6 @@ function Header({
             {status.awaitingVisibilityCount} confirming
           </span>
         ) : null}
-        {status.schemaRefusal !== null ? (
-          <span className="badge bad" title={`The relay refused this build's schema: ${status.schemaRefusal}`}>
-            schema refused
-          </span>
-        ) : null}
       </div>
     </header>
   );

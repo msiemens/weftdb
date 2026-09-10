@@ -61,16 +61,9 @@ import {
  *   §6.3 blocked clock         authoring: no valid stamp strictly above the
  *                              accepted floor exists. Local mutation is not
  *                              refused; it is accepted and held instead (§2.12).
- *   §7.5 schema refused        authoring: the relay's selection has moved past
- *                              the generation this build holds, so §7.6 refuses
- *                              every attempt naming it and §2.3 blocks the
- *                              slots behind it. Held instead (§2.12).
  *
- * The §6.2 / §3.17 conditions are derived (`migrationWarranted`; §6.2
- * repair is one atomic step inside `reconcileRetryables`) rather than stored
- * as a flag that could disagree with the condition. `blockedClock` and
- * `schemaRefusal` outlive the step that established them, and are durable for
- * that reason (§6.3, §2.12).
+ * The §6.2 and §3.17 conditions are derived. `blockedClock` outlives the step
+ * that established it and is durable for that reason (§6.3).
  *
  * Defined in `./sync` beside `migrationWarranted` (a disjunct) because
  * `handshakeNeedsFence` needs it too; importing the other way would cycle

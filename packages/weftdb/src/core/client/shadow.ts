@@ -240,7 +240,6 @@ export function applySnapshotShadow(durable: ClientDurableState, response: Snaps
     overlay: reconcileOverlay(durable.overlay, fields, rows, openLocalKeys(durable)),
     lastRelaySeq: response.throughSeq,
     tombstoneFloorSeq: response.tombstoneFloorSeq,
-    schemaGeneration: response.schemaGeneration,
     observedHlcFloor: floorHlc,
     // §5.7: a snapshot is the resync. An incremental pull cannot recover a missed hard purge.
     resyncRequired: false,

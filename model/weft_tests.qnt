@@ -11,13 +11,25 @@ module weftTests {
     CLIENTS = Set("c1", "c2", "c3"),
     INIT_WRITERS = Map("c1" -> 1, "c2" -> 2, "c3" -> 0),
     FIRST_FREE_WRITER = 3,
+    CLIENT_SCHEMAS = Map(
+      "c1" -> { fields: Map(
+        "title" -> { nullable: false, hasDefault: false },
+        "tag" -> { nullable: true, hasDefault: false },
+      ) },
+      "c2" -> { fields: Map(
+        "title" -> { nullable: false, hasDefault: true },
+        "notes" -> { nullable: true, hasDefault: false },
+      ) },
+      "c3" -> { fields: Map(
+        "title" -> { nullable: false, hasDefault: false },
+        "tag" -> { nullable: true, hasDefault: false },
+      ) },
+    ),
     TABLES = Set("t"),
     LWW_FIELDS = Set("title", "tag", "label"),
     EXACT_FIELDS = Set("notes"),
     VALUES = Set("a", "b", "NULL", "EMPTY"),
     WALLS = Set(1000, 1004, 1020),
-    SCHEMA_VERSIONS = Set(1, 2),
-    SCHEMA_HASHES = Set(1, 2),
     MAX_PENDING = 3,
     CLIENT_RETRY_LIMIT = 2
   ).* from "./weft"
@@ -1416,178 +1428,6 @@ module weftTests {
         not(thm_8_2),
       })
 
-  run schemaHandshakeTableTest =
-    init
-      .expect(and { relay.schemaVersion == 1, relay.schemaHash == 1,
-                    relay.schemaGen == 1 })
-
-      .then(clientSchemaHandshakeP("c1", 1, 1))
-      .expect(and {
-        cl("c1").lastSchemaErr == "",
-        relay.schemaVersion == 1, relay.schemaHash == 1, relay.schemaGen == 1,
-      })
-
-      .then(clientSchemaHandshakeP("c1", 1, 2))
-      .expect(and {
-        cl("c1").lastSchemaErr == "schema_hash_mismatch",
-        relay.schemaVersion == 1, relay.schemaHash == 1, relay.schemaGen == 1,
-        inv_schema_version_binds_one_hash,
-      })
-
-      .then(clientSchemaHandshakeP("c2", 2, 2))
-      .expect(and {
-        cl("c2").lastSchemaErr == "",
-        relay.schemaVersion == 2, relay.schemaHash == 2,
-        relay.schemaGen == 2,
-        cl("c2").schemaGen == 2,
-        inv_schema_generation_monotone,
-      })
-
-      .then(clientSchemaHandshakeP("c1", 1, 1))
-      .expect(and {
-        cl("c1").lastSchemaErr == "schema_mismatch",
-        relay.schemaVersion == 2, relay.schemaHash == 2, relay.schemaGen == 2,
-      })
-
-  run schemaAdoptedOnFreshScopeTest =
-    init
-      .then(tsRelayClearSchema)
-      .expect(relay.schemaVersion == 0)
-      .then(clientSchemaHandshakeP("c1", 2, 2))
-      .expect(and {
-        relay.schemaVersion == 2, relay.schemaHash == 2,
-        relay.schemaGen == 1,
-        cl("c1").lastSchemaErr == "",
-      })
-
-  run schemaGenerationFencesInFlightTest =
-    init
-      .then(clientHandshake("c1"))
-      .then(clientTxnCreateP("c1", "t", "title", "a", 1000))
-      .then(clientSend("c1"))
-      .expect(cl("c1").txns.get(1).body.authoredSchemaGen == 1)
-
-      .then(clientSchemaHandshakeP("c2", 2, 2))
-      .expect(relay.schemaGen == 2)
-      .then(relayHandlePushReq(1))
-      .expect(and {
-
-        pushRespHasErr(1, "schema_mismatch"),
-        relay.serverSeq == 0,
-        relay.receipts.keys().size() == 0,
-        wr(1).processedSeq == 0,
-        inv_schema_generation_fencing,
-      })
-
-  run schemaOldGenerationReceiptStillRetrievableTest =
-    init
-      .then(clientHandshake("c1"))
-      .then(clientTxnCreateP("c1", "t", "title", "a", 1000))
-      .then(clientSend("c1"))
-      .then(relayHandlePushReq(1))
-      .expect(and { receiptAt(1, 1, 0).terminal, relay.serverSeq == 1 })
-      .then(clientSchemaHandshakeP("c2", 2, 2))
-      .expect(relay.schemaGen == 2)
-
-      .then(relayHandlePushReq(1))
-      .expect(and {
-        net.pushResps.exists(m =>
-          and { m.requestId == 1, m.ok, m.receipt.terminal,
-                outcomeCommitted(m.receipt.outcome) }),
-        relay.serverSeq == 1,
-        relay.receipts.keys().size() == 1,
-        inv_schema_generation_fencing,
-      })
-
-  run schemaRollbackTest =
-    init
-      .then(clientSchemaHandshakeP("c1", 2, 2))
-      .expect(and { relay.schemaVersion == 2, relay.schemaGen == 2 })
-      .then(relaySchemaRollbackP(1, 1))
-      .expect(and {
-        relay.schemaVersion == 1, relay.schemaHash == 1,
-        relay.schemaGen == 3,
-        inv_schema_generation_monotone,
-        inv_schema_version_binds_one_hash,
-      })
-
-  run schemaVersionBindingSurvivesRollbackTest =
-    init
-      .then(clientSchemaHandshakeP("c1", 2, 2))
-      .expect(and { relay.schemaVersion == 2, relay.schemaHash == 2,
-                    relay.schemaRegistry.get(2).hash == 2 })
-      .then(relaySchemaRollbackP(1, 1))
-      .expect(and { relay.schemaVersion == 1,
-                    relay.schemaRegistry.get(2).hash == 2 })
-
-      .then(clientSchemaHandshakeP("c2", 2, 1))
-      .expect(and {
-        cl("c2").lastSchemaErr == "schema_hash_mismatch",
-        relay.schemaVersion == 1,
-        relay.schemaRegistry.get(2).hash == 2,
-        inv_schema_version_binds_one_hash,
-        inv_schema_registry_append_only,
-      })
-
-  run schemaPinBlocksUpgradeTest =
-    init
-      .then(clientSchemaHandshakeP("c1", 2, 2))
-      .then(relaySchemaRollbackP(1, 1))
-      .expect(and { relay.schemaPinned, relay.pinnedVersion == 1,
-                    relay.schemaGen == 3 })
-
-      .then(clientSchemaHandshakeP("c2", 2, 2))
-      .expect(and {
-        cl("c2").lastSchemaErr == "schema_upgrade_blocked",
-        relay.schemaVersion == 1,
-        relay.schemaGen == 3,
-        inv_pinned_selection_stable,
-      })
-
-      .then(clientSchemaHandshakeP("c1", 1, 1))
-      .expect(and { cl("c1").lastSchemaErr == "", relay.schemaVersion == 1 })
-
-  run schemaUnpinRestoresAdvancementTest =
-    init
-      .then(clientSchemaHandshakeP("c1", 2, 2))
-      .then(relaySchemaRollbackP(1, 1))
-      .then(clientSchemaHandshakeP("c2", 2, 2))
-      .expect(cl("c2").lastSchemaErr == "schema_upgrade_blocked")
-      .then(relaySchemaUnpin)
-      .expect(not(relay.schemaPinned))
-      .then(clientSchemaHandshakeP("c2", 2, 2))
-      .expect(and {
-        cl("c2").lastSchemaErr == "",
-        relay.schemaVersion == 2, relay.schemaHash == 2,
-        relay.schemaGen == 4,
-        inv_schema_version_binds_one_hash,
-      })
-
-      .then(clientSchemaHandshakeP("c1", 2, 1))
-      .expect(and { cl("c1").lastSchemaErr == "schema_hash_mismatch",
-                    relay.schemaHash == 2 })
-
-  run schemaRollbackRejectsWrongHashTest =
-    init
-      .then(clientSchemaHandshakeP("c1", 2, 2))
-      .expect(and {
-        relay.schemaRegistry.get(1).hash == 1,
-
-        not(schemaRollbackAdmissible(1, 2)),
-
-        schemaRollbackAdmissible(1, 1),
-
-        not(schemaRollbackAdmissible(3, 1)),
-      })
-
-      .then(relaySchemaRollbackP(1, 1))
-      .expect(and {
-        relay.schemaVersion == 1, relay.schemaHash == 1,
-        relay.schemaRegistry.get(2).hash == 2,
-        inv_schema_version_binds_one_hash,
-        inv_schema_registry_append_only,
-      })
-
   run relayIsBlindToMergeDeclarationTest =
     init
       .then(clientHandshake("c1"))
@@ -1607,6 +1447,26 @@ module weftTests {
         outcomeCommitted(receiptAt(1, 2, 0).outcome),
         relayField(fk(R1, "notes")).value == "b",
         inv_relay_is_schema_blind,
+      })
+
+  run visibleProjectionConvergesForSameSchemaClientsTest =
+    init
+      .then(clientHandshake("c1"))
+      .then(clientTxnCreateP("c1", "t", "title", "a", 1000))
+      .then(clientSend("c1"))
+      .then(relayHandlePushReq(1))
+      .then(clientAdmitPushRespReq("c1", 1))
+      .then(clientPull("c1"))
+      .then(relayHandlePullReq(2))
+      .then(clientApplyPullReq("c1", 2))
+      .then(clientClone("c1", "c3"))
+      .expect(and {
+        CLIENT_SCHEMAS.get("c1") == CLIENT_SCHEMAS.get("c3"),
+        cl("c1").shadowFields.keys().contains(fk(R1, "title")),
+        cl("c3").shadowFields.keys().contains(fk(R1, "title")),
+        cl("c1").shadowFields == cl("c3").shadowFields,
+        thm_8_41,
+        w_ante_8_41,
       })
 
   run receiptGcTest =
@@ -1779,142 +1639,27 @@ module weftTests {
         thm_8_38,
       })
 
-  run genesisSchemaGenerationAuthoringHeldTest =
+  run fenceGrantWithoutEntitlementTripsInvariantTest =
     init
-      .then(clientNewWriter("c3"))
-      .expect(and {
-        cl("c3").active, cl("c3").writerId != 0,
-        cl("c3").schemaGen == 0,
-      })
-
-      .then(clientSchemaHandshakeP("c3", 1, 2))
-      .expect(and {
-        cl("c3").lastSchemaErr == "schema_hash_mismatch",
-        cl("c3").schemaGen == 0,
-      })
-
-      .then(clientHandshake("c3"))
-      .expect(and {
-        cl("c3").fence == 0,
-        cl("c3").writerEpoch == relay.epoch,
-        cl("c3").schemaGen == 0,
-        w_ante_8_39,
-        thm_8_38,
-        thm_8_40,
-        not(canAuthor(cl("c3"))),
-      })
-
-      .then(clientSchemaHandshakeP("c3", 1, 1))
-      .expect(and {
-        cl("c3").lastSchemaErr == "",
-        cl("c3").schemaGen == relay.schemaGen,
-        not(w_ante_8_39),
-        canAuthor(cl("c3")),
-      })
-
-      .then(clientRestart("c3"))
-      .then(clientHandshake("c3"))
-      .expect(cl("c3").fence == relay.writers.get(cl("c3").writerId).fence)
-      .then(clientTxnCreateP("c3", "t", "title", "a", 1000))
-      .expect(and {
-        cl("c3").txns.get(1).body.authoredSchemaGen == relay.schemaGen,
-        inv_no_ungrounded_schema_stamp,
-      })
-      .then(clientSend("c3"))
-      .then(relayHandlePushReq(1))
-      .expect(and {
-        receiptAt(3, 1, 0).terminal,
-        outcomeCommitted(receiptAt(3, 1, 0).outcome),
-        inv_no_ungrounded_schema_stamp,
-      })
-      .then(clientAdmitPushRespReq("c3", 1))
-      .then(clientPull("c3"))
-      .then(relayHandlePullReq(2))
-      .then(clientApplyPullReq("c3", 2))
-      .expect(and {
-        cl("c3").txns.get(1).state == TxFinalized,
-        cl("c3").shadowFields.get(fk(rowOf(3, 1), "title")).value == "a",
-        inv_no_ungrounded_schema_stamp,
-        thm_8_39,
-      })
-
-  run schemaRefusedHandshakeCannotStompPeerTest =
-    init
-
-      .then(clientHandshake("c1"))
-      .expect(cl("c1").fence == relay.writers.get(1).fence)
-      .then(clientTxnCreateP("c1", "t", "title", "a", 1000))
-      .then(clientSend("c1"))
-      .then(relayHandlePushReq(1))
-      .then(clientAdmitPushRespReq("c1", 1))
-      .expect(outcomeCommitted(receiptAt(1, 1, 0).outcome))
-
-      .then(clientClone("c1", "c3"))
-      .expect(and {
-        cl("c3").active,
-        cl("c3").writerId == cl("c1").writerId,
-      })
-
-      .then(clientSchemaHandshakeP("c1", 2, 2))
-      .expect(and {
-        relay.schemaVersion == 2, relay.schemaGen == 2,
-        cl("c1").schemaGen == relay.schemaGen,
-
-        not(schemaHandshake(relay, cl("c3").schemaVersion, cl("c3").schemaHash).ok),
-      })
-
-      .then(clientTxnCreateP("c3", "t", "label", "b", 1004))
-
-      .then(clientRestart("c1"))
       .then(clientHandshake("c1"))
       .expect(and {
-        cl("c1").fence == relay.writers.get(1).fence,
-        w_ante_8_40,
+        cl("c1").sessionId != 0,
+        entitledToFence(cl("c1"), relay),
       })
 
-      .then(clientHandshake("c3"))
+      .then(clientSetFullyPausedP("c1", true))
+      .then(clientFencedStatusScan("c1"))
       .expect(and {
-        cl("c1").fence == relay.writers.get(1).fence,
-        cl("c3").fence == 0,
-        cl("c3").sessionId != 0,
-        cl("c3").writerEpoch == relay.epoch,
-        thm_8_40,
-      })
-
-      .then(clientRestart("c3"))
-      .then(clientHandshake("c3"))
-      .then(clientRestart("c3"))
-      .then(clientHandshake("c3"))
-      .expect(and {
-        cl("c1").fence == relay.writers.get(1).fence,
-        ghost.unusableFenceGrants == 0,
-        thm_8_40,
-      })
-
-      .then(clientTxnCreateP("c1", "t", "tag", "a", 1000))
-      .then(clientSend("c1"))
-      .then(relayHandlePushReq(2))
-      .expect(and {
-        receiptAt(1, 2, 0).terminal,
-        outcomeCommitted(receiptAt(1, 2, 0).outcome),
-        thm_8_40,
-      })
-
-      .then(clientSetPausedP("c3", true))
-      .expect(entitledToFence(cl("c3"), relay))
-      .then(clientFencedStatusScan("c3"))
-      .expect(and {
-        cl("c3").fence == relay.writers.get(1).fence,
-
-        cl("c3").txns.get(2).classification == "PROVEN_FOREIGN",
-        thm_8_40,
-      })
-
-      .then(clientRetireWriter("c3"))
-      .expect(and {
-        relay.writers.get(1).retired,
-        thm_8_40,
+        cl("c1").sessionId == 0,
+        not(entitledToFence(cl("c1"), relay)),
         inv_fence_grant_needs_authority,
+      })
+
+      .then(clientHandshakeP("c1", true))
+      .expect(and {
+        ghost.unusableFenceGrants == 1,
+        not(inv_fence_grant_needs_authority),
+        not(thm_8_40),
       })
 
   run clientTxnSeveralMutatorsOneSlotTest =

@@ -64,7 +64,6 @@ describe("ordinary client epoch negotiation", () => {
     const grounded = await inspect(db);
     expect(grounded.identity.writerEpoch).not.toBeNull();
     expect(grounded.identity.writerFence).not.toBeNull();
-    expect(grounded.identity.schemaGeneration).not.toBeNull();
     expect(grounded.session.authoringPaused).toBe(false);
 
     const created = await db.create("items", { title: "never even sent", note: "", done: false });
@@ -151,7 +150,6 @@ describe("ordinary client epoch negotiation", () => {
     const grounded = await inspect(db);
     expect(grounded.identity.writerEpoch).not.toBeNull();
     expect(grounded.identity.writerFence).not.toBeNull();
-    expect(grounded.identity.schemaGeneration).not.toBeNull();
 
     const created = await db.create("items", { title: "syncs fine once seeded", note: "", done: false });
     expect(created.held).toBe(false);

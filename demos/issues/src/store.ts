@@ -46,8 +46,10 @@ import {
   createProjects,
   deleteIssues,
   deleteProjects,
+  isKnownIssuesStatus,
   updateIssues,
   updateProjects,
+  type IssuesStatusValue,
 } from "./generated/mutators.ts";
 
 export type { CommentsRow, IssuesRow, ProjectsRow };
@@ -65,11 +67,13 @@ export {
  * `status` is an `S.enum`, so the row type is the union and this list has to
  * agree with it.
  */
-export type Status = IssuesRow["status"];
+export type Status = IssuesStatusValue;
 export const STATUSES: readonly [Status, ...Status[]] = ["open", "started", "closed"];
 
-export function nextStatus(status: Status): Status {
-  const index = STATUSES.indexOf(status);
+/** `status` is a row's read value. Unknown statuses cycle from the first. */
+export function nextStatus(status: IssuesRow["status"]): Status {
+  const known = isKnownIssuesStatus(status) ? status : STATUSES[0];
+  const index = STATUSES.indexOf(known);
   return STATUSES[(index + 1) % STATUSES.length] ?? STATUSES[0];
 }
 

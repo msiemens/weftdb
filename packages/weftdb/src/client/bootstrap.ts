@@ -2,10 +2,8 @@
  * Durable state for an empty store. A connector calls this once so
  * `AtomicStore.load()` has a row to return.
  *
- * No protocol decision is taken here. The epoch is a placeholder until the
- * §7.5 handshake installs the relay's epoch, schema generation, and writer
- * fence. `schemaVersion` and `schemaHash` are this build's wire identity from
- * the descriptor, not placeholders.
+ * No protocol decision is taken here. The epoch is a placeholder, replaced
+ * when a fenced handshake installs the relay's epoch and writer fence.
  */
 
 import type { ClientDurableState } from "../core/client/index.ts";
@@ -22,9 +20,8 @@ import type {
   TombstoneSeq,
   WriterId,
 } from "../core/protocol/index.ts";
-import type { SchemaDescriptor } from "./schema.ts";
 
-/** Replaced by the relay epoch during the §7.5 handshake. */
+/** A placeholder for the relay epoch, set during the fenced handshake. */
 export const UNNEGOTIATED_EPOCH = "epoch:unnegotiated" as Epoch;
 
 export interface BootstrapIdentity {
@@ -43,7 +40,7 @@ export interface BootstrapIdentity {
   readonly clientId?: ClientId;
 }
 
-export function initialDurableState(schema: SchemaDescriptor, identity: BootstrapIdentity): ClientDurableState {
+export function initialDurableState(identity: BootstrapIdentity): ClientDurableState {
   const mint = () => globalThis.crypto.randomUUID();
   assertNoKeySeparator(identity.scopeId, "identity.scopeId");
   if (identity.writerId !== undefined) assertNoKeySeparator(identity.writerId, "identity.writerId");
@@ -71,13 +68,6 @@ export function initialDurableState(schema: SchemaDescriptor, identity: Bootstra
     tombstoneFloorSeq: 0 as TombstoneSeq,
     shadow: { epoch: UNNEGOTIATED_EPOCH, fields: {}, rows: {} },
     overlay: { fields: {}, rows: {} },
-
-    // §7.5 grants a schema generation only after accepting this build's schema
-    // identity. Authoring stays held until then (§2.12).
-    schemaGeneration: null,
-    schemaRefusal: null,
-    schemaVersion: schema.schemaVersion,
-    schemaHash: schema.schemaHash,
 
     observedHlcFloor: null,
     lastEmittedHlc: null,

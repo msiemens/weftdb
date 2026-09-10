@@ -2,18 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { digestCanonicalBytes } from "../../shared/codec/digest.ts";
 import { parseRowUid } from "../../shared/codec/row-uid.ts";
-import type {
-  Epoch,
-  RelaySeq,
-  RowUid,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
-  ScopeId,
-  TableName,
-  TombstoneSeq,
-  WriterId,
-} from "../protocol/index.ts";
+import type { Epoch, RelaySeq, RowUid, ScopeId, TableName, TombstoneSeq, WriterId } from "../protocol/index.ts";
 import type { RowRecord } from "../protocol/index.ts";
 import { createRelayProtocol } from "./driver.ts";
 import { rowKey } from "./keys.ts";
@@ -39,12 +28,6 @@ function scopeAt(safeRelayTimeMs: number): ScopeState {
     epoch: "epoch:test" as Epoch,
     relaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: 0 as SchemaVersion,
-    schemaHash: "" as SchemaHash,
-    schemaGeneration: 0 as SchemaGeneration,
-    schemaRegistry: {},
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs,
     gcClockStatus: "ok",
     fields: {},

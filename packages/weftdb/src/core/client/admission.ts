@@ -26,7 +26,6 @@ import {
   restartStatusScan,
 } from "./sync.ts";
 import { inboxRecoverableSet, openEpochWriter } from "./migration.ts";
-import { retryStaleSchemaGeneration } from "./retry.ts";
 import { bumpRevision, currentAttempt, noTransition } from "./records.ts";
 import {
   applyPullShadow,
@@ -72,22 +71,14 @@ function admittedPull(state: ClientState, carrier: ActiveCarrier, response: Pull
     carrier.kind === "pull" &&
     // §5.8 pull-carrier admission
     response.epoch === state.durable.shadowEpoch &&
-    response.schemaGeneration === state.durable.schemaGeneration &&
     response.fromSeq === state.durable.lastRelaySeq &&
     carrier.fromSeq === state.durable.lastRelaySeq
   );
 }
 
 function admittedSnapshot(carrier: ActiveCarrier, response: SnapshotResponse): boolean {
-  // §5.13: session, request, and epoch/generation must match the target this
-  // request was issued against. The first two alone would admit a response
-  // built under a different epoch or generation; `applySnapshotShadow` adopts
-  // both unconditionally.
-  return (
-    carrier.kind === "snapshot" &&
-    response.epoch === carrier.targetEpoch &&
-    response.schemaGeneration === carrier.targetSchemaGeneration
-  );
+  // §5.13 Session and request match the target epoch.
+  return carrier.kind === "snapshot" && response.epoch === carrier.targetEpoch;
 }
 
 /**
@@ -153,7 +144,7 @@ export function receiveEnvelope(state: ClientState, envelope: RelayEnvelope, ctx
     body.kind === "attempt_identity_conflict" ||
     body.kind === "push_protocol_error"
   ) {
-    return admitPushResponse(state, carrier, body, ctx);
+    return admitPushResponse(state, carrier, body);
   }
 
   if (body.kind === "txn_status") return admitTxnStatus(state, carrier, body);
@@ -182,15 +173,11 @@ function admitPull(
     //                                 replacement is comparable, so reinstall
     //                                 the set wholesale. §3.5 invalidates
     //                                 the session the pull was issued under.
-    //   schema_generation_changed     §7.6. The client may not proceed on a
-    //                                 generation it has not negotiated.
-    //                                 §7.5 handshake is the only place a
-    //                                 generation is established.
     const needsSnapshot =
       body.disposition === "cursor_below_tombstone_floor" ||
       body.disposition === "cursor_ahead" ||
       body.disposition === "epoch_mismatch";
-    const needsHandshake = body.disposition === "epoch_mismatch" || body.disposition === "schema_generation_changed";
+    const needsHandshake = body.disposition === "epoch_mismatch";
     const durable: ClientDurableState = {
       ...state.durable,
       revision: bumpRevision(state.durable.revision),
@@ -224,12 +211,7 @@ function admitSnapshot(
   ctx: AuthoringContext,
 ): ClientTransition {
   if (!admittedSnapshot(carrier, body)) {
-    // §5.13. The response is for the outstanding request but was built
-    // against a different epoch or schema generation than it targeted, so it
-    // may not be applied, because `applySnapshotShadow` adopts both
-    // unconditionally. Retrying the same target would loop forever, because
-    // the target comes from the last handshake, and only a new handshake can
-    // move it (§3.5, §7.5).
+    // §5.13 Snapshot target epoch mismatch.
     return noTransition(restartSession(state));
   }
   const applied = applySnapshotShadow(state.durable, body);
@@ -343,23 +325,12 @@ function admitPushResponse(
   state: ClientState,
   carrier: ActiveCarrier,
   body: Extract<SessionRelayBody, { kind: `push_${string}` } | { kind: "attempt_identity_conflict" }>,
-  ctx: AuthoringContext,
 ): ClientTransition {
   const closed = closeCarrier(state, "push");
   const untouched: ClientTransition = noTransition(closed);
 
-  // §3.10: which errors do not consume the slot. `missing_predecessor`, a
-  // stale fence, schema or epoch mismatch, `attempt_identity_conflict`,
-  // `slot_identity_conflict`, `invalid_attempt_progression`,
-  // `receipt_window_full` and the other writer-divergence errors are not
-  // outcomes: they create no receipt, do not advance `processed_txn_seq`,
-  // do not mutate synchronized state, and do not change the open-slot
-  // binding. The carrier closes and the slot is left as it was.
-  //
-  // `stale_writer_fence` is the exception. §2.2: a newer fence revokes this
-  // connection's authority, so re-sending under the fence it still holds
-  // can never succeed. Drop the fence and the session so the next handshake
-  // re-acquires under §3.6. `admitRetireWriter` uses the same answer.
+  // §3.10 errors consume no slot. `stale_writer_fence` also drops the fence and
+  // the session so the next handshake re-acquires under §3.6.
   if (body.kind === "push_protocol_error" && body.disposition === "stale_writer_fence") {
     return {
       state: restartSession({
@@ -373,23 +344,6 @@ function admitPushResponse(
       effects: [],
       durableChanged: true,
     };
-  }
-  // §7.6 / §7.5 / §7.7: the carrier names the slot this response is about,
-  // since `push_protocol_error` itself carries no writer/slot identity.
-  // `retryStaleSchemaGeneration` re-stamps it once a later handshake has
-  // granted a newer generation than the one this attempt was authored with.
-  if (body.kind === "push_protocol_error" && body.disposition === "schema_generation_changed") {
-    const generation = closed.durable.schemaGeneration;
-    const config = ctx.authoring;
-    if (generation === null || config === undefined || carrier.kind !== "push") return untouched;
-    const found = findSlotRecord(closed.durable, carrier.writerId, carrier.deviceTxnSeq);
-    if (found === null) return untouched;
-    const [id, txn] = found;
-    const attempt = currentAttempt(txn);
-    if (attempt === null || attempt.attemptNo !== carrier.attemptNo || !slotAcceptsOutcome(txn)) return untouched;
-    const repaired = retryStaleSchemaGeneration(closed.durable, id, txn, generation, config);
-    if (repaired === null) return untouched;
-    return notifying({ durable: repaired, ephemeral: closed.ephemeral });
   }
   // §3.7 / §3.10. `writer_retired` applies to the whole writer, so every
   // attempt on this slot answers to the same fault and admission needs no
@@ -714,9 +668,6 @@ function divergeSlot(state: ClientState, id: string, txn: PendingTransaction, re
  * Dispositions the client cannot proceed from become the state that forces
  * the next step, rather than being acted on here:
  *
- *   schema_mismatch        §7.6 does not adopt the generation, so pushes and
- *                          pulls keep failing the generation check until
- *                          the build's schema is resolved.
  *   epoch_changed          §5.16 treats nothing from the abandoned epoch as
  *                          comparable, so only a snapshot can install the
  *                          replacement authoritative set.
@@ -728,7 +679,6 @@ function divergeSlot(state: ClientState, id: string, txn: PendingTransaction, re
  */
 function admitHandshake(state: ClientState, response: HandshakeResponse): ClientTransition {
   const durable = state.durable;
-  const schemaOk = response.disposition !== "schema_mismatch";
   const writerOk = response.writer !== null && response.disposition !== "writer_state_diverged";
 
   const needsSnapshot =
@@ -743,22 +693,6 @@ function admitHandshake(state: ClientState, response: HandshakeResponse): Client
     // believing they hold one writer's authority (§2.2).
     writerFence:
       writerOk && response.writer !== null && response.writer.fenceAcquired ? response.writer.writerFence : null,
-    // §7.5: on a compatible handshake the client shares the relay's schema
-    // identity. The `schemaOk` gate holds authoring, because a null
-    // generation holds mutations as §2.12 intent: §2.4 fixes
-    // `authoredSchemaGeneration` at authoring and an attempt naming a
-    // generation the relay never issued is refused for its whole life, and
-    // §2.3 then bricks that writer's sequence behind it.
-    //
-    // Differs from `writerEpoch` below: this adopts on the schema verdict,
-    // that one on the writer fence. A handshake may fence a writer while
-    // refusing its schema. Do not collapse them.
-    schemaGeneration: schemaOk ? response.schemaGeneration : durable.schemaGeneration,
-    // Overwritten by every handshake, including a success that clears it, so
-    // it cannot outlive the condition it describes.
-    schemaRefusal: response.schemaRefusal,
-    schemaVersion: schemaOk ? response.schemaVersion : durable.schemaVersion,
-    schemaHash: schemaOk ? response.schemaHash : durable.schemaHash,
     // §3.5. The epoch a fenced writer authors in. Adopted only when the
     // writer was actually fenced: an unfenced writer authors nothing, and
     // taking an epoch it cannot push in would let it author against an

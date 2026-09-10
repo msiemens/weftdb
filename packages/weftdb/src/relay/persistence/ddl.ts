@@ -35,22 +35,8 @@ CREATE TABLE IF NOT EXISTS scope_state (
   epoch TEXT NOT NULL,
   relay_seq INTEGER NOT NULL,
   tombstone_floor_seq INTEGER NOT NULL,
-  schema_version INTEGER NOT NULL,
-  schema_hash TEXT NOT NULL,
-  schema_generation INTEGER NOT NULL,
-  schema_pinned INTEGER NOT NULL DEFAULT 0,
-  pinned_version INTEGER,
   safe_relay_time_ms INTEGER NOT NULL,
   gc_clock_status TEXT NOT NULL DEFAULT 'ok' CHECK (gc_clock_status IN ('ok','paused_clock_anomaly'))
-);
-
--- Append-only version→hash registry: a reused version must not resurrect a replaced hash.
-CREATE TABLE IF NOT EXISTS schema_versions (
-  scope_id TEXT NOT NULL,
-  schema_version INTEGER NOT NULL,
-  schema_hash TEXT NOT NULL,
-  first_generation INTEGER NOT NULL,
-  PRIMARY KEY (scope_id, schema_version)
 );
 
 -- Writer-fencing table (§2.2, §3.6).

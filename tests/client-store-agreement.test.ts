@@ -21,7 +21,7 @@ import { afterAll, expect, it } from "vitest";
 import { openSqliteExecutor } from "weftdb/relay/storage/node-sqlite";
 import { asyncSqlExecutor } from "weftdb/shared/sql/executor";
 import {
-  installClientSchema,
+  installFrameworkSchema,
   isRevisionConflict,
   RevisionConflictError,
   SqliteClientStore,
@@ -41,7 +41,6 @@ import type {
   Revision,
   RowRecord,
   RowUid,
-  SchemaGeneration,
   StringKeyed,
   TableName,
   TombstoneSeq,
@@ -50,7 +49,6 @@ import {
   TODOS,
   benchToken,
   readyClient,
-  schema,
   seedInOneTransaction,
   startInProcessRelay,
   tempDirectory,
@@ -135,7 +133,6 @@ interface Draft {
   lastRelaySeq: number;
   resyncRequired: boolean;
   blockedClock: boolean;
-  schemaGeneration: SchemaGeneration | null;
 }
 
 function draftOf(state: ClientDurableState): Draft {
@@ -148,7 +145,6 @@ function draftOf(state: ClientDurableState): Draft {
     lastRelaySeq: state.lastRelaySeq,
     resyncRequired: state.resyncRequired,
     blockedClock: state.blockedClock,
-    schemaGeneration: state.schemaGeneration,
   };
 }
 
@@ -159,7 +155,6 @@ function stateOf(base: ClientDurableState, draft: Draft): ClientDurableState {
     lastRelaySeq: draft.lastRelaySeq as RelaySeq,
     resyncRequired: draft.resyncRequired,
     blockedClock: draft.blockedClock,
-    schemaGeneration: draft.schemaGeneration,
     shadow: { epoch: base.shadow.epoch, fields: draft.shadowFields, rows: draft.shadowRows },
     overlay: { fields: draft.overlayFields, rows: draft.overlayRows },
   };
@@ -314,7 +309,6 @@ function generate(base: ClientDurableState, steps: number, rng: () => number): r
     draft.lastRelaySeq += Math.floor(rng() * 3);
     draft.resyncRequired = rng() < 0.1;
     draft.blockedClock = rng() < 0.1;
-    if (rng() < 0.1) draft.schemaGeneration = null;
 
     const next = stateOf(base, draft);
     current = rng() < 0.15 ? copyState(next) : next;
@@ -345,7 +339,7 @@ it("replays a randomised commit sequence and reads back every state it committed
   const file = openSqliteExecutor(directory.file("differential.sqlite"));
   try {
     const executor = asyncSqlExecutor(file);
-    await installClientSchema(executor, schema);
+    await installFrameworkSchema(executor);
 
     let store = new SqliteClientStore(executor);
     await store.bootstrap(base);

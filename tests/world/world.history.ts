@@ -71,9 +71,6 @@ export interface WorldHistory {
   readonly tombstones: ReadonlyMap<string, TombstoneAnchor>;
   /** §3.7 writers observed retired. */
   readonly retiredWriters: ReadonlySet<string>;
-  /** §7.5 version -> hash bindings ever observed in this epoch. */
-  readonly schemaBindings: ReadonlyMap<string, string>;
-  readonly schemaGenerationHigh: number;
   readonly relaySeqHigh: number;
   readonly tombstoneFloorHigh: number;
   readonly safeRelayTimeHigh: number;
@@ -184,7 +181,6 @@ interface PushView {
   readonly attemptHash: string;
   readonly txnId: string;
   readonly authoredEpoch: string;
-  readonly authoredSchemaGeneration: number;
   readonly attempt: SemanticAttemptBody;
 }
 
@@ -201,7 +197,6 @@ function pushOf(envelope: ClientEnvelope): PushView | null {
     attemptHash: String(body.attemptHash),
     txnId: String(body.attempt.txnId),
     authoredEpoch: String(body.attempt.authoredEpoch),
-    authoredSchemaGeneration: Number(body.attempt.authoredSchemaGeneration),
     attempt: body.attempt,
   };
 }
@@ -627,8 +622,6 @@ export function initialHistory(world: WorldState): WorldHistory {
     retiredWriters: new Set(
       Object.keys(world.relay.writers).filter((k) => world.relay.writers[k].status === "retired"),
     ),
-    schemaBindings: schemaBindingsOf(world.relay),
-    schemaGenerationHigh: scope === null ? 0 : Number(scope.schemaGeneration),
     relaySeqHigh: scope === null ? 0 : Number(scope.relaySeq),
     tombstoneFloorHigh: scope === null ? 0 : Number(scope.tombstoneFloorSeq),
     safeRelayTimeHigh: scope === null ? 0 : scope.safeRelayTimeMs,
@@ -658,17 +651,6 @@ function tombstoneAnchors(relay: RelayState): Map<string, TombstoneAnchor> {
       });
     }
   }
-  return out;
-}
-
-function schemaBindingsOf(relay: RelayState): Map<string, string> {
-  const out = new Map<string, string>();
-  const scope = scopeOf(relay);
-  if (scope === null) return out;
-  for (const versionKey of Object.keys(scope.schemaRegistry).sort()) {
-    out.set(versionKey, String(scope.schemaRegistry[versionKey].hash));
-  }
-  out.set(String(scope.schemaVersion), String(scope.schemaHash));
   return out;
 }
 
@@ -717,15 +699,12 @@ function steppedClientKey<LocalMutation>(
 }
 
 /**
- * §5.9's observer-visible durable projection: what a `ChangeSet` consumer (a
- * query, or the conflict inbox) reads. Excludes `revision` (the monotone
- * counter every durable write bumps, incidentally, alongside the real
- * change), the client's own fixed identity, and every field `SyncStatus`
- * alone surfaces (writer/epoch/fence, schema identity, cursors,
- * `resyncRequired`, `blockedClock`): `client/runtime.ts`'s `notifyStatus`
- * pushes those on every event unconditionally, so `notify_local_observers`
- * makes no promise about them and a handshake response that moves only these
- * owes it nothing.
+ * Per §5.9, the observer-visible durable projection. What a `ChangeSet`
+ * consumer (query or conflict inbox) reads. Excludes `revision` (the monotone
+ * counter bumped on every durable write), the client's fixed identity, and
+ * fields only `SyncStatus` surfaces (writer/epoch/fence, cursors,
+ * `resyncRequired`, `blockedClock`). Those fields are pushed unconditionally
+ * by `client/runtime.ts`'s `notifyStatus`.
  */
 function observableProjection(d: ClientDurableState): string {
   return JSON.stringify({
@@ -1174,38 +1153,6 @@ export function stepHistory<LocalMutation>(
   }
 
   // ------------------------------------------------------------------
-  // §7.5 / §7.7 schema registry and generation.
-  // ------------------------------------------------------------------
-  const schemaBindings = new Map(history.schemaBindings);
-  for (const [versionKey, hash] of [...schemaBindingsOf(next.relay)].sort()) {
-    const prior = schemaBindings.get(versionKey);
-    if (prior !== undefined && prior !== hash) {
-      add(
-        "hist_schema_version_binds_one_hash [§7.5]",
-        `schema v${versionKey} was bound to ${prior} and is now ${hash}: a version number is a stable identity, not an ordering hint`,
-      );
-    }
-    schemaBindings.set(versionKey, hash);
-  }
-  for (const [versionKey, hash] of [...schemaBindings].sort()) {
-    if (!Object.prototype.hasOwnProperty.call(nextScope.schemaRegistry, versionKey)) {
-      add("hist_schema_registry_append_only [§7.5]", `binding v${versionKey} -> ${hash} was dropped from the registry`);
-    } else if (String(nextScope.schemaRegistry[versionKey].hash) !== hash) {
-      add(
-        "hist_schema_registry_append_only [§7.5]",
-        `binding v${versionKey} was rewritten from ${hash} to ${String(nextScope.schemaRegistry[versionKey].hash)}`,
-      );
-    }
-  }
-  const schemaGenerationHigh = Math.max(history.schemaGenerationHigh, Number(nextScope.schemaGeneration));
-  if (Number(nextScope.schemaGeneration) < history.schemaGenerationHigh) {
-    add(
-      "hist_schema_generation_monotone [§7.7]",
-      `schema generation fell from ${history.schemaGenerationHigh} to ${String(nextScope.schemaGeneration)} inside epoch ${nextEpoch}`,
-    );
-  }
-
-  // ------------------------------------------------------------------
   // §2.11 / §8.25 clause 6. A client's observed HLC floor may never exceed
   // the greatest HLC the relay has held authoritative in this epoch. Queued
   // or rejected provisional stamps do not enter the floor merely because they
@@ -1301,16 +1248,6 @@ export function stepHistory<LocalMutation>(
           add(
             "hist_stale_epoch_never_executes [§3.5, §8.19]",
             `push authored in epoch ${push.authoredEpoch} executed against epoch ${String(prevScope.epoch)} (receipt=${producedReceipt}, stateChanged=${relayChanged})`,
-          );
-        }
-
-        // §7.6 / §8.30: generation is re-read inside the committing
-        // transaction, so an attempt authored under N cannot execute at N+1.
-        // The relay does not need to know either schema.
-        if (push.authoredSchemaGeneration !== Number(prevScope.schemaGeneration) && (producedReceipt || relayChanged)) {
-          add(
-            "hist_schema_generation_fencing [§7.6, §8.30]",
-            `push authored under schema generation ${push.authoredSchemaGeneration} executed at generation ${String(prevScope.schemaGeneration)}`,
           );
         }
 
@@ -1860,8 +1797,6 @@ export function stepHistory<LocalMutation>(
       terminalSlots,
       tombstones,
       retiredWriters,
-      schemaBindings,
-      schemaGenerationHigh,
       relaySeqHigh: Math.max(history.relaySeqHigh, nextRelaySeq),
       tombstoneFloorHigh,
       safeRelayTimeHigh,

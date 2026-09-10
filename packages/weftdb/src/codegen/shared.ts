@@ -52,10 +52,24 @@ export function assertDistinctGeneratedNames(schema: SchemaDefinition): void {
 // Field TypeScript types
 // ===========================================================================
 
+/** Closed literal union for an enum field's declared values. */
+function enumTsType(field: FieldDefinition): string {
+  return (field.values ?? []).map((value) => JSON.stringify(value)).join(" | ");
+}
+
+/**
+ * Per §7.3, identity excludes enum values. Rows can hold values outside the
+ * declared set. `(string & {})` keeps the declared literals as distinct union
+ * members.
+ */
+function openEnumTsType(field: FieldDefinition): string {
+  return `${enumTsType(field)} | (string & {})`;
+}
+
 /** The domain SQL column always stores `date` as TEXT; `Temporal.Instant` is a decode-time type. */
 function storedTsType(field: FieldDefinition): string {
   return field.values !== undefined
-    ? field.values.map((value) => JSON.stringify(value)).join(" | ")
+    ? enumTsType(field)
     : field.type === "number"
       ? "number"
       : field.type === "boolean"
@@ -65,8 +79,14 @@ function storedTsType(field: FieldDefinition): string {
           : "string";
 }
 
+/** Read surface base type before nullability; open for an enum, closed otherwise. */
+function readBaseTsType(field: FieldDefinition): string {
+  return field.values !== undefined ? openEnumTsType(field) : storedTsType(field);
+}
+
+/** Kysely `Database` column type is open per §7.3. */
 export function tsType(field: FieldDefinition): string {
-  const base = storedTsType(field);
+  const base = readBaseTsType(field);
   return field.nullable ? `${base} | null` : base;
 }
 
@@ -78,10 +98,20 @@ export function tsType(field: FieldDefinition): string {
  * `date` decodes to `Temporal.Instant` (`codegen/runtime.ts`'s
  * `temporalInstantFieldCodec`); the domain SQL column still stores TEXT.
  */
-export function decodedTsType(field: FieldDefinition): string {
-  const base = field.type === "date" ? "Temporal.Instant" : storedTsType(field);
+function decodedBaseType(field: FieldDefinition, base: string): string {
   const withNullability = field.nullable ? `${base} | null` : base;
   return field.nullable === true && field.default === undefined ? `${withNullability} | undefined` : withNullability;
+}
+
+export function decodedTsType(field: FieldDefinition): string {
+  const base = field.type === "date" ? "Temporal.Instant" : readBaseTsType(field);
+  return decodedBaseType(field, base);
+}
+
+/** Create/set/update parameter type per §7.3; closed for enums. */
+export function writeTsType(field: FieldDefinition): string {
+  const base = field.type === "date" ? "Temporal.Instant" : storedTsType(field);
+  return decodedBaseType(field, base);
 }
 
 /** Whether any field in `schema` needs `Temporal.Instant` in the decoded row shape. */

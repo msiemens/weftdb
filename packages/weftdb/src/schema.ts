@@ -8,11 +8,11 @@
 export {
   S,
   defineSchema,
-  schemaHash,
   type CollectionDefinition,
+  type DefineSchemaOptions,
   type FieldDefinition,
   type RelationshipDefinition,
   type SchemaDefinition,
 } from "./codegen/dsl.ts";
 
-export { buildSchemaDescriptor, type BuildSchemaDescriptorOptions } from "./codegen/runtime.ts";
+export { buildSchemaDescriptor, codecForToken, type BuildSchemaDescriptorOptions } from "./codegen/runtime.ts";

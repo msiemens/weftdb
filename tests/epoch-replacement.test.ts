@@ -42,8 +42,6 @@ import {
   demoAuthoringConfig,
   initialDurableState,
   INITIAL_EPOCH,
-  INITIAL_SCHEMA_GENERATION,
-  INITIAL_SCHEMA_HASH,
   LWW_FIELDS,
   encodeRowUid,
   SCOPE_ID,
@@ -68,7 +66,6 @@ function bodyAt(epoch: Epoch, seq: number): SemanticAttemptBody {
     txnId: `txn:${seq}` as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: epoch,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {
@@ -146,7 +143,6 @@ function beforeSnapshot(): ClientState {
           requestId: REQUEST,
           openedAtMs: 0,
           targetEpoch: REPLACEMENT_EPOCH,
-          targetSchemaGeneration: INITIAL_SCHEMA_GENERATION,
         },
       },
     },
@@ -161,8 +157,6 @@ const snapshotEnvelope: RelayEnvelope = {
   body: {
     kind: "snapshot",
     epoch: REPLACEMENT_EPOCH,
-    schemaGeneration: INITIAL_SCHEMA_GENERATION,
-    schemaHash: INITIAL_SCHEMA_HASH,
     throughSeq: 40 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
     fields: [],
@@ -264,7 +258,6 @@ describe("§3.13 a status read that reports an epoch reset", () => {
             requestId: REQUEST,
             openedAtMs: 0,
             targetEpoch: REPLACEMENT_EPOCH,
-            targetSchemaGeneration: INITIAL_SCHEMA_GENERATION,
           },
         },
       },

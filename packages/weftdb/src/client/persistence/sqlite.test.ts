@@ -7,11 +7,11 @@ import { describe, expect, it } from "vitest";
 
 import { asyncSqlExecutor } from "../../shared/sql/executor.ts";
 import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
-import { defineSchema, S } from "../../codegen/dsl.ts";
+import { defineSchema, identityOf, S } from "../../codegen/dsl.ts";
 import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
 import { isRevisionConflict, RevisionConflictError } from "./index.ts";
 import { applyMaterializationBatch, buildMaterializationBatch, createMaterializationHook } from "./materialize.ts";
-import { installClientSchema, SqliteClientStore } from "./sqlite.ts";
+import { installFrameworkSchema, reconcileClientSchema, SqliteClientStore } from "./sqlite.ts";
 import { fieldKeyOf, rowKeyOf } from "../../core/client/index.ts";
 import type { ClientDurableState, PendingTransaction } from "../../core/client/index.ts";
 import {
@@ -28,7 +28,7 @@ import type {
   CreatorRowSeq,
   DeviceTxnSeq,
   Epoch,
-  SchemaGeneration,
+  FieldName,
   Hlc,
   RelaySeq,
   Revision,
@@ -50,16 +50,6 @@ const schema = defineSchema({
 
 const generated = buildSchemaDescriptor(schema, { scopeId: SCOPE_ID });
 
-/**
- * LWW fields (`title`/`id`) encode as `stableStringify`'d JSON via
- * `jsonFieldCodec`. `world.fixtures.ts`'s `canonical()` is raw UTF-8,
- * correct only for `diff3` (`body`). Using it for an LWW field makes
- * `jsonFieldCodec.decode` throw on invalid JSON.
- */
-function jsonCanonical(value: string): CanonicalBytes {
-  return new TextEncoder().encode(JSON.stringify(value));
-}
-
 function freshStore() {
   const executor = asyncSqlExecutor(openSqliteExecutor(":memory:"));
   return { executor };
@@ -67,7 +57,8 @@ function freshStore() {
 
 async function setUp() {
   const { executor } = freshStore();
-  await installClientSchema(executor, schema);
+  await installFrameworkSchema(executor);
+  await reconcileClientSchema(executor, schema, generated, initialDurableState(CLIENT_IDS[0]));
   const store = new SqliteClientStore(executor);
   return { executor, store };
 }
@@ -119,25 +110,6 @@ describe("SqliteClientStore", () => {
     // array-of-numbers.
     const loadedValue = loaded.overlay.fields[fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] })]?.value;
     expect(loadedValue).toBeInstanceOf(Uint8Array);
-  });
-
-  it("round-trips an empty value, which a diff3 field encodes as zero bytes", async () => {
-    const { store } = await setUp();
-    const rowUid = encodeRowUid("w-1" as WriterId, 1 as CreatorRowSeq);
-    const key = fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] });
-
-    await store.bootstrap({
-      ...initialDurableState(CLIENT_IDS[0]),
-      overlay: {
-        fields: { [key]: { table: TABLE, rowUid, field: ALL_FIELDS[0], value: new Uint8Array(0) } },
-        rows: {},
-      },
-    });
-
-    const loaded = await store.load();
-    const value = loaded.overlay.fields[key]?.value;
-    expect(value).toBeInstanceOf(Uint8Array);
-    expect(value?.byteLength).toBe(0);
   });
 
   it("binds a map key as a blob, because a key holds NUL and SQLite text stops there", async () => {
@@ -293,15 +265,22 @@ describe("SqliteClientStore", () => {
 // Materialization
 // ---------------------------------------------------------------------------
 
+/** Wire identity for a schema field per §7.3. */
+function identityFor(localName: string): FieldName {
+  const declared = schema.collections[String(TABLE)]?.fields[localName];
+  if (declared === undefined) throw new Error(`fixture: ${String(TABLE)}.${localName} is not declared`);
+  return identityOf(localName, declared) as FieldName;
+}
+
 const WRITER = "w-mat" as WriterId;
 const ROW_UID: RowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
-const TITLE_FIELD = ALL_FIELDS[0]; // "title"
-const BODY_FIELD = ALL_FIELDS[2]; // "body", declared diff3
-const ID_FIELD = "id" as (typeof ALL_FIELDS)[number];
+const TITLE_FIELD = identityFor("title");
+const BODY_FIELD = identityFor("body"); // diff3, but still the JSON string codec (§7.3)
+const ID_FIELD = identityFor("id");
 
-/** Field bytes in each field's declared merge encoding. */
-function fieldValue(field: (typeof ALL_FIELDS)[number], value: string): CanonicalBytes {
-  return field === BODY_FIELD ? canonical(value) : jsonCanonical(value);
+/** Canonical field bytes per §7.3. */
+function fieldValue(_field: (typeof ALL_FIELDS)[number], value: string): CanonicalBytes {
+  return canonical(value);
 }
 
 function overlayField(field: (typeof ALL_FIELDS)[number], value: string) {
@@ -346,7 +325,6 @@ function pendingCreate(nowMs: number, values: { readonly title: string; readonly
           txnId: "txn:1" as TxnId,
           attemptNo: 0 as PendingTransaction["attempts"][number]["attemptNo"],
           authoredEpoch: "E1" as Epoch,
-          authoredSchemaGeneration: 1 as SchemaGeneration,
           kind: "mutation",
           ops,
         },
@@ -607,9 +585,55 @@ describe("materialization diff", () => {
     const row = await domainRow(executor, String(ROW_UID));
     expect(row?.["title"]).toBe("Via Hook");
   });
+
+  it("writes NULL with presence 0, and never throws, for bytes that do not decode under a declared identity", async () => {
+    const { executor, store } = await setUp();
+    const initial = initialDurableState(CLIENT_IDS[0]);
+    await store.bootstrap(initial);
+
+    const next: ClientDurableState = {
+      ...initial,
+      revision: 1 as Revision,
+      shadow: {
+        ...initial.shadow,
+        fields: {
+          [fieldKeyOf({ table: TABLE, rowUid: ROW_UID, field: TITLE_FIELD })]: {
+            table: TABLE,
+            rowUid: ROW_UID,
+            field: TITLE_FIELD,
+            scopeId: SCOPE_ID,
+            // Non-conformant peer bytes.
+            value: new TextEncoder().encode("not json"),
+            hlc: hlc(1_000, WRITER),
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+        rows: {
+          [rowKeyOf({ table: TABLE, rowUid: ROW_UID })]: {
+            table: TABLE,
+            rowUid: ROW_UID,
+            scopeId: SCOPE_ID,
+            liveness: { state: "live", hlc: hlc(1_000, WRITER) },
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+      },
+    };
+
+    await expect(
+      store.domainTransaction().run(async (tx) => {
+        await store.commit(initial.revision, next);
+        await applyMaterializationBatch(tx, generated, buildMaterializationBatch(generated, initial, next));
+      }),
+    ).resolves.not.toThrow();
+
+    const row = await domainRow(executor, String(ROW_UID));
+    expect(row?.["title"]).toBeNull();
+    expect(row?.["_weft_present_title"]).toBe(0);
+  });
 });
 
-describe("installClientSchema migration", () => {
+describe("reconcileClientSchema migration", () => {
   it("adds and indexes a brand-new index: true field on an existing table, without throwing", async () => {
     const before = defineSchema({
       [TABLE]: S.collection({
@@ -633,8 +657,12 @@ describe("installClientSchema migration", () => {
     });
 
     const { executor } = freshStore();
-    await installClientSchema(executor, before);
-    await expect(installClientSchema(executor, after)).resolves.not.toThrow();
+    const durable = initialDurableState(CLIENT_IDS[0]);
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(executor, before, buildSchemaDescriptor(before, { scopeId: SCOPE_ID }), durable);
+    await expect(
+      reconcileClientSchema(executor, after, buildSchemaDescriptor(after, { scopeId: SCOPE_ID }), durable),
+    ).resolves.not.toThrow();
 
     const indexes = await executor.all({
       sql: `PRAGMA index_list(${JSON.stringify(TABLE)})`,
@@ -642,5 +670,99 @@ describe("installClientSchema migration", () => {
       decode: (row) => String(row["name"]),
     });
     expect(indexes).toContain(`${TABLE}_priority`);
+  });
+
+  it("adds a missing column and materializes it from shadow data already held under its identity", async () => {
+    const before = defineSchema({ [TABLE]: S.collection({ title: S.string() }) });
+    const after = defineSchema({ [TABLE]: S.collection({ title: S.string(), subtitle: S.string() }) });
+
+    const rowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
+    const stamp = hlc(1_000, WRITER);
+    const subtitleIdentity = identityOf("subtitle", after.collections[String(TABLE)].fields["subtitle"]);
+    const address = { table: TABLE, rowUid, field: subtitleIdentity as FieldName };
+    const durable: ClientDurableState = {
+      ...initialDurableState(CLIENT_IDS[0]),
+      shadow: {
+        epoch: initialDurableState(CLIENT_IDS[0]).shadow.epoch,
+        fields: {
+          [fieldKeyOf(address)]: {
+            ...address,
+            scopeId: SCOPE_ID,
+            value: canonical("a subtitle"),
+            hlc: stamp,
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+        rows: {
+          [rowKeyOf({ table: TABLE, rowUid })]: {
+            table: TABLE,
+            rowUid,
+            scopeId: SCOPE_ID,
+            liveness: { state: "live", hlc: stamp },
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+      },
+    };
+
+    const { executor } = freshStore();
+    await installFrameworkSchema(executor);
+    // Shadow bytes for undeclared field `subtitle` sit unmaterialized.
+    await reconcileClientSchema(executor, before, buildSchemaDescriptor(before, { scopeId: SCOPE_ID }), durable);
+    const beforeRow = await domainRow(executor, String(rowUid));
+    expect(Object.keys(beforeRow ?? {})).not.toContain("subtitle");
+
+    // Declaring the field materializes its shadow value.
+    await reconcileClientSchema(executor, after, buildSchemaDescriptor(after, { scopeId: SCOPE_ID }), durable);
+    const afterRow = await domainRow(executor, String(rowUid));
+    expect(afterRow?.["subtitle"]).toBe("a subtitle");
+    expect(afterRow?.["_weft_present_subtitle"]).toBe(1);
+  });
+
+  it("clears a column whose tracked identity changed, and does not refill it from stale shadow data", async () => {
+    const before = defineSchema({ [TABLE]: S.collection({ note: S.string() }) });
+    const after = defineSchema({ [TABLE]: S.collection({ note: S.number() }) });
+
+    const rowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
+    const stamp = hlc(1_000, WRITER);
+    const noteIdentity = identityOf("note", before.collections[String(TABLE)].fields["note"]);
+    const address = { table: TABLE, rowUid, field: noteIdentity as FieldName };
+    const durable: ClientDurableState = {
+      ...initialDurableState(CLIENT_IDS[0]),
+      shadow: {
+        epoch: initialDurableState(CLIENT_IDS[0]).shadow.epoch,
+        fields: {
+          [fieldKeyOf(address)]: {
+            ...address,
+            scopeId: SCOPE_ID,
+            value: canonical("a note"),
+            hlc: stamp,
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+        rows: {
+          [rowKeyOf({ table: TABLE, rowUid })]: {
+            table: TABLE,
+            rowUid,
+            scopeId: SCOPE_ID,
+            liveness: { state: "live", hlc: stamp },
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+      },
+    };
+
+    const { executor } = freshStore();
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(executor, before, buildSchemaDescriptor(before, { scopeId: SCOPE_ID }), durable);
+    expect((await domainRow(executor, String(rowUid)))?.["note"]).toBe("a note");
+
+    // Field codec changed; shadow value clears when identities don't match.
+    await reconcileClientSchema(executor, after, buildSchemaDescriptor(after, { scopeId: SCOPE_ID }), durable);
+    const row = await domainRow(executor, String(rowUid));
+    expect(row?.["note"]).toBeNull();
+    expect(row?.["_weft_present_note"]).toBe(0);
+    expect(row?.["_weft_relay_note"]).toBeNull();
+    expect(row?.["_weft_relay_hlc_note"]).toBeNull();
   });
 });

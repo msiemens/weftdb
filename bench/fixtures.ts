@@ -22,7 +22,6 @@ import type {
   RelaySeq,
   RequestId,
   RowUid,
-  SchemaGeneration,
   ScopeId,
   SessionId,
   SnapshotResponse,
@@ -227,7 +226,6 @@ export function waitForSession(db: BenchDatabase, timeoutMs = DEFAULT_TIMEOUT_MS
       return (
         status.sessionEstablished &&
         status.epoch !== null &&
-        status.schemaGeneration !== null &&
         !status.resyncRequired &&
         status.outstandingPhases.length === 0
       );
@@ -537,8 +535,6 @@ export function handshakeEnvelope(scopeId: string = SCOPE): ClientEnvelope {
       kind: "handshake",
       scopeId: scopeId as ScopeId,
       installationId: randomUUID() as InstallationId,
-      schemaVersion: DESCRIPTOR.schemaVersion,
-      schemaHash: DESCRIPTOR.schemaHash,
       cursorEpoch: null,
       lastRelaySeq: null,
       acquireWriterFence: false,
@@ -558,7 +554,6 @@ type SessionBody = Extract<ClientEnvelope, { readonly kind: "session_envelope" }
 
 export interface RawSession {
   readonly epoch: Epoch;
-  readonly schemaGeneration: SchemaGeneration;
   readonly relaySeq: RelaySeq;
   pull(fromSeq: number): Promise<PullResponse>;
   snapshot(): Promise<SnapshotResponse>;
@@ -579,13 +574,11 @@ export async function openRawSession(exchange: EnvelopeExchange, scopeId: string
     });
   return {
     epoch: response.epoch,
-    schemaGeneration: response.schemaGeneration,
     relaySeq: response.relaySeq,
     pull: async (fromSeq) => {
       const reply = await ask({
         kind: "pull",
         epoch: response.epoch,
-        schemaGeneration: response.schemaGeneration,
         fromSeq: fromSeq as RelaySeq,
       });
       if (reply.kind !== "session_envelope" || reply.body.kind !== "pull") {
@@ -598,7 +591,6 @@ export async function openRawSession(exchange: EnvelopeExchange, scopeId: string
       const reply = await ask({
         kind: "snapshot",
         epoch: response.epoch,
-        schemaGeneration: response.schemaGeneration,
       });
       if (reply.kind !== "session_envelope" || reply.body.kind !== "snapshot") {
         throw new Error("the relay answered a snapshot with something else");

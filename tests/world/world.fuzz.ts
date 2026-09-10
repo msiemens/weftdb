@@ -1,11 +1,11 @@
 /**
  * Coverage-guided fuzzer for the world model.
  *
- * Hunts any §8 invariant or trace-theorem violation. No named witness: the
- * archive is `fuzzCell`, so every axis that descriptor can see (retryable
- * count, quarantine, ungrounded schema, in-flight traffic, live session,
- * open carriers, ...) is a cell the search can return to. Independent
- * random traces (`world.test.ts`'s sweep) cannot.
+ * Hunts any §8 invariant or trace theorem violation without naming witnesses.
+ * The archive `fuzzCell` holds every axis the descriptor can see (retryable
+ * count, quarantine, ungrounded epoch, in-flight traffic, live session,
+ * open carriers, ...) as a cell the search can return to. Independent random
+ * traces (`world.test.ts`'s sweep) cannot.
  *
  * A quiet `restart_client` is a branch, not a wasted climb: `fuzzCell`
  * splits "session live" from "session gone, in-flight kept" so §8.11 is
@@ -244,7 +244,6 @@ function frontierAxes(world: WorldState): FrontierAxes {
     if (client.ephemeral.statusScan !== null) stalled += 1;
     if (durable.resyncRequired) stalled += 1;
     if (durable.blockedClock) stalled += 1;
-    if (durable.schemaRefusal !== null) ungrounded += 1;
     if (durable.writerEpoch === null) ungrounded += 1;
     if (client.ephemeral.sessionId === null) noSession += 1;
   }

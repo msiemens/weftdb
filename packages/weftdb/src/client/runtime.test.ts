@@ -38,7 +38,6 @@ import type {
   RequestId,
   Revision,
   RowUid,
-  SchemaGeneration,
   ScopeId,
   SessionId,
   TableName,
@@ -59,7 +58,6 @@ function envelope(requestId: string): ClientEnvelope {
     body: {
       kind: "pull",
       epoch: "E1" as Epoch,
-      schemaGeneration: 1 as SchemaGeneration,
       fromSeq: 0 as RelaySeq,
     },
   };

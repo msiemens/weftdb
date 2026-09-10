@@ -32,9 +32,6 @@ import type {
   RelaySeq,
   RowRecord,
   RowUid,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   TableName,
   TombstoneSeq,
@@ -63,10 +60,6 @@ function nullableString(value: SqlRow[string]): string | null {
 function requiredNumber(value: SqlRow[string]): number {
   if (typeof value !== "number") throw new Error("expected SQL number");
   return value;
-}
-
-function nullableNumber(value: SqlRow[string]): number | null {
-  return value === null ? null : requiredNumber(value);
 }
 
 function requiredBytes(value: SqlRow[string]): Uint8Array {
@@ -135,18 +128,13 @@ function decodeGcClockStatus(value: string): ScopeState["gcClockStatus"] {
   return value;
 }
 
-/** `ScopeState` without `schemaRegistry`/`fields`/`rows`, which separate queries supply. */
-function decodeScopeWithoutRegistry(row: SqlRow): Omit<ScopeState, "schemaRegistry" | "fields" | "rows"> {
+/** `ScopeState` without `fields`/`rows`, which separate queries supply. */
+function decodeScope(row: SqlRow): Omit<ScopeState, "fields" | "rows"> {
   return {
     scopeId: requiredString(column(row, "scope_id")) as ScopeId,
     epoch: requiredString(column(row, "epoch")) as Epoch,
     relaySeq: requiredNumber(column(row, "relay_seq")) as RelaySeq,
     tombstoneFloorSeq: requiredNumber(column(row, "tombstone_floor_seq")) as TombstoneSeq,
-    schemaVersion: requiredNumber(column(row, "schema_version")) as SchemaVersion,
-    schemaHash: requiredString(column(row, "schema_hash")) as SchemaHash,
-    schemaGeneration: requiredNumber(column(row, "schema_generation")) as SchemaGeneration,
-    schemaPinned: requiredNumber(column(row, "schema_pinned")) !== 0,
-    pinnedVersion: nullableNumber(column(row, "pinned_version")) as SchemaVersion | null,
     safeRelayTimeMs: requiredNumber(column(row, "safe_relay_time_ms")),
     gcClockStatus: decodeGcClockStatus(requiredString(column(row, "gc_clock_status"))),
   };
@@ -197,22 +185,6 @@ function decodeReceipt(row: SqlRow): AttemptReceipt {
 }
 
 export function loadRelayState(executor: SqlExecutor): RelayState {
-  const registryByScope = new Map<string, Record<string, { hash: SchemaHash; firstGeneration: SchemaGeneration }>>();
-  for (const row of executor.all({
-    sql: "SELECT scope_id, schema_version, schema_hash, first_generation FROM schema_versions",
-    parameters: [],
-    decode: (row: SqlRow) => ({
-      scopeId: requiredString(column(row, "scope_id")),
-      version: requiredNumber(column(row, "schema_version")),
-      hash: requiredString(column(row, "schema_hash")) as SchemaHash,
-      firstGeneration: requiredNumber(column(row, "first_generation")) as SchemaGeneration,
-    }),
-  })) {
-    const registry = registryByScope.get(row.scopeId) ?? {};
-    registry[String(row.version)] = { hash: row.hash, firstGeneration: row.firstGeneration };
-    registryByScope.set(row.scopeId, registry);
-  }
-
   const fieldsByScope = new Map<string, Record<string, FieldRecord>>();
   for (const row of executor.all({
     sql: "SELECT scope_id, table_name, row_uid, field, value, hlc, relay_seq FROM fields",
@@ -239,15 +211,12 @@ export function loadRelayState(executor: SqlExecutor): RelayState {
 
   const scopes: Record<string, ScopeState> = {};
   for (const row of executor.all({
-    sql:
-      "SELECT scope_id, epoch, relay_seq, tombstone_floor_seq, schema_version, schema_hash, schema_generation, " +
-      "schema_pinned, pinned_version, safe_relay_time_ms, gc_clock_status FROM scope_state",
+    sql: "SELECT scope_id, epoch, relay_seq, tombstone_floor_seq, safe_relay_time_ms, gc_clock_status FROM scope_state",
     parameters: [],
-    decode: decodeScopeWithoutRegistry,
+    decode: decodeScope,
   })) {
     scopes[scopeKey(row.scopeId)] = {
       ...row,
-      schemaRegistry: registryByScope.get(row.scopeId) ?? {},
       fields: fieldsByScope.get(row.scopeId) ?? {},
       rows: rowsByScope.get(row.scopeId) ?? {},
     };
@@ -416,50 +385,26 @@ function deleteReceipt(executor: SqlExecutor, receipt: AttemptReceipt): void {
   });
 }
 
-function persistScope(executor: SqlExecutor, scope: ScopeState, previousRegistry: ScopeState["schemaRegistry"]): void {
+function persistScope(executor: SqlExecutor, scope: ScopeState): void {
   executor.run({
-    sql: `INSERT INTO scope_state (scope_id, epoch, relay_seq, tombstone_floor_seq, schema_version, schema_hash, schema_generation, schema_pinned, pinned_version, safe_relay_time_ms, gc_clock_status)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    sql: `INSERT INTO scope_state (scope_id, epoch, relay_seq, tombstone_floor_seq, safe_relay_time_ms, gc_clock_status)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT (scope_id) DO UPDATE SET
   epoch = excluded.epoch, relay_seq = excluded.relay_seq, tombstone_floor_seq = excluded.tombstone_floor_seq,
-  schema_version = excluded.schema_version, schema_hash = excluded.schema_hash,
-  schema_generation = excluded.schema_generation, schema_pinned = excluded.schema_pinned,
-  pinned_version = excluded.pinned_version, safe_relay_time_ms = excluded.safe_relay_time_ms,
-  gc_clock_status = excluded.gc_clock_status`,
+  safe_relay_time_ms = excluded.safe_relay_time_ms, gc_clock_status = excluded.gc_clock_status`,
     parameters: [
       scope.scopeId,
       scope.epoch,
       scope.relaySeq,
       scope.tombstoneFloorSeq,
-      scope.schemaVersion,
-      scope.schemaHash,
-      scope.schemaGeneration,
-      scope.schemaPinned ? 1 : 0,
-      scope.pinnedVersion,
       scope.safeRelayTimeMs,
       scope.gcClockStatus,
     ],
   });
-  // Append-only (§7.5): INSERT a version this scope has not registered; never UPDATE or DELETE.
-  // A rewrite is refused. Skipping it would leave memory holding the rewrite and the file
-  // holding the original, and a reload would silently revert it.
-  for (const [version, entry] of Object.entries(scope.schemaRegistry)) {
-    const previous = previousRegistry[version];
-    if (previous !== undefined) {
-      if (previous.hash === entry.hash && previous.firstGeneration === entry.firstGeneration) continue;
-      throw new Error(
-        `scope ${String(scope.scopeId)} rewrote registered schema version ${version}, which §7.5 forbids`,
-      );
-    }
-    executor.run({
-      sql: "INSERT OR IGNORE INTO schema_versions (scope_id, schema_version, schema_hash, first_generation) VALUES (?, ?, ?, ?)",
-      parameters: [scope.scopeId, Number(version), entry.hash, entry.firstGeneration],
-    });
-  }
 }
 
 function deleteScope(executor: SqlExecutor, scope: ScopeState): void {
-  for (const table of ["scope_state", "schema_versions", "writers", "txn_attempt_receipts", "fields", "rows"]) {
+  for (const table of ["scope_state", "writers", "txn_attempt_receipts", "fields", "rows"]) {
     executor.run({ sql: `DELETE FROM ${table} WHERE scope_id = ?`, parameters: [scope.scopeId] });
   }
 }
@@ -469,7 +414,7 @@ export function persistRelayStateDiff(executor: SqlExecutor, previous: RelayStat
   const scopeDiff = diffRecord(previous.scopes, next.scopes);
   for (const scope of scopeDiff.changed) {
     const previousScope = previous.scopes[scopeKey(scope.scopeId)];
-    persistScope(executor, scope, previousScope?.schemaRegistry ?? {});
+    persistScope(executor, scope);
 
     const fieldDiff = diffRecord(previousScope?.fields ?? {}, scope.fields);
     for (const field of fieldDiff.changed) persistField(executor, field);

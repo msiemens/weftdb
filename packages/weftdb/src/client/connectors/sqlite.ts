@@ -11,7 +11,7 @@ import type { AsyncSqlExecutor, SqlRow, SqlValue } from "../../shared/sql/execut
 import { KEY_SEP } from "../../core/shared/index.ts";
 import type { RelayTransport } from "../transport/relay.ts";
 import type { ConnectionSupervisor, MessageTransport } from "../../shared/transport.ts";
-import { SqliteClientStore, installClientSchema } from "../persistence/sqlite.ts";
+import { SqliteClientStore, installFrameworkSchema, reconcileClientSchema } from "../persistence/sqlite.ts";
 import {
   applyDomainPreview,
   createMaterializationHook,
@@ -28,16 +28,18 @@ import type { ScopeId } from "../../core/protocol/index.ts";
 import { SubscriptionEngine, executorRowSelect, type LocalRow, type ReactiveSqlQuery } from "../query/index.ts";
 import { queryCacheKey } from "../query/index.ts";
 import type { QueryContext, RowSource } from "../query/index.ts";
-import type { SchemaDescriptor } from "../schema.ts";
+import { requiredColumns, requiredColumnsSql, type SchemaDescriptor } from "../schema.ts";
 import type { ChangeSet } from "../api.ts";
 import { ClientRuntime, platformTimers, type TimerScheduler } from "../runtime.ts";
 import { createClientProtocol, type ClientSyncConfig } from "../../core/client/index.ts";
 import { diffChanges } from "../change-set.ts";
 import { localHost } from "../status.ts";
 import type { Connector } from "../host.ts";
-import { createLocalDebug, prepareDebugTransport } from "../debug.ts";
+import { createLocalDebug, prepareDebugTransport, summarizeUndeclaredDrift } from "../debug.ts";
+import { reportWeftDebug } from "../log.ts";
 import { acquireRuntimeLock } from "../storage/runtime-lock.ts";
 import { createSerialQueue, type SerialQueue } from "../shared/serial-queue.ts";
+import type { ClientDurableState } from "../../core/client/index.ts";
 
 const REV_COLUMN = "_weft_rev";
 const ROW_UID_COLUMN = "_weft_row_uid";
@@ -76,8 +78,8 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
   return async (identity, schema, openOptions) => {
     const lock = await acquireRuntimeLock(identity);
     try {
-      // Install additive schema changes before the store can read them.
-      await installClientSchema(options.executor, options.definition);
+      // Per §7.3, framework tables must exist before `store.bootstrap()`.
+      await installFrameworkSchema(options.executor);
 
       // Rebuild from the definition: the hook needs `storage`/`nullable` per
       // field, which the narrower `SchemaDescriptor` from `Connector` omits.
@@ -86,7 +88,7 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
       });
       const store = new SqliteClientStore(options.executor);
       // Idempotent seed: an existing database keeps the identity it already minted.
-      await store.bootstrap(initialDurableState(schema, { scopeId: identity.scopeId as ScopeId }));
+      await store.bootstrap(initialDurableState({ scopeId: identity.scopeId as ScopeId }));
 
       const nowMs = options.nowMs ?? (() => Date.now());
       const dialed = options.relay({
@@ -106,6 +108,10 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
         }),
         store,
         transport,
+        beforeStart: async (durable) => {
+          await reconcileClientSchema(options.executor, options.definition, generated, durable);
+          if (openOptions.debug === true) await reportDevModeSchemaDrift(options.executor, generated, durable);
+        },
         // §7.13: without this, protocol state commits and domain columns stay empty.
         domain: {
           transaction: store.domainTransaction(),
@@ -144,7 +150,7 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
         cacheReady = created.prime().then(() => {
           // §5.9 delivery is after the durable commit, so this cannot see unpersisted state.
           feed = runtime.observe((notice) => {
-            void created.apply(diffChanges(notice));
+            void created.apply(diffChanges(notice, schema));
           });
         });
         return context;
@@ -221,7 +227,11 @@ async function readRows(
   const columns = descriptor.fields.flatMap((f) => [f.column, `_weft_present_${f.column}`]);
   const projection =
     `${ROW_UID_COLUMN}, ${REV_COLUMN}, ${LIVENESS_COLUMN}` + (columns.length === 0 ? "" : ", " + columns.join(", "));
-  const where = rowUids === null ? "" : ` WHERE ${ROW_UID_COLUMN} IN (${rowUids.map(() => "?").join(", ")})`;
+  const conditions = [
+    ...(rowUids === null ? [] : [`${ROW_UID_COLUMN} IN (${rowUids.map(() => "?").join(", ")})`]),
+    ...requiredColumnsSql(requiredColumns(descriptor)),
+  ];
+  const where = conditions.length === 0 ? "" : ` WHERE ${conditions.join(" AND ")}`;
   const parameters = rowUids === null ? [] : rowUids.map((uid) => String(uid));
 
   const raw = await executor.all(rowStatement(`SELECT ${projection} FROM "${String(table)}"${where}`, parameters));
@@ -237,7 +247,7 @@ function decodeRow(
     raw,
     descriptor.fields,
     (field, raw) => raw[field.column],
-    (field) => (field as { readonly fallback?: unknown }).fallback,
+    (field) => field.fallback,
   );
   const liveness = raw[LIVENESS_COLUMN];
   return {
@@ -247,6 +257,46 @@ function decodeRow(
     liveness: (typeof liveness === "string" ? liveness : "live") as LivenessState,
     fields,
   };
+}
+
+/**
+ * Per §7.3, reports identity drift and per-table row count per required column.
+ * Runs after `reconcileClientSchema` to help diagnose schema mismatches.
+ */
+export async function reportDevModeSchemaDrift(
+  executor: AsyncSqlExecutor,
+  schema: SchemaDescriptor,
+  durable: ClientDurableState,
+): Promise<void> {
+  for (const line of summarizeUndeclaredDrift(schema, durable)) reportWeftDebug("schema", line);
+  for (const table of schema.tables) {
+    const required = requiredColumns(table);
+    if (required.length === 0) continue;
+    const total = await countRows(executor, table.table, []);
+    const visible = await countRows(executor, table.table, requiredColumnsSql(required));
+    const hidden = total - visible;
+    if (hidden <= 0) continue;
+    const responsible: string[] = [];
+    for (const column of required) {
+      const columnVisible = await countRows(executor, table.table, requiredColumnsSql([column]));
+      if (total - columnVisible > 0) responsible.push(column.column);
+    }
+    reportWeftDebug(
+      "schema",
+      `${String(table.table)}: ${String(hidden)} row(s) hidden by the row-hiding predicate (§7.11); ` +
+        `field(s) responsible: ${responsible.join(", ")}`,
+    );
+  }
+}
+
+async function countRows(executor: AsyncSqlExecutor, table: TableName, clauses: readonly string[]): Promise<number> {
+  const where = clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`;
+  const count = await executor.get({
+    sql: `SELECT COUNT(*) AS n FROM "${String(table)}"${where}`,
+    parameters: [],
+    decode: (row: SqlRow): number => Number(row["n"]),
+  });
+  return count ?? 0;
 }
 
 /**

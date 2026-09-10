@@ -31,7 +31,7 @@ import {
 } from "weftdb/client/query";
 import { buildSchemaDescriptor } from "weftdb/schema";
 import { defineSchema, S } from "weftdb/codegen/dsl";
-import type { Epoch, RelaySeq, RowUid, SchemaGeneration, ScopeId, WriterId } from "weftdb/core/protocol";
+import type { Epoch, RelaySeq, RowUid, ScopeId, WriterId } from "weftdb/core/protocol";
 import { openSqliteExecutor } from "weftdb/relay/storage/node-sqlite";
 import { asyncSqlExecutor } from "weftdb/shared/sql/executor";
 
@@ -229,7 +229,7 @@ test("unmounting releases the store subscription", async () => {
 
 test("useWeftDatabase says which provider is missing when there is none above it", async () => {
   function Orphan(): ReactNode {
-    return createElement("span", null, String(useWeftDatabase().schema.schemaHash));
+    return createElement("span", null, String(useWeftDatabase().schema.artifactHash));
   }
 
   const view = await render(createElement(Boundary, null, createElement(Orphan)));
@@ -275,8 +275,6 @@ const BASE_STATUS: SyncStatus = {
   quarantinedCount: 0,
   cursor: 0 as RelaySeq,
   epoch: "e-1" as Epoch,
-  schemaGeneration: 1 as SchemaGeneration,
-  schemaRefusal: null,
   writerId: "w-1" as WriterId,
 };
 
@@ -304,7 +302,7 @@ function statusSource(): StatusSource {
       watch: async () => undefined,
       unwatch: () => undefined,
     },
-    schema: { schemaHash: "hash-1" },
+    schema: { artifactHash: "hash-1" },
     status: () => ({ ...fields }),
     observeStatus: (listener: () => void) => {
       listeners.add(listener);

@@ -1,23 +1,8 @@
 /** Production glue around the deterministic relay protocol core. */
 
-import type {
-  AuthContext,
-  RelayEffect,
-  RelayEvent,
-  RelayProtocol,
-  RelayState,
-  RelayTransition,
-} from "../core/relay/index.ts";
+import type { AuthContext, RelayEffect, RelayProtocol, RelayState, RelayTransition } from "../core/relay/index.ts";
 import { scopeKey } from "../core/relay/index.ts";
-import type {
-  ClientEnvelope,
-  ClientId,
-  RelayEnvelope,
-  SchemaHash,
-  SchemaVersion,
-  ScopeId,
-  SessionId,
-} from "../core/protocol/index.ts";
+import type { ClientEnvelope, ClientId, RelayEnvelope, ScopeId, SessionId } from "../core/protocol/index.ts";
 import type { LinearizableStore } from "./persistence/index.ts";
 
 export interface Authenticator<Credential = unknown> {
@@ -167,27 +152,6 @@ export class RelayRuntime<Credential = unknown> {
       return asWrite(transition);
     });
     if (advanced !== null) this.deps.onAdvance?.(advanced, NO_MOVER);
-  }
-
-  /**
-   * §7.7 schema rollback: authority-changing, so it uses the same serialized
-   * boundary as other writes (§7.5). The core requires an already-registered
-   * (version, hash) pair and pins the selection.
-   */
-  async rollbackSchema(scopeId: ScopeId, schemaVersion: SchemaVersion, schemaHash: SchemaHash): Promise<void> {
-    await this.writeStep((nowMs) => ({
-      kind: "operator_schema_rollback",
-      scopeId,
-      schemaVersion,
-      schemaHash,
-      nowMs,
-    }));
-  }
-
-  /** Runs a state-changing admin transition and discards its effects. */
-  private async writeStep(makeEvent: (nowMs: number) => RelayEvent): Promise<void> {
-    const nowMs = this.deps.nowMs();
-    await this.deps.store.writeSerialized((state) => asWrite(this.deps.core.step(state, makeEvent(nowMs))));
   }
 
   /**

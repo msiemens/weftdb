@@ -14,7 +14,7 @@ import { Database } from "./database.ts";
 
 export class WeftOpenError extends Error {
   constructor(
-    readonly reason: "schema_mismatch" | "conflicting_options",
+    readonly reason: "artifact_mismatch" | "conflicting_options",
     detail: string,
   ) {
     super(detail);
@@ -69,10 +69,8 @@ export function configureClient<S extends SchemaShape>(config: ClientConfig): We
     async open(scopeId: ScopeId | string, options: OpenOptions = {}): Promise<WeftDatabase<S>> {
       const identity: DatabaseIdentity = { namespace, scopeId: String(scopeId) };
       const schema = config.schema(scopeId as ScopeId);
-      // Composing the schema hash into the key gives a stale-schema HMR
-      // reload a fresh entry under a new key, avoiding a race to evict a
-      // live one a concurrent opener may still be creating.
-      const key = weftDatabaseKey(identity.scopeId, identity.namespace) + KEY_SEP + schema.schemaHash;
+      // Fresh key per artifact hash; prevents concurrent cache eviction.
+      const key = weftDatabaseKey(identity.scopeId, identity.namespace) + KEY_SEP + schema.artifactHash;
 
       const handle = await pool.acquire(
         key,

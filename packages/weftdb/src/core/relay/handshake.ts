@@ -2,7 +2,6 @@ import type { DeviceTxnSeq, HandshakeRequest, HandshakeResponse, WriterId } from
 
 import { applyAckWatermark } from "./commit.ts";
 import { scopeKey, writerKey } from "./keys.ts";
-import { applySchemaVerdict, schemaHandshake } from "./schema.ts";
 import { asCreatorRowSeq, asDeviceTxnSeq, asWriterFence } from "./sequences.ts";
 import type { RelayState, ScopeState, WriterState } from "./types.ts";
 
@@ -25,7 +24,6 @@ import type { RelayState, ScopeState, WriterState } from "./types.ts";
  * `writer_state_diverged` does not decide its fate. The request carries no
  * fence, so acquisition stands in for one: a rolled-back clone that is not
  * taking authority cannot drop receipts a healthy copy has yet to finalize.
- * The schema verdict does not gate it, as in §3.7.
  *
  * `retiredWriter` is the rotation carrier, and it is admitted only for a
  * writer the relay has already retired. §2.12 forbids the client transmitting
@@ -69,24 +67,16 @@ function applyHandshakeClaim(
 }
 
 /**
- * §3.6 authority change runs inside the serialized relay write path: re-read
- * the scope, validate epoch/schema, re-read the writer, increment
- * `writer.fence`, commit, return the new fence. A competing mutation
- * serializes either before or after that authority change.
- *
- * Each `HandshakeResponse.disposition` below is derived from a rule cited
- * inline. Fence acquisition is driven by those rules.
+ * §3.6 authority change runs inside the serialized relay write path. Each
+ * disposition below is derived from the rule cited inline.
  */
 export function relayHandshake(
   state0: RelayState,
-  scope0: ScopeState,
+  scope: ScopeState,
   req: HandshakeRequest,
   sessionId: HandshakeResponse["sessionId"],
   nowMs: number,
 ): { readonly state: RelayState; readonly response: HandshakeResponse } {
-  const verdict = schemaHandshake(scope0, req.schemaVersion, req.schemaHash);
-  const scope = applySchemaVerdict(scope0, verdict, req.schemaVersion, req.schemaHash);
-
   // The fence advance below reads the acknowledged record, so one writer
   // record carries both writes.
   const state = handshakeAck(state0, scope, req);
@@ -156,8 +146,6 @@ export function relayHandshake(
 
   // Priority order only (see the function note).
   const disposition: HandshakeResponse["disposition"] = (() => {
-    // §7.6 a client whose schema identity the relay refuses may not proceed.
-    if (!verdict.ok) return "schema_mismatch";
     // §3.5 / §5.16 across an epoch replacement nothing is comparable.
     if (req.cursorEpoch !== null && req.cursorEpoch !== scope.epoch) return "epoch_changed";
     // §3.7 / §3.18 recovery must restart from a new writer.
@@ -178,16 +166,8 @@ export function relayHandshake(
     response: {
       kind: "handshake",
       disposition,
-      // §7.5. `disposition` says the client may not proceed; this says why,
-      // so the application can distinguish "upgrade this build" from "an
-      // operator has pinned a rollback" (§7.7) instead of queueing writes
-      // in silence.
-      schemaRefusal: verdict.ok ? null : verdict.error,
       sessionId,
       epoch: scope.epoch,
-      schemaVersion: scope.schemaVersion,
-      schemaHash: scope.schemaHash,
-      schemaGeneration: scope.schemaGeneration,
       relaySeq: scope.relaySeq,
       tombstoneFloorSeq: scope.tombstoneFloorSeq,
       writer: responseWriter,

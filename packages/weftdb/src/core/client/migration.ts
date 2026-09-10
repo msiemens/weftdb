@@ -239,8 +239,8 @@ export function recoverAmbiguous(
   if (!isRecoverable(intent.reason)) return null;
   if (intent.ops.length === 0) return null;
   if (!recoverSafe(intent.ops, durable)) return null;
-  const { writerEpoch, schemaGeneration } = durable;
-  if (writerEpoch === null || schemaGeneration === null) return null;
+  const { writerEpoch } = durable;
+  if (writerEpoch === null) return null;
 
   let nextCreatorRowSeq = durable.nextCreatorRowSeq as number;
   let previous: Hlc | null = emissionFloor(durable);
@@ -265,7 +265,6 @@ export function recoverAmbiguous(
     deviceTxnSeq: durable.nextDeviceTxnSeq,
     txnId: ids.txnId,
     authoredEpoch: writerEpoch,
-    authoredSchemaGeneration: schemaGeneration,
     ops,
   });
 

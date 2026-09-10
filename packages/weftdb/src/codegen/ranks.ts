@@ -108,7 +108,7 @@ function generateOneRankHelper(
     `}`,
     "",
     `function ${decodeNeighbor}(row: MaterializedRow): ${neighbor} {`,
-    `  return { rowUid: row.rowUid, rank: weftField(row, ${tableKey}, ${JSON.stringify(fieldName)}, "string", false, null, undefined) as string };`,
+    `  return { rowUid: row.rowUid, rank: weftField(row, ${tableKey}, ${JSON.stringify(fieldName)}, "string", undefined) as string };`,
     `}`,
     "",
     `function ${neighborsQuery}(scopeValue: ${scopeValueType}): ReactiveSqlQuery {`,

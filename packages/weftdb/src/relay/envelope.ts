@@ -21,9 +21,6 @@ import type {
   RelaySeq,
   RequestId,
   RetireWriterRequest,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   SemanticAttemptBody,
   SessionClientBody,
@@ -97,8 +94,6 @@ function parseHandshakeRequest(value: unknown): HandshakeRequest {
     kind: "handshake",
     scopeId: str(v.scopeId, "handshake.scopeId") as ScopeId,
     installationId: str(v.installationId, "handshake.installationId") as InstallationId,
-    schemaVersion: num(v.schemaVersion, "handshake.schemaVersion") as SchemaVersion,
-    schemaHash: str(v.schemaHash, "handshake.schemaHash") as SchemaHash,
     cursorEpoch: orNull(v.cursorEpoch, "handshake.cursorEpoch", (e, c) => str(e, c) as Epoch),
     lastRelaySeq: orNull(v.lastRelaySeq, "handshake.lastRelaySeq", (s, c) => num(s, c) as RelaySeq),
     acquireWriterFence: bool(v.acquireWriterFence, "handshake.acquireWriterFence"),
@@ -116,7 +111,6 @@ function parseAttemptBody(value: unknown): SemanticAttemptBody {
     txnId: str(v.txnId, "attempt.txnId") as TxnId,
     attemptNo: num(v.attemptNo, "attempt.attemptNo") as AttemptNo,
     authoredEpoch: str(v.authoredEpoch, "attempt.authoredEpoch") as Epoch,
-    authoredSchemaGeneration: num(v.authoredSchemaGeneration, "attempt.authoredSchemaGeneration") as SchemaGeneration,
   };
   if (v.kind === "mutation") {
     // §3.21: the container is validated here; each op's own shape is
@@ -153,7 +147,6 @@ function parsePullRequest(v: { readonly [key: string]: unknown }): PullRequest {
   return {
     kind: "pull",
     epoch: str(v.epoch, "pull.epoch") as Epoch,
-    schemaGeneration: orNull(v.schemaGeneration, "pull.schemaGeneration", (g, c) => num(g, c) as SchemaGeneration),
     fromSeq: num(v.fromSeq, "pull.fromSeq") as RelaySeq,
   };
 }
@@ -162,7 +155,6 @@ function parseSnapshotRequest(v: { readonly [key: string]: unknown }): SnapshotR
   return {
     kind: "snapshot",
     epoch: str(v.epoch, "snapshot.epoch") as Epoch,
-    schemaGeneration: orNull(v.schemaGeneration, "snapshot.schemaGeneration", (g, c) => num(g, c) as SchemaGeneration),
   };
 }
 

@@ -9,10 +9,10 @@
  */
 
 import type { LocalMutationCommit, LocalMutationOp } from "../core/client/index.ts";
-import type { InstallationId, RowUid, TableName } from "../core/protocol/index.ts";
+import type { FieldName, InstallationId, RowUid, TableName } from "../core/protocol/index.ts";
 import type { ClientTxnCommitResult, ClientTxnPreviewRow } from "./runtime.ts";
 import type { MaterializedRow, QueryContext, ReactiveSqlQuery } from "./query/index.ts";
-import type { SchemaDescriptor, SchemaShape, TableOf, RowOf, FieldOf } from "./schema.ts";
+import type { SchemaDescriptor, SchemaShape, TableOf, RowOf, WriteRowOf, FieldOf } from "./schema.ts";
 import {
   DEFAULT_CLIENT_TRANSACTION_MS,
   MutationError,
@@ -166,7 +166,7 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
 
   // ---- mutations (§7.13) -----------------------------------------------
 
-  async create<T extends TableOf<S>>(table: T, openingFields: Partial<RowOf<S, T>>): Promise<CreateCommit> {
+  async create<T extends TableOf<S>>(table: T, openingFields: Partial<WriteRowOf<S, T>>): Promise<CreateCommit> {
     this.assertWritable();
     const ops = this.createOps(table, openingFields);
     if (this.ambient !== null) {
@@ -207,7 +207,7 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
     table: T,
     rowUid: RowUid,
     field: F,
-    value: RowOf<S, T>[F],
+    value: WriteRowOf<S, T>[F],
   ): Promise<MutationCommit> {
     this.assertWritable();
     const op = this.setOp(table, rowUid, field, value);
@@ -244,7 +244,11 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
     });
   }
 
-  async update<T extends TableOf<S>>(table: T, rowUid: RowUid, fields: Partial<RowOf<S, T>>): Promise<MutationCommit> {
+  async update<T extends TableOf<S>>(
+    table: T,
+    rowUid: RowUid,
+    fields: Partial<WriteRowOf<S, T>>,
+  ): Promise<MutationCommit> {
     this.assertWritable();
     const ops = this.updateOps(table, rowUid, fields);
     if (ops.length === 0) {
@@ -353,18 +357,30 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
   private createOps(table: string, openingFields: object): LocalMutationOp[] {
     const descriptor = this.requireTable(table);
     const fields: OpeningField[] = [];
+    const supplied = new Set<string>();
     for (const [name, value] of Object.entries(openingFields)) {
       if (value === undefined) continue;
-      const field = descriptor.fields.find((f) => String(f.field) === name);
+      supplied.add(name);
+      const field = descriptor.fields.find((f) => f.column === name);
       if (field === undefined) {
         throw new MutationError({
           kind: "schema_violation",
           detail: `${String(table)} has no field ${name}`,
         });
       }
+      this.assertEnumValue(table, field, value);
       fields.push({
         field: field.field,
         value: field.codec.encode(value),
+        mode: field.merge === "diff3" ? "exact_base" : "lww",
+      });
+    }
+    // Per §7.3, a non-nullable field's default reaches the wire on create.
+    for (const field of descriptor.fields) {
+      if (field.nullable || field.fallback === undefined || supplied.has(field.column)) continue;
+      fields.push({
+        field: field.field,
+        value: field.codec.encode(field.fallback),
         mode: field.merge === "diff3" ? "exact_base" : "lww",
       });
     }
@@ -379,7 +395,7 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
         detail: `${String(table)} is a log; its rows cannot be set`,
       });
     }
-    const declared = descriptor.fields.find((f) => String(f.field) === String(field));
+    const declared = descriptor.fields.find((f) => f.column === field);
     if (declared === undefined) {
       throw new MutationError({
         kind: "schema_violation",
@@ -392,6 +408,7 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
         detail: `${String(table)}.${String(field)} is immutable (§7.2)`,
       });
     }
+    this.assertEnumValue(table, declared, value);
     return {
       kind: "set",
       target: this.targetOf(descriptor.table, rowUid),
@@ -399,6 +416,21 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
       value: declared.codec.encode(value),
       mode: declared.merge === "diff3" ? "exact_base" : "lww",
     };
+  }
+
+  /** Per §7.3, the write side stays closed at runtime. */
+  private assertEnumValue(
+    table: string,
+    field: SchemaDescriptor["tables"][number]["fields"][number],
+    value: unknown,
+  ): void {
+    if (field.values === undefined) return;
+    if (typeof value !== "string" || !field.values.includes(value)) {
+      throw new MutationError({
+        kind: "schema_violation",
+        detail: `${String(table)}.${field.column} must be one of ${field.values.join(", ")}`,
+      });
+    }
   }
 
   private updateOps(table: string, rowUid: RowUid, fields: object): LocalMutationOp[] {
@@ -411,7 +443,7 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
     }
     const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
     for (const [name] of entries) {
-      const declared = descriptor.fields.find((f) => String(f.field) === name);
+      const declared = descriptor.fields.find((f) => f.column === name);
       if (declared === undefined) {
         throw new MutationError({
           kind: "schema_violation",
@@ -577,10 +609,11 @@ function rowOfSnapshot<S extends SchemaShape>(
 ): RowOf<S, TableOf<S>> {
   const row: Record<string, unknown> = {};
   for (const field of descriptor.fields) {
-    if (snapshot.fields.has(field.field)) {
-      row[String(field.field)] = snapshot.fields.get(field.field);
+    const local = field.column as FieldName;
+    if (snapshot.fields.has(local)) {
+      row[field.column] = snapshot.fields.get(local);
     } else if ((field as { readonly fallback?: unknown }).fallback !== undefined) {
-      row[String(field.field)] = (field as { readonly fallback?: unknown }).fallback;
+      row[field.column] = (field as { readonly fallback?: unknown }).fallback;
     }
   }
   return row;

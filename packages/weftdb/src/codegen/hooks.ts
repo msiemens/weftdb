@@ -13,6 +13,7 @@
 
 import { assertDistinctGeneratedNames, assertDistinctRelationshipNames } from "./index.ts";
 import { decodedTsType, jsonTypeImports, propertyName, typeName, usesTemporalInstant } from "./shared.ts";
+import { requiredColumns, type RequiredColumn } from "../client/schema.ts";
 import type { CollectionDefinition, RelationshipDefinition, SchemaDefinition } from "./dsl.ts";
 
 export interface HookOptions {
@@ -38,9 +39,14 @@ export function generateHooks(schema: SchemaDefinition, options: HookOptions): s
   assertDistinctGeneratedNames(schema);
   assertDistinctRelationshipNames(schema);
 
-  const perTable = Object.entries(schema.collections).map(([tableName, collection]) =>
-    generateTableHook(tableName, collection),
-  );
+  const perTable = Object.entries(schema.collections).map(([tableName, collection]) => {
+    const fields = Object.entries(collection.fields).map(([column, field]) => ({
+      column,
+      nullable: field.nullable,
+      ...(field.default === undefined ? {} : { fallback: field.default }),
+    }));
+    return generateTableHook(tableName, collection, requiredColumns({ fields }));
+  });
 
   const relationshipImports = new Set<string>();
   const joins = Object.entries(schema.collections).flatMap(([tableName, collection]) =>
@@ -111,7 +117,19 @@ function predicateDefaults(
   return entries;
 }
 
-function generateTableHook(tableName: string, collection: CollectionDefinition): string {
+/** Literal `RequiredColumn[]` source, baked at generate time like `defaultsMap`. */
+function requiredColumnsLiteral(required: readonly RequiredColumn[]): string {
+  const entries = required
+    .map((column) => `{ column: ${JSON.stringify(column.column)}, hasDefault: ${String(column.hasDefault)} }`)
+    .join(", ");
+  return `[${entries}]`;
+}
+
+function generateTableHook(
+  tableName: string,
+  collection: CollectionDefinition,
+  required: readonly RequiredColumn[],
+): string {
   const table = typeName(tableName, "");
   const rowType = typeName(tableName, "Row");
   const decodeFn = `decode${rowType}`;
@@ -121,11 +139,10 @@ function generateTableHook(tableName: string, collection: CollectionDefinition):
   const fields = Object.entries(collection.fields);
   const rowFields = fields.map(([name, field]) => `  readonly ${propertyName(name)}: ${decodedTsType(field)};`);
   const decodeFields = fields.map(([name, field]) => {
-    const allowed = field.values === undefined ? "null" : JSON.stringify(field.values);
     const fallback = field.default === undefined ? "undefined" : JSON.stringify(field.default);
     return (
       `    ${propertyName(name)}: weftField(row, ${JSON.stringify(tableName)}, ${JSON.stringify(name)}, ` +
-      `${JSON.stringify(runtimeType(field))}, ${String(field.nullable === true)}, ${allowed}, ${fallback}) as ${decodedTsType(field)},`
+      `${JSON.stringify(runtimeType(field))}, ${fallback}) as ${decodedTsType(field)},`
     );
   });
   const refineType = `(qb: RowUidQuery<Database, ${JSON.stringify(tableName)}>) => RowUidQuery<Database, ${JSON.stringify(tableName)}>`;
@@ -152,7 +169,7 @@ function generateTableHook(tableName: string, collection: CollectionDefinition):
     "",
     `// Every \`${tableName}\` row uid in a stable order.`,
     `function ${buildFn}(narrow?: ${refineType}): ReactiveSqlQuery {`,
-    `  const base = compileOnlyKyselyWithDefaults<Database>(${defaultsName})`,
+    `  const base = compileOnlyKyselyWithDefaults<Database>(${defaultsName}, ${JSON.stringify(tableName)}, ${requiredColumnsLiteral(required)})`,
     `    .selectFrom(${JSON.stringify(tableName)})`,
     `    .select("_weft_row_uid") as RowUidQuery<Database, ${JSON.stringify(tableName)}>;`,
     `  const narrowed = narrow === undefined ? base : narrow(base);`,

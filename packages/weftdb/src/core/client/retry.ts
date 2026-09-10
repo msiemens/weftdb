@@ -16,7 +16,6 @@ import type {
   Hlc,
   MutationOp,
   PendingValueSource,
-  SchemaGeneration,
   SemanticAttemptBody,
 } from "../protocol/index.ts";
 
@@ -138,7 +137,6 @@ function headerFrom(body: SemanticAttemptBody, attemptNo: AttemptNo) {
     txnId: body.txnId,
     attemptNo,
     authoredEpoch: body.authoredEpoch,
-    authoredSchemaGeneration: body.authoredSchemaGeneration,
   };
 }
 
@@ -588,36 +586,6 @@ export function retryRestamp(
     moved,
     config,
   );
-}
-
-/**
- * §7.5 / §7.6 / §7.7. `schema_generation_changed` on a push is a §3.10
- * non-outcome error, so the slot binding does not move. Same slot, same
- * attempt number, `authored_schema_generation` re-stamped to the generation
- * a later handshake granted.
- */
-export function retryStaleSchemaGeneration(
-  durable: ClientDurableState,
-  id: string,
-  txn: PendingTransaction,
-  currentGeneration: SchemaGeneration,
-  config: ClientAuthoringConfig,
-): ClientDurableState | null {
-  const attempt = currentAttempt(txn);
-  if (attempt === null) return null;
-  const body = attempt.semanticBody;
-  if (body.authoredSchemaGeneration === currentGeneration) return null;
-
-  const attemptNo = nextAttemptForSlot(txn);
-  if (attemptNo === null) return null;
-
-  const header = { ...headerFrom(body, attemptNo), authoredSchemaGeneration: currentGeneration };
-  const nextBody: SemanticAttemptBody =
-    body.kind === "mutation"
-      ? { ...header, kind: "mutation", ops: body.ops }
-      : { ...header, kind: "abort", reason: body.reason };
-
-  return withPendingTxn(durable, id, withAttempt(txn, nextBody, config));
 }
 
 // =====================================================================

@@ -53,10 +53,7 @@ import type {
   RelaySeq,
   RequestId,
   RowUid,
-  SchemaGeneration,
   RowRecord,
-  SchemaHash,
-  SchemaVersion,
   SemanticAttemptBody,
   SessionId,
   TombstoneSeq,
@@ -76,6 +73,7 @@ import {
   rowKey,
   type WorldCommand,
   type WorldInvariant,
+  type WorldModel,
   type WorldState,
 } from "./world.ts";
 import type { ClientEnvelope } from "../../packages/weftdb/src/core/protocol/messages.ts";
@@ -85,6 +83,7 @@ import {
   craftPush,
   craftPushEnvelope,
   createInitialWorld,
+  decodeCanonical,
   DEFAULT_WORLD_CONFIG,
   demoAuthoringConfig,
   demoLocalMutationModel,
@@ -101,8 +100,21 @@ import {
   TABLE,
   valueDigest,
   type DemoMutation,
+  type WorldConfig,
 } from "./world.fixtures.ts";
-import { createWorldInvariants, FACTORIES_FOR_TESTING, INVARIANTS_FOR_TESTING } from "./world.invariants.ts";
+import {
+  createWorldInvariants,
+  FACTORIES_FOR_TESTING,
+  INVARIANTS_FOR_TESTING,
+  visibleRows,
+} from "./world.invariants.ts";
+import {
+  clientCoreFor as multiSchemaClientCoreFor,
+  clientSchemas as multiSchemaClientSchemas,
+  NARROW_CLIENT_IDS,
+  narrowSchemaDescriptor,
+  WIDE_CLIENT_ID,
+} from "./world.multi-schema.ts";
 import { drawsArbitrary, type Draw } from "./world.arbitraries.ts";
 import { fuzz, parseFuzzArgs } from "./world.fuzz.ts";
 import { fuzzCell, searchCell, shrinkViolation } from "./world.harness.ts";
@@ -114,13 +126,7 @@ import {
 } from "./world.fuzz.trace.ts";
 import { formatRun, runDraws, runFailed } from "./world.run.ts";
 import { initialHistory, stepHistory } from "./world.history.ts";
-import {
-  buildMutationFixture,
-  groundedEpoch,
-  groundedSchemaGeneration,
-  MUTATION_CASES,
-  runMutation,
-} from "./world.mutation.ts";
+import { buildMutationFixture, groundedEpoch, MUTATION_CASES, runMutation } from "./world.mutation.ts";
 
 const clientCore = createClientProtocol({ authoring: demoAuthoringConfig });
 const relayCore = createRelayProtocol(relayConfigFrom(DEFAULT_WORLD_CONFIG));
@@ -245,13 +251,9 @@ describe("world model properties", () => {
   });
 
   /**
-   * §7.1 / §7.2, §8.30. The relay stores no interpreted copy of a merge
-   * declaration; its only relay-visible effect is which universal primitive
-   * the client emits. Two field registers in identical states must receive
-   * identical verdicts for an identical op, even though one field is
-   * declared `lww` and the other `diff3`. Both registers must actually be in
-   * the same state or the comparison says nothing. Vacuous while no writer
-   * and no live row have been reached.
+   * Per §7.1 and §7.2, field registers in identical states receive identical
+   * verdicts regardless of merge strategy. The comparison is vacuous until a
+   * live row and writer are reached.
    */
   test("the relay is blind to which fields the client schema declares diff3", () => {
     fc.assert(
@@ -334,7 +336,6 @@ function injectPush(
     txnId: "txn:probe" as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: world.relay.scopes[String(SCOPE_ID)].epoch,
-    authoredSchemaGeneration: world.relay.scopes[String(SCOPE_ID)].schemaGeneration,
     kind: "mutation" as const,
     ops: [
       {
@@ -912,35 +913,6 @@ describe("invariant negatives", () => {
     holds(factory, withRelay(freshWorld(), { writers: { [W_KEY]: writerState() }, receipts: foreignReceipts }));
   });
 
-  test("inv_schema_selection_is_registered [§7.5]", () => {
-    const w = withScope(freshWorld(), {
-      schemaVersion: 7 as SchemaVersion,
-      schemaHash: "sha-v7" as SchemaHash,
-    });
-    fires(INVARIANTS_FOR_TESTING.inv_schema_selection_is_registered, w, "not in the registry");
-  });
-
-  test("inv_pinned_selection_stable [§7.7]", () => {
-    const w = withScope(freshWorld(), {
-      schemaPinned: true,
-      pinnedVersion: 1 as SchemaVersion,
-      schemaVersion: 1 as SchemaVersion,
-    });
-    holds(INVARIANTS_FOR_TESTING.inv_pinned_selection_stable, w);
-
-    const drifted = withScope(freshWorld(), {
-      schemaPinned: true,
-      pinnedVersion: 1 as SchemaVersion,
-      schemaVersion: 2 as SchemaVersion,
-      schemaHash: "sha-v2" as SchemaHash,
-      schemaRegistry: {
-        "1": { hash: "sha-v1" as SchemaHash, firstGeneration: 1 as never },
-        "2": { hash: "sha-v2" as SchemaHash, firstGeneration: 1 as never },
-      },
-    });
-    fires(INVARIANTS_FOR_TESTING.inv_pinned_selection_stable, drifted, "currently selects");
-  });
-
   test("inv_equal_version_agrees [§5.11, §5.12, §8.9]", () => {
     const base = freshWorld();
     const clientKey = Object.keys(base.clients).sort()[0];
@@ -1504,6 +1476,46 @@ describe("invariant negatives", () => {
     fires(INVARIANTS_FOR_TESTING.inv_converged, w, "is missing row");
   });
 
+  test("inv_visible_converged [§7.11, cites inv_converged for raw shadow agreement]", () => {
+    const base = freshWorld();
+    const [keyA, keyB] = Object.keys(base.clients).sort();
+    const withTitle = (client: ClientState, value: string): ClientState => ({
+      ...client,
+      durable: {
+        ...client.durable,
+        shadow: {
+          epoch: INITIAL_EPOCH,
+          rows: { r: liveRow() },
+          fields: { f: fieldRecord({ value: canonical(value) }) },
+        },
+      },
+    });
+
+    const disagreeing: WorldState = {
+      ...base,
+      clients: {
+        ...base.clients,
+        [keyA]: withTitle(base.clients[keyA], "alpha"),
+        [keyB]: withTitle(base.clients[keyB], "beta"),
+      },
+    };
+    fires(
+      FACTORIES_FOR_TESTING.makeVisibleConverged(DEFAULT_WORLD_CONFIG),
+      disagreeing,
+      "disagree on visible field title",
+    );
+
+    const agreeing: WorldState = {
+      ...base,
+      clients: {
+        ...base.clients,
+        [keyA]: withTitle(base.clients[keyA], "alpha"),
+        [keyB]: withTitle(base.clients[keyB], "alpha"),
+      },
+    };
+    holds(FACTORIES_FOR_TESTING.makeVisibleConverged(DEFAULT_WORLD_CONFIG), agreeing);
+  });
+
   test("inv_no_split_transaction [§8.24]", () => {
     const base = freshWorld();
     const clientKey = Object.keys(base.clients).sort()[0];
@@ -1583,63 +1595,6 @@ describe("invariant negatives", () => {
       w,
       "never had an epoch confirmed yet holds authored transaction",
     );
-  });
-
-  /**
-   * §7.5. Authoring now holds the intent when a client has a confirmed epoch
-   * and no schema generation (writer fenced, schema refused). The violating
-   * state is assembled the other way. Author through the core, then remove
-   * the generation. The attempt is real, stamped by `mutation.ts`.
-   */
-  test("inv_no_ungrounded_schema_generation_stamp [§2.3, §7.5, §7.6]", () => {
-    const base = freshWorld();
-    const clientKey = String(GROUNDED_CLIENT_IDS[0]);
-    const authored = authorLocally(
-      base.clients[clientKey],
-      { kind: "create_row", field: "title" as FieldName, value: "a" },
-      base.nowMs,
-    );
-    assert.strictEqual(
-      Object.keys(authored.durable.pendingTransactions).length,
-      1,
-      "the fixture authored nothing, so this negative would pass vacuously",
-    );
-    const stripped = clientCore.hydrate({
-      ...authored.durable,
-      schemaGeneration: null,
-    });
-    const w: WorldState = {
-      ...base,
-      clients: { ...base.clients, [clientKey]: stripped },
-    };
-    fires(INVARIANTS_FOR_TESTING.inv_no_ungrounded_schema_generation_stamp, w, "authored transaction");
-  });
-
-  /**
-   * Through the real path: a client with no schema generation holds.
-   * Authoring would stamp a generation no relay issued.
-   */
-  test("§2.12 a client with no negotiated schema generation holds rather than authors", () => {
-    const base = freshWorld();
-    const clientKey = String(GROUNDED_CLIENT_IDS[0]);
-    const ungrounded = clientCore.hydrate({
-      ...base.clients[clientKey].durable,
-      schemaGeneration: null,
-    });
-    const mutated = authorLocally(
-      ungrounded,
-      { kind: "create_row", field: "title" as FieldName, value: "a" },
-      base.nowMs,
-    );
-    assert.strictEqual(
-      Object.keys(mutated.durable.pendingTransactions).length,
-      0,
-      "an attempt was stamped with a generation no relay ever issued",
-    );
-    assert.strictEqual(Object.keys(mutated.durable.heldIntents).length, 1);
-    // The epoch is grounded here, so this passes only because §7.5's two
-    // outcomes are checked separately, not one standing in for the other.
-    assert.notStrictEqual(mutated.durable.writerEpoch, null);
   });
 
   /**
@@ -1775,8 +1730,6 @@ describe("world command coverage", () => {
               kind: "handshake",
               scopeId: SCOPE_ID,
               installationId: "inst-c1" as never,
-              schemaVersion: 1 as SchemaVersion,
-              schemaHash: "sha-v1" as SchemaHash,
               cursorEpoch: null,
               lastRelaySeq: null,
               // No writer to fence, so §3.6 has nothing to acquire.
@@ -1834,15 +1787,6 @@ describe("world command coverage", () => {
       newEpochByScope: {},
     });
     assert.match(rrBad.traceNotes.join("\n"), /NOT minted/);
-
-    // schema_rollback
-    const sr = model.step(rr.state, {
-      kind: "schema_rollback",
-      scopeId: SCOPE_ID,
-      schemaVersion: 1 as SchemaVersion,
-      schemaHash: "sha-v1" as SchemaHash,
-    });
-    assert.match(sr.traceNotes.join("\n"), /schema_rollback/);
   });
 });
 
@@ -1930,8 +1874,6 @@ describe("relay scenario (synthetic well-formed client)", () => {
           kind: "handshake",
           scopeId: SCOPE_ID,
           installationId: d.installationId,
-          schemaVersion: d.schemaVersion,
-          schemaHash: d.schemaHash,
           cursorEpoch: null,
           lastRelaySeq: null,
           acquireWriterFence: true,
@@ -1969,7 +1911,6 @@ describe("relay scenario (synthetic well-formed client)", () => {
       txnId: "txn:1" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: hs.epoch,
-      authoredSchemaGeneration: hs.schemaGeneration,
       kind: "mutation" as const,
       ops: [
         {
@@ -2155,8 +2096,6 @@ describe("relay scenario (synthetic well-formed client)", () => {
             kind: "handshake",
             scopeId: SCOPE_ID,
             installationId: d.installationId,
-            schemaVersion: d.schemaVersion,
-            schemaHash: d.schemaHash,
             cursorEpoch: null,
             lastRelaySeq: null,
             acquireWriterFence: true,
@@ -2192,7 +2131,6 @@ describe("relay scenario (synthetic well-formed client)", () => {
       txnId: "txn:stale" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: second.epoch,
-      authoredSchemaGeneration: second.schemaGeneration,
       kind: "mutation" as const,
       ops: [
         {
@@ -2486,7 +2424,6 @@ describe("client recovery scenarios (scripted)", () => {
       txnId: "T-merge" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: groundedEpoch(d),
-      authoredSchemaGeneration: groundedSchemaGeneration(d),
       kind: "mutation",
       ops: [
         {
@@ -2621,7 +2558,6 @@ describe("client recovery scenarios (scripted)", () => {
       txnId: "T-foreign" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: groundedEpoch(fenced),
-      authoredSchemaGeneration: groundedSchemaGeneration(fenced),
       kind: "mutation",
       ops: [
         {
@@ -2719,7 +2655,6 @@ describe("client recovery scenarios (scripted)", () => {
       txnId: "T-retry" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: groundedEpoch(fenced),
-      authoredSchemaGeneration: groundedSchemaGeneration(fenced),
       kind: "mutation",
       ops: [
         {
@@ -2767,7 +2702,6 @@ describe("client recovery scenarios (scripted)", () => {
       txnId: "T-pu" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: groundedEpoch(fenced),
-      authoredSchemaGeneration: groundedSchemaGeneration(fenced),
       kind: "mutation",
       ops: [
         {
@@ -3108,13 +3042,13 @@ describe("client recovery scenarios (scripted)", () => {
 
     // The key the third transaction still owns keeps its optimistic value.
     assert.strictEqual(
-      new TextDecoder().decode(finalized.overlay.fields[fieldKey(shared)].value),
+      decodeCanonical(finalized.overlay.fields[fieldKey(shared)].value),
       "second-shared",
       "§5.5 finalization destroyed a still-unsettled transaction's optimistic value",
     );
     // And the key nothing owns any more takes the authoritative one.
     assert.strictEqual(
-      new TextDecoder().decode(finalized.overlay.fields[fieldKey(solo)].value),
+      decodeCanonical(finalized.overlay.fields[fieldKey(solo)].value),
       "server-solo",
       "§5.5 a settled key was not reconciled to authoritative state",
     );
@@ -3145,7 +3079,6 @@ describe("client recovery scenarios (scripted)", () => {
       txnId: "T-skew" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: groundedEpoch(d),
-      authoredSchemaGeneration: groundedSchemaGeneration(d),
       kind: "mutation",
       ops: [
         {
@@ -3306,7 +3239,6 @@ describe("client recovery scenarios (scripted)", () => {
       txnId: "T-scan" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: groundedEpoch(d),
-      authoredSchemaGeneration: groundedSchemaGeneration(d),
       kind: "mutation",
       ops: [
         {
@@ -3398,7 +3330,6 @@ describe("client recovery scenarios (scripted)", () => {
       txnId: "T-div" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: groundedEpoch(d),
-      authoredSchemaGeneration: groundedSchemaGeneration(d),
       kind: "mutation",
       ops: [
         {
@@ -3502,10 +3433,9 @@ describe("client recovery scenarios (scripted)", () => {
 });
 
 // ===========================================================================
-// Genesis: a client that has never negotiated anything (§2.1, §7.5)
+// Genesis, a client that has never negotiated anything (§2.1)
 //
-// The world seeds `c3` from `client/bootstrap.ts`'s shape. The generated
-// sweep reaches both conditions (`w_genesis_*`); these say what each does.
+// Witnesses for this state are named `w_genesis_*`.
 // ===========================================================================
 
 /**
@@ -3528,14 +3458,12 @@ function newestToClient(world: WorldState) {
   return null;
 }
 
-describe("genesis client (§2.1, §7.5)", () => {
+describe("genesis client (§2.1)", () => {
   const GENESIS = String(GENESIS_CLIENT_IDS[0]);
 
   /**
-   * Epoch path through the ordinary machinery. §2.12 holds the write,
-   * §7.5's handshake grounds the client, and the held queue drains into a
-   * transaction stamped with the epoch the relay returned. The handshake
-   * is the client core's own request, delivered by the world.
+   * Per §2.12 and §3.6, a local mutation is held until the first handshake
+   * establishes an epoch, then authored into a transaction with that epoch.
    */
   test("§2.12 local mutation is held before the first handshake, and authored after it", () => {
     let drive: RelayDrive = {
@@ -3548,7 +3476,6 @@ describe("genesis client (§2.1, §7.5)", () => {
       null,
       "the world no longer seeds a genesis client; this scenario is meaningless without one",
     );
-    assert.strictEqual(Number(genesis0.schemaGeneration), 0);
 
     // --- a write arrives before anything has been negotiated ---------------
     drive = driveCommand(
@@ -3592,12 +3519,7 @@ describe("genesis client (§2.1, §7.5)", () => {
     assert.strictEqual(
       String(grounded.writerEpoch),
       String(scope.epoch),
-      "§7.5 the handshake did not ground the client's epoch",
-    );
-    assert.strictEqual(
-      Number(grounded.schemaGeneration),
-      Number(scope.schemaGeneration),
-      "§7.5 the handshake did not negotiate a schema generation",
+      "§3.6 the handshake did not ground the client's epoch",
     );
     assert.strictEqual(
       Object.keys(grounded.heldIntents).length,
@@ -3608,7 +3530,6 @@ describe("genesis client (§2.1, §7.5)", () => {
     assert.strictEqual(authored.length, 1, "the held intent produced no transaction");
     const body = authored[0].attempts[0].semanticBody;
     assert.strictEqual(String(body.authoredEpoch), String(scope.epoch));
-    assert.strictEqual(Number(body.authoredSchemaGeneration), Number(scope.schemaGeneration));
   });
 
   /**
@@ -3720,101 +3641,6 @@ describe("genesis client (§2.1, §7.5)", () => {
     assert.deepStrictEqual(
       grounded.overlay.fields[fieldKey({ ...address, field: "title" as FieldName })]?.value,
       canonical("offline"),
-    );
-  });
-
-  /**
-   * §7.5. `authoringPaused` has a disjunct on `schemaGeneration === null`,
-   * beside the epoch's rather than inside it. §7.5 adopts `schemaGeneration`
-   * on a compatible schema verdict and `writerEpoch` when the writer is
-   * fenced. `relayHandshake` fences the writer before it computes the
-   * disposition, independently of the schema verdict. A `schema_mismatch`
-   * handshake therefore returns a fence and an epoch while refusing the schema.
-   *
-   * Checking only the epoch would let authoring proceed. `mutation.ts` would
-   * stamp generation 0 into an attempt whose identity §3.8 has already
-   * fixed. No relay generation equals 0, so `relayPush` refuses it
-   * `schema_generation_changed` for the life of the record and §2.3 bricks
-   * that writer's sequence. Holding (§2.12) lets the write survive the upgrade.
-   *
-   * Not reached by the generated sweep. Every world client presents the one
-   * schema identity the scope starts with, so every handshake accepts the schema.
-   */
-  test("§7.6 a schema-refusing handshake still fences; the genesis client holds rather than stamping the never-negotiated generation", () => {
-    // A scope some newer build already advanced to v2. Reached by the
-    // relay's own `schemaHandshake`; this world's fixtures offer only one
-    // schema identity.
-    const relayAhead = withScope(freshWorld(), {
-      schemaVersion: 2 as SchemaVersion,
-      schemaHash: "sha-v2" as SchemaHash,
-      schemaGeneration: 2 as SchemaGeneration,
-      schemaRegistry: {
-        "1": { hash: "sha-v1" as SchemaHash, firstGeneration: 1 as SchemaGeneration },
-        "2": { hash: "sha-v2" as SchemaHash, firstGeneration: 2 as SchemaGeneration },
-      },
-    });
-
-    let world = model.step(relayAhead, {
-      kind: "client_event",
-      clientId: GENESIS_CLIENT_IDS[0],
-      event: { kind: "wake_sync", nowMs: relayAhead.nowMs },
-    }).state;
-    const request = newestToRelay(world);
-    assert.ok(request !== null);
-    world = model.step(world, { kind: "deliver", messageId: request.id }).state;
-
-    const response = newestToClient(world);
-    assert.ok(response !== null && response.envelope.kind === "handshake_envelope");
-    const hs = response.envelope.body;
-    assert.strictEqual(hs.disposition, "schema_mismatch");
-    assert.ok(hs.writer !== null, "the premise of this defect: §3.6 fences the writer even when it refuses the schema");
-
-    world = model.step(world, { kind: "deliver", messageId: response.id }).state;
-    const admitted = world.clients[GENESIS].durable;
-    assert.notStrictEqual(
-      admitted.writerEpoch,
-      null,
-      "the writer half was not adopted; the defect's precondition is gone",
-    );
-    assert.strictEqual(
-      admitted.schemaGeneration,
-      null,
-      "the schema half stayed unnegotiated, which is this state's whole premise",
-    );
-    // §2.12 the refusal is retained, so the application can say which one
-    // it is held behind rather than queueing writes in silence.
-    assert.strictEqual(admitted.schemaRefusal, "schema_mismatch");
-
-    // §7.5. Authoring is paused on the generation alone; the epoch is
-    // grounded here, so this passes only because the two are checked separately.
-    world = model.step(world, {
-      kind: "local_mutation",
-      clientId: GENESIS_CLIENT_IDS[0],
-      mutation: { kind: "create_row", field: "title" as FieldName, value: "a" },
-    }).state;
-    const heldState = world.clients[GENESIS].durable;
-    assert.strictEqual(
-      Object.keys(heldState.heldIntents).length,
-      1,
-      "the mutation was authored against a generation no relay ever issued",
-    );
-    assert.strictEqual(
-      Object.keys(heldState.pendingTransactions).length,
-      0,
-      "an attempt was allocated while the generation was still unnegotiated",
-    );
-
-    // Nothing to stamp means nothing to refuse: no push is even attempted, so
-    // §2.3 never bricks the writer's sequence behind a permanently dead slot.
-    world = model.step(world, {
-      kind: "client_event",
-      clientId: GENESIS_CLIENT_IDS[0],
-      event: { kind: "wake_sync", nowMs: world.nowMs },
-    }).state;
-    const outbound = newestToRelay(world);
-    assert.ok(
-      outbound === null || outbound.envelope.kind !== "session_envelope" || outbound.envelope.body.kind !== "push",
-      "a held intent must not reach the wire",
     );
   });
 });
@@ -4144,7 +3970,6 @@ describe("§7.1 adversary channel", () => {
     readonly writerId: WriterId;
     readonly writerFence: WriterFence;
     readonly epoch: Epoch;
-    readonly schemaGeneration: SchemaGeneration;
   }
 
   /** A client with a real, admitted handshake: a session and a registered writer. */
@@ -4157,7 +3982,6 @@ describe("§7.1 adversary channel", () => {
       writerId: fixture.durable.writerId,
       writerFence: fixture.writer.fence,
       epoch: fixture.scope.epoch,
-      schemaGeneration: fixture.scope.schemaGeneration,
     };
   }
 
@@ -4210,7 +4034,6 @@ describe("§7.1 adversary channel", () => {
       txnId: "seed-txn" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: f.epoch,
-      authoredSchemaGeneration: f.schemaGeneration,
       ops: [
         {
           kind: "create",
@@ -4249,7 +4072,6 @@ describe("§7.1 adversary channel", () => {
       txnId: "adv-txn:row-uid" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: f.epoch,
-      authoredSchemaGeneration: f.schemaGeneration,
       ops: [
         {
           kind: "create",
@@ -4276,7 +4098,6 @@ describe("§7.1 adversary channel", () => {
       txnId: "adv-txn:hlc-reuse" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: f.epoch,
-      authoredSchemaGeneration: f.schemaGeneration,
       ops: [
         {
           kind: "set",
@@ -4328,7 +4149,6 @@ describe("§7.1 adversary channel", () => {
         txnId,
         attemptNo: attemptNo as AttemptNo,
         authoredEpoch: f.epoch,
-        authoredSchemaGeneration: f.schemaGeneration,
         ops: stampTooLowOps,
       });
       const envelope = craftPushEnvelope(f.sessionId, requestId as RequestId, request);
@@ -4351,7 +4171,6 @@ describe("§7.1 adversary channel", () => {
       txnId: "adv-txn:slot-foreign" as TxnId,
       attemptNo: 1 as AttemptNo,
       authoredEpoch: f.epoch,
-      authoredSchemaGeneration: f.schemaGeneration,
       ops: stampTooLowOps,
     });
     const afterConflict = inject(
@@ -4375,7 +4194,6 @@ describe("§7.1 adversary channel", () => {
       txnId,
       attemptNo: 99 as AttemptNo,
       authoredEpoch: f.epoch,
-      authoredSchemaGeneration: f.schemaGeneration,
       ops: stampTooLowOps,
     });
     const afterProgression = inject(
@@ -4577,67 +4395,13 @@ const WITNESSES: readonly Witness[] = [
       ),
   },
   // -----------------------------------------------------------------------
-  // Genesis (§2.1, §7.5). The world seeds `c3` from `client/bootstrap.ts`:
-  // no confirmed epoch, no negotiated schema generation. These six
-  // witnesses show the state is reached; the last three show it is left
-  // again by the ordinary machinery.
+  // Genesis (§2.1) client without confirmed epoch
   // -----------------------------------------------------------------------
   {
     name: "w_genesis_epoch_unconfirmed",
     detail:
       "a client exists that has never had an epoch confirmed by a fenced handshake (§2.1, §3.5): unreachable before the world seeded a genesis client",
     hit: (w) => Object.values(w.clients).some((c) => c.durable.writerEpoch === null),
-  },
-  {
-    name: "w_genesis_schema_generation_unnegotiated",
-    detail: "a client exists that has never been granted a schema generation (§7.5)",
-    hit: (w) => Object.values(w.clients).some((c) => c.durable.schemaGeneration === null),
-  },
-  {
-    /**
-     * §7.5's defect state, and why the fix is a separate disjunct rather
-     * than folded into the epoch's: the epoch is grounded and the
-     * generation is not, so a client that checked only the epoch would
-     * author. Reached because `upgrade_client_schema` advances the scope
-     * and leaves the other devices refused.
-     */
-    name: "w_schema_refused_while_epoch_grounded",
-    detail:
-      "a client holds a confirmed epoch but has never been granted a schema generation (§7.5's two outcomes resolving apart)",
-    hit: (w) =>
-      Object.values(w.clients).some((c) => c.durable.writerEpoch !== null && c.durable.schemaGeneration === null),
-  },
-  {
-    name: "w_schema_refusal_reported",
-    detail:
-      "a client retained WHICH §7.5 refusal it is held behind, so the application can prompt an upgrade rather than queue writes silently (§2.12)",
-    hit: (w) => Object.values(w.clients).some((c) => c.durable.schemaRefusal !== null),
-  },
-  {
-    /**
-     * §2.12's fifth pause, and the one the genesis witnesses above cannot
-     * reach: the client was granted a generation and the relay then refused
-     * its build. §7.7 forbids unlearning the generation, so `schemaGeneration`
-     * stays set and only the refusal holds authoring.
-     */
-    name: "w_schema_refused_after_generation_granted",
-    detail:
-      "a client holds a generation an earlier handshake granted AND a §7.5 refusal of its current build, which is the rollout/rollback state, not genesis",
-    hit: (w) =>
-      Object.values(w.clients).some((c) => c.durable.schemaGeneration !== null && c.durable.schemaRefusal !== null),
-  },
-  {
-    name: "w_schema_hold_released",
-    detail:
-      "a client held on the schema half was later granted a generation and drained its held intent: the hold is escapable, not a dead end",
-    hit: (w) =>
-      Object.values(w.clients).some(
-        (c) =>
-          c.durable.schemaGeneration !== null &&
-          c.durable.schemaRefusal === null &&
-          Object.keys(c.durable.heldIntents).length === 0 &&
-          Object.keys(c.durable.pendingTransactions).length > 0,
-      ),
   },
   {
     name: "w_genesis_intent_held",
@@ -4674,20 +4438,11 @@ const WITNESSES: readonly Witness[] = [
   {
     name: "w_genesis_epoch_grounded",
     detail:
-      "a client seeded at genesis was grounded by a real handshake the model delivered (§7.5): the generator reaches the transition, not just the state",
+      "a client seeded at genesis was grounded by a real handshake the model delivered (§3.6): the generator reaches the transition, not just the state",
     hit: (w) =>
       GENESIS_CLIENT_IDS.some((id) => {
         const c = w.clients[String(id)];
         return c !== undefined && c.durable.writerEpoch !== null;
-      }),
-  },
-  {
-    name: "w_genesis_schema_generation_negotiated",
-    detail: "a client seeded at genesis adopted the relay's schema generation (§7.5 `schemaOk`)",
-    hit: (w) =>
-      GENESIS_CLIENT_IDS.some((id) => {
-        const c = w.clients[String(id)];
-        return c !== undefined && c.durable.schemaGeneration !== null;
       }),
   },
   {
@@ -5521,5 +5276,95 @@ describe("§2.12 an accepted local write survives its target being purged", () =
     const keys = openLocalKeys(held.durable);
     assert.strictEqual(keys.rows.size, 0, "a create with no usable reservation claimed a row identity");
     assert.strictEqual(keys.fields.size, 0);
+  });
+});
+
+// ===========================================================================
+// §7.2 per-client schema projection. The relay and client core are
+// schema-blind. `visibleRows` hides fields the client does not declare.
+// ===========================================================================
+
+function drainMultiSchema(worldModel: WorldModel<DemoMutation>, world: WorldState, maxRounds = 20): WorldState {
+  let w = world;
+  for (let round = 0; round < maxRounds && w.network.length > 0; round += 1) {
+    for (const message of [...w.network]) {
+      w = worldModel.step(w, { kind: "deliver", messageId: message.id }).state;
+    }
+  }
+  return w;
+}
+
+describe("§7.2 per-client schema projection", () => {
+  test("a narrow client's shadow holds a wide client's extra fields; its visible projection does not", () => {
+    const multiRelayCore = createRelayProtocol(relayConfigFrom(DEFAULT_WORLD_CONFIG));
+    const multiModel = createWorldModel<DemoMutation>({
+      clientCore,
+      relayCore: multiRelayCore,
+      localMutationModel: demoLocalMutationModel,
+      clientCoreFor: multiSchemaClientCoreFor,
+    });
+    const multiConfig: WorldConfig = { ...DEFAULT_WORLD_CONFIG, clientSchemas: multiSchemaClientSchemas };
+    const multiInvariants = createWorldInvariants(multiConfig);
+
+    let world = createInitialWorld((durable) => multiSchemaClientCoreFor(durable.clientId).hydrate(durable));
+
+    world = multiModel.step(world, {
+      kind: "local_mutation",
+      clientId: WIDE_CLIENT_ID,
+      mutation: {
+        kind: "batch",
+        ops: [
+          { kind: "create", field: "title" as FieldName, value: "wide-row" },
+          {
+            kind: "set",
+            target: { kind: "created", createIndex: 0 },
+            field: "extra" as FieldName,
+            value: "extra-value",
+          },
+          {
+            kind: "set",
+            target: { kind: "created", createIndex: 0 },
+            field: "optional" as FieldName,
+            value: "optional-value",
+          },
+        ],
+      },
+    }).state;
+    world = drainMultiSchema(multiModel, world);
+    world = multiModel.step(world, {
+      kind: "client_event",
+      clientId: WIDE_CLIENT_ID,
+      event: { kind: "wake_sync", nowMs: world.nowMs },
+    }).state;
+    world = drainMultiSchema(multiModel, world);
+
+    const narrowClientId = NARROW_CLIENT_IDS[0];
+    world = multiModel.step(world, {
+      kind: "client_event",
+      clientId: narrowClientId,
+      event: { kind: "wake_sync", nowMs: world.nowMs },
+    }).state;
+    world = drainMultiSchema(multiModel, world);
+
+    const narrowClient = world.clients[String(narrowClientId)];
+    const rawFields = Object.values(narrowClient.durable.shadow.fields).map((f) => String(f.field));
+    assert.ok(rawFields.includes("extra"), "the narrow client's shadow does not hold the wide client's extra field");
+    assert.ok(
+      rawFields.includes("optional"),
+      "the narrow client's shadow does not hold the wide client's optional field",
+    );
+
+    const visible = visibleRows(narrowClient, narrowSchemaDescriptor);
+    assert.ok(visible.size > 0, "the scripted scenario reached no visible row to assert against");
+    for (const row of visible.values()) {
+      assert.ok(!row.fields.has("extra"), "the narrow client's visible projection shows an undeclared field");
+      assert.ok(!row.fields.has("optional"), "the narrow client's visible projection shows an undeclared field");
+    }
+
+    const failures = multiModel.checkInvariants(world, multiInvariants);
+    assert.deepEqual(
+      failures.map((f) => `${f.name}: ${f.detail}`),
+      [],
+    );
   });
 });

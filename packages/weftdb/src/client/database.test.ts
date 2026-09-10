@@ -138,3 +138,81 @@ describe("WeftDatabase.installationId", () => {
     expect(() => db.installationId).toThrow(/not started/);
   });
 });
+
+describe("WeftDatabase.create", () => {
+  it("writes a non-nullable field's default when the caller omits it", async () => {
+    const defaulted = defineSchema({
+      items: S.collection({ title: S.string({ default: "untitled" }), projectId: S.string() }),
+    });
+    const generated = buildSchemaDescriptor(defaulted, { scopeId: "scope-1" as never });
+    const host = new FakeDatabaseHost();
+    const client = configureClient<AppSchema>({
+      schema: (scopeId) => buildSchemaDescriptor(defaulted, { scopeId }),
+      storage: fakeConnector(host),
+      namespace: `test-${crypto.randomUUID()}`,
+    });
+    const db = await client.open("scope-1");
+
+    await db.transact(async (tx: ClientTransaction<AppSchema>) => {
+      await tx.create("items", { projectId: "p1" });
+    });
+
+    const titleField = generated.tables[0]?.fields.find((f) => f.column === "title");
+    const setOp = host.applyCalls.find((op) => op.kind === "set" && op.field === titleField?.field);
+    expect(setOp?.kind).toBe("set");
+    expect(titleField?.codec.decode((setOp as { readonly value: Uint8Array }).value)).toBe("untitled");
+  });
+});
+
+describe("write side stays closed at runtime, not only at compile time (§7.3)", () => {
+  interface IssuesSchema extends SchemaShape {
+    issues: { row: { readonly status: string }; write: { readonly status: "open" | "done" } };
+  }
+
+  async function openEnumDatabase(): Promise<{
+    readonly db: WeftDatabase<IssuesSchema>;
+    readonly host: FakeDatabaseHost;
+  }> {
+    const definition = defineSchema({ issues: S.collection({ status: S.enum(["open", "done"]) }) });
+    const host = new FakeDatabaseHost();
+    const client = configureClient<IssuesSchema>({
+      schema: (scopeId) => buildSchemaDescriptor(definition, { scopeId }),
+      storage: fakeConnector(host),
+      namespace: `test-${crypto.randomUUID()}`,
+    });
+    const db = await client.open("scope-1");
+    return { db, host };
+  }
+
+  /** Bypasses the compile-time type for testing. */
+  function unchecked<T>(value: string): T {
+    return value as unknown as T;
+  }
+
+  it("refuses create's opening field for a value the schema does not declare", async () => {
+    const { db } = await openEnumDatabase();
+    await expect(db.create("issues", { status: unchecked("shipped") })).rejects.toMatchObject({
+      refusal: { kind: "schema_violation" },
+    });
+  });
+
+  it("refuses set for a value the schema does not declare", async () => {
+    const { db } = await openEnumDatabase();
+    await expect(db.set("issues", "row-1" as RowUid, "status", unchecked("shipped"))).rejects.toMatchObject({
+      refusal: { kind: "schema_violation" },
+    });
+  });
+
+  it("refuses update for a value the schema does not declare", async () => {
+    const { db } = await openEnumDatabase();
+    await expect(db.update("issues", "row-1" as RowUid, { status: unchecked("shipped") })).rejects.toMatchObject({
+      refusal: { kind: "schema_violation" },
+    });
+  });
+
+  it("still accepts a declared value", async () => {
+    const { db, host } = await openEnumDatabase();
+    await expect(db.set("issues", "row-1" as RowUid, "status", "done")).resolves.toBeDefined();
+    expect(host.mutateCalls).toHaveLength(1);
+  });
+});

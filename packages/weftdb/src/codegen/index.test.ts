@@ -12,7 +12,6 @@ import {
   generateClientDdl,
   generateClientIndexDdl,
   generateDatabaseTypes,
-  lintAdditiveEvolution,
 } from "./index.ts";
 import { buildSchemaDescriptor } from "./runtime.ts";
 import type { ScopeId } from "../core/protocol/index.ts";
@@ -142,21 +141,22 @@ describe("codegen", () => {
     expect(todos?.kind).toBe("collection");
     const events = descriptor.tables.find((t) => t.table === "events");
     expect(events?.kind).toBe("log");
-    const notes = todos?.fields.find((f) => f.field === "notes");
+    const notes = todos?.fields.find((f) => f.column === "notes");
     expect(notes?.merge).toBe("diff3");
     expect(notes?.storage).toBe("text");
-    const title = todos?.fields.find((f) => f.field === "title");
+    const title = todos?.fields.find((f) => f.column === "title");
     expect(title?.column).toBe("title");
     const encoded = title?.codec.encode("hello");
     expect(encoded).toBeInstanceOf(Uint8Array);
     expect(title?.codec.decode(encoded as Uint8Array)).toBe("hello");
   });
 
-  it("diff3 field codec is plain UTF-8, not JSON-quoted", () => {
+  it("diff3 field codec is the JSON string codec, like every other field (§7.3)", () => {
     const descriptor = buildSchemaDescriptor(demoSchema, { scopeId: "scope-1" as ScopeId });
-    const notes = descriptor.tables.find((t) => t.table === "todos")?.fields.find((f) => f.field === "notes");
+    const notes = descriptor.tables.find((t) => t.table === "todos")?.fields.find((f) => f.column === "notes");
     const bytes = notes?.codec.encode("plain text");
-    expect(new TextDecoder().decode(bytes as Uint8Array)).toBe("plain text");
+    expect(new TextDecoder().decode(bytes as Uint8Array)).toBe(JSON.stringify("plain text"));
+    expect(notes?.codec.decode(bytes as Uint8Array)).toBe("plain text");
   });
 
   it("generates Database types including internal columns", () => {
@@ -167,22 +167,6 @@ describe("codegen", () => {
     // The Kysely column type stays `0 | 1`, not widened for absence: SQL has
     // no `undefined`, only the decoded row shape admits a third state.
     expect(types).toContain("_weft_present_title: 0 | 1;");
-  });
-
-  it("flags removed collections and changed enum values", () => {
-    const next = defineSchema({
-      todos: S.collection({
-        title: S.string(),
-        notes: S.string({ merge: "diff3" }),
-        done: S.boolean(),
-        priority: S.number({ nullable: true }),
-        status: S.enum(["open", "closed", "archived"]),
-        tags: S.json<readonly string[]>(),
-      }),
-    });
-    const issues = lintAdditiveEvolution(demoSchema, next);
-    expect(issues.some((issue) => issue.code === "removed_collection" && issue.path === "events")).toBe(true);
-    expect(issues.some((issue) => issue.code === "changed_enum_values" && issue.path === "todos.status")).toBe(true);
   });
 
   it("rejects a diff3 field that is not a string", () => {
@@ -311,7 +295,7 @@ describe("S.date", () => {
 
   it("field codec encodes a Temporal.Instant deterministically and decodes it back", () => {
     const descriptor = buildSchemaDescriptor(dateSchema, { scopeId: "scope-1" as ScopeId });
-    const archivedAt = descriptor.tables[0]?.fields.find((f) => f.field === "archivedAt");
+    const archivedAt = descriptor.tables[0]?.fields.find((f) => f.column === "archivedAt");
     const instant = Temporal.Instant.from("2024-01-01T00:00:00Z");
     const sameInstantByOtherPath = Temporal.Instant.fromEpochMilliseconds(instant.epochMilliseconds);
 

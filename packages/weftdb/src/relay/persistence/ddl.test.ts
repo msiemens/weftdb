@@ -9,7 +9,7 @@ import { generateRelayDdl } from "./ddl.ts";
 describe("generateRelayDdl", () => {
   it("generates relay DDL for every §2.14 table and no txn_id on fields", () => {
     const ddl = generateRelayDdl();
-    for (const table of ["fields", "rows", "scope_state", "schema_versions", "writers", "txn_attempt_receipts"]) {
+    for (const table of ["fields", "rows", "scope_state", "writers", "txn_attempt_receipts"]) {
       expect(ddl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
     }
     const fieldsTable = ddl.slice(

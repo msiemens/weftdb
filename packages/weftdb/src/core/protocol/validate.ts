@@ -29,7 +29,7 @@ export function isMutationOp(value: unknown): value is MutationOp {
       return typeof op.creatorRowSeq === "number" && isHlc(op.hlc);
     case "set": {
       if (typeof op.field !== "string" || !(op.value instanceof Uint8Array) || !isHlc(op.hlc)) return false;
-      if (hasKeySeparator(op.field)) return false;
+      if (hasKeySeparator(op.field) || op.value.length === 0) return false;
       if (op.mode === "lww") return true;
       if (op.mode === "exact_base") return isExactFieldBase(op.base);
       return false;

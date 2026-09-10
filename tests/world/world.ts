@@ -12,8 +12,6 @@ import type {
   Hlc,
   MessageId,
   RowAddress,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   SessionId,
   StringKeyed,
@@ -21,7 +19,7 @@ import type {
   WriterId,
 } from "../../packages/weftdb/src/core/protocol/index.ts";
 import { hlcEq, hlcLt } from "../../packages/weftdb/src/core/protocol/index.ts";
-import { bumpRevision, fieldKeyOf, inboxHeldIntents, rowKeyOf } from "../../packages/weftdb/src/core/client/index.ts";
+import { fieldKeyOf, inboxHeldIntents, rowKeyOf } from "../../packages/weftdb/src/core/client/index.ts";
 import type {
   ClientCheckpoint,
   ClientEffect,
@@ -179,24 +177,6 @@ export type WorldCommand<LocalMutation = never> =
       readonly newEpochByScope: Readonly<Record<string, Epoch>>;
     }
   | {
-      readonly kind: "schema_rollback";
-      readonly scopeId: ScopeId;
-      readonly schemaVersion: SchemaVersion;
-      readonly schemaHash: SchemaHash;
-    }
-  | {
-      /**
-       * One device's application is upgraded to a different §7.3 wire identity.
-       * Without this, every client shares the scope's starting schema, every
-       * handshake accepts it, and §7.5/§7.6 refusals plus §7.7 rollback pinning
-       * are unreachable except from a hand-built scope.
-       */
-      readonly kind: "upgrade_client_schema";
-      readonly clientId: ClientId;
-      readonly schemaVersion: SchemaVersion;
-      readonly schemaHash: SchemaHash;
-    }
-  | {
       /**
        * §6.1/§6.2. Moves ONE device's own clock away from `nowMs`, the
        * world's shared wall time, without moving `nowMs` itself. Positive
@@ -332,6 +312,11 @@ export interface WorldModelOptions<LocalMutation> {
   readonly clientCore: ClientProtocol;
   readonly relayCore: RelayProtocol;
   readonly localMutationModel: WorldLocalMutationModel<LocalMutation>;
+  /**
+   * Per §7.2, optional per-client schema projection. Falls back to `clientCore`
+   * when unset or when no core is provided for a client.
+   */
+  readonly clientCoreFor?: (clientId: ClientId) => ClientProtocol;
 }
 
 interface Mutable<T> {
@@ -486,7 +471,8 @@ function describeClientEvent(event: ClientEvent): string {
 }
 
 export function createWorldModel<LocalMutation>(options: WorldModelOptions<LocalMutation>): WorldModel<LocalMutation> {
-  const { clientCore, relayCore, localMutationModel } = options;
+  const { clientCore, relayCore, localMutationModel, clientCoreFor } = options;
+  const coreFor = (clientId: ClientId): ClientProtocol => clientCoreFor?.(clientId) ?? clientCore;
 
   /**
    * Steps the client core and folds effects back into the world. Every wake
@@ -500,7 +486,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
     origin: string,
     notes: readonly string[],
   ): WorldTransition {
-    const transition = clientCore.step(client, event);
+    const transition = coreFor(clientId).step(client, event);
     const fold = applyClientEffects(
       { network: world.network, timers: world.timers, notes: [...notes] },
       clientId,
@@ -525,10 +511,8 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
   }
 
   /**
-   * Steps the relay core and folds effects into `network` (defaults to
-   * `world.network`; `deliver` passes the list with the delivered copy removed).
-   * Every relay path: delivered request, `gc`, schema rollback: builds its
-   * trace here.
+   * Steps the relay core and folds effects into the network. For `deliver`,
+   * the list is passed with the delivered message removed.
    */
   function stepRelay(
     world: WorldState,
@@ -759,7 +743,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         // keeps durable state. In-flight responses for the pre-restart session
         // are retained so §8.11 carrier admission can reject them.
         const durable = world.clients[key].durable;
-        const hydrated = clientCore.hydrate(durable);
+        const hydrated = coreFor(command.clientId).hydrate(durable);
         return stepClient(
           {
             ...world,
@@ -820,7 +804,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         // state is rehydrated as after a restart. This creates §8.34: the
         // restored client can appear never to have sent an attempt that a
         // later version of the same database really did send.
-        const hydrated = clientCore.hydrate(inboxHeldIntents(checkpoint.state.durable));
+        const hydrated = coreFor(command.clientId).hydrate(inboxHeldIntents(checkpoint.state.durable));
         const fromRev = world.clients[key].durable.revision;
         return stepClient(
           {
@@ -858,7 +842,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         // transport identity differs; no protocol decision may read
         // `durable.clientId` (§2.1).
         const source = world.clients[src];
-        const hydrated = clientCore.hydrate(inboxHeldIntents(source.durable));
+        const hydrated = coreFor(command.newClientId).hydrate(inboxHeldIntents(source.durable));
         const auth = hasEntry(world.authByClient, src)
           ? withEntry(world.authByClient, dst, world.authByClient[src])
           : world.authByClient;
@@ -922,52 +906,6 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           },
           traceNotes: [
             `restore_relay ${bkey}; epochs minted [${minted.join(", ")}]${unminted.length > 0 ? `; NOT minted for [${unminted.join(", ")}] (§5.16 violated by this command)` : ""}; in-flight pre-restore messages retained (§8.20)`,
-          ],
-        };
-      }
-
-      // ---------------------------------------------------------------
-      case "schema_rollback":
-        return stepRelay(
-          world,
-          {
-            kind: "operator_schema_rollback",
-            scopeId: command.scopeId,
-            schemaVersion: command.schemaVersion,
-            schemaHash: command.schemaHash,
-            nowMs: world.nowMs,
-          },
-          `sr:${String(command.scopeId)}:${String(command.schemaVersion)}`,
-          `schema_rollback ${String(command.scopeId)} -> v${String(command.schemaVersion)}/${String(command.schemaHash)} (§7.7 pins the selection)`,
-        );
-
-      // ---------------------------------------------------------------
-      case "upgrade_client_schema": {
-        const key = String(command.clientId);
-        if (!hasEntry(world.clients, key)) {
-          return noop(world, `upgrade_client_schema ${key}: no client (no-op)`);
-        }
-        const before = world.clients[key];
-        const { schemaVersion, schemaHash } = before.durable;
-        if (schemaVersion === command.schemaVersion && schemaHash === command.schemaHash) {
-          return noop(world, `upgrade_client_schema ${key}: already on this build (no-op)`);
-        }
-        // Only the wire identity moves. Generation is untouched: §7.5 grants
-        // that, and this build has not been told one for its new identity.
-        // That is the state §2.12 holds authoring in.
-        const upgraded: ClientState = {
-          ...before,
-          durable: {
-            ...before.durable,
-            revision: bumpRevision(before.durable.revision),
-            schemaVersion: command.schemaVersion,
-            schemaHash: command.schemaHash,
-          },
-        };
-        return {
-          state: { ...world, clients: withEntry(world.clients, key, upgraded) },
-          traceNotes: [
-            `upgrade_client_schema ${key}: v${String(schemaVersion)}/${String(schemaHash)} -> v${String(command.schemaVersion)}/${String(command.schemaHash)}; generation untouched (§7.5 grants it, this build has not been told one)`,
           ],
         };
       }
@@ -1066,10 +1004,6 @@ export function formatCommand<LocalMutation>(command: WorldCommand<LocalMutation
       return `checkpoint_relay(${String(command.backupId)})`;
     case "restore_relay":
       return `restore_relay(${String(command.backupId)}, epochs=${JSON.stringify(command.newEpochByScope)})`;
-    case "schema_rollback":
-      return `schema_rollback(${String(command.scopeId)}, v${String(command.schemaVersion)})`;
-    case "upgrade_client_schema":
-      return `upgrade_client_schema(${String(command.clientId)}, v${String(command.schemaVersion)})`;
     case "skew_client_clock":
       return `skew_client_clock(${String(command.clientId)}, ${command.deltaMs}ms)`;
     case "regress_relay_clock":

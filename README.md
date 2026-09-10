@@ -77,9 +77,8 @@ by hand is an ordinary `lww` string holding a sort key the application mints —
 weft generate --schema src/schema.ts --out src/generated
 ```
 
-That writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts`, `client.sql` and
-`weft.lock.json`. A project that would rather write them from its own build script calls the
-generator directly:
+That writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts` and `client.sql`. A project that
+would rather write them from its own build script calls the generator directly:
 
 ```ts
 import { generateClientDdl } from "weftdb/codegen";

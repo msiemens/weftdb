@@ -10,9 +10,6 @@ import type {
   RelayEnvelope,
   RelaySeq,
   ScopeId,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   SessionRelayBody,
   TombstoneSeq,
 } from "../protocol/index.ts";
@@ -23,7 +20,6 @@ import { scopeKey } from "./keys.ts";
 import { relayPull } from "./pull.ts";
 import { relayPush } from "./push.ts";
 import { relayRetireWriter } from "./retirement.ts";
-import { schemaRollback } from "./schema.ts";
 import { relaySnapshot } from "./snapshot.ts";
 import { relayTxnStatus } from "./status.ts";
 import type {
@@ -47,25 +43,13 @@ const unchanged = (state: RelayState): RelayTransition => ({
 // backward, so an implausible backward jump cannot make a tombstone eligible
 // early. Advanced from the event's `nowMs` at the head of any scope transition.
 
-/**
- * Empty scope as the first handshake finds it.
- *
- * `schemaVersion: 0` is what `schemaHandshake` reads as "no established
- * schema, adopt the client's", so the first handshake registers through the
- * ordinary §7.5 path rather than a creation-time special case.
- */
+/** Empty scope as the first handshake finds it. */
 function newScope(scopeId: ScopeId, epoch: Epoch, nowMs: number): ScopeState {
   return {
     scopeId,
     epoch,
     relaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: 0 as SchemaVersion,
-    schemaHash: "" as SchemaHash,
-    schemaGeneration: 0 as SchemaGeneration,
-    schemaRegistry: {},
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs: nowMs,
     gcClockStatus: "ok",
     fields: {},
@@ -105,22 +89,6 @@ export function createRelayProtocol(config: RelayConfig): RelayProtocol {
           return { state: next, effects: [], changedRelayState: next !== state };
         }
 
-        case "operator_schema_rollback": {
-          const scope = state.scopes[scopeKey(event.scopeId)];
-          if (scope === undefined) return unchanged(state);
-          const rolled = schemaRollback(
-            withRelayTime(scope, event.nowMs, config.limits),
-            event.schemaVersion,
-            event.schemaHash,
-          );
-          if (rolled === null) return unchanged(state);
-          return {
-            state: { ...state, scopes: { ...state.scopes, [scopeKey(event.scopeId)]: rolled } },
-            effects: [],
-            changedRelayState: true,
-          };
-        }
-
         case "receive_authenticated": {
           const envelope = event.envelope;
           const scopeId = envelope.kind === "handshake_envelope" ? envelope.body.scopeId : envelope.scopeId;
@@ -149,18 +117,7 @@ export function createRelayProtocol(config: RelayConfig): RelayProtocol {
             };
           }
 
-          // A scope comes into existence on the first authorized handshake
-          // that names it, and only then. §7.5 makes handshake the one place
-          // a schema generation is established, so it is the only place with
-          // anything to establish one from (the client's version and hash).
-          // Any other envelope against a scope no handshake has opened is
-          // refused, because that is a client skipping §5.1's session. A
-          // push cannot create a scope that is waiting to exist.
-          //
-          // Authorization is already checked, so this cannot conjure a
-          // scope the subject may not touch. A token naming a scope is
-          // sufficient to bring one into being, and that is a deployment
-          // decision at token issue. The protocol does not invent scopes.
+          // §5.1 Only a handshake creates a scope.
           const existing = state.scopes[scopeKey(scopeId)];
           const scope0 =
             existing ??

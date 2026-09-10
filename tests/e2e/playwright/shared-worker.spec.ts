@@ -182,7 +182,6 @@ test.describe("SharedWorker arrangement", () => {
               identity: {
                 writerEpoch: string | null;
                 writerFence: number | null;
-                schemaGeneration: number | null;
               };
               session: { authoringPaused: boolean };
             }>;
@@ -196,7 +195,6 @@ test.describe("SharedWorker arrangement", () => {
       return {
         writerEpoch: snap.identity.writerEpoch,
         writerFence: snap.identity.writerFence,
-        schemaGeneration: snap.identity.schemaGeneration,
         authoringPaused: snap.session.authoringPaused,
         handshakeOut: log.some((e) => e.direction === "out" && e.bodyKind === "handshake"),
         handshakeIn: log.some((e) => e.direction === "in" && e.bodyKind === "handshake"),
@@ -206,7 +204,6 @@ test.describe("SharedWorker arrangement", () => {
     expect(view).not.toBeNull();
     expect(view!.writerEpoch).not.toBeNull();
     expect(view!.writerFence).not.toBeNull();
-    expect(view!.schemaGeneration).not.toBeNull();
     expect(view!.authoringPaused).toBe(false);
     expect(view!.handshakeOut).toBe(true);
     expect(view!.handshakeIn).toBe(true);

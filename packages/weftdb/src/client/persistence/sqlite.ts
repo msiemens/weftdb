@@ -32,8 +32,11 @@ import {
   generateClientIndexDdl,
   quoteIdent,
 } from "../../codegen/index.ts";
-import type { SchemaDefinition } from "../../codegen/dsl.ts";
+import { identityOf, type SchemaDefinition } from "../../codegen/dsl.ts";
+import type { GeneratedSchema } from "../../codegen/runtime.ts";
+import { joinKey } from "../../core/shared/keys.ts";
 import { isRevisionConflict, RevisionConflictError, type AtomicStore, type DomainTransaction } from "./index.ts";
+import { applyMaterializationBatch, buildMaterializationBatch } from "./materialize.ts";
 import type {
   ApplicationOverlay,
   ClientDurableState,
@@ -65,6 +68,7 @@ const SHADOW_FIELD_TABLE = "_weft_client_shadow_field";
 const SHADOW_ROW_TABLE = "_weft_client_shadow_row";
 const OVERLAY_FIELD_TABLE = "_weft_client_overlay_field";
 const OVERLAY_ROW_TABLE = "_weft_client_overlay_row";
+const SCHEMA_COLUMNS_TABLE = "_weft_client_schema_columns";
 
 const KEYED_TABLES: readonly string[] = [SHADOW_FIELD_TABLE, SHADOW_ROW_TABLE, OVERLAY_FIELD_TABLE, OVERLAY_ROW_TABLE];
 
@@ -112,6 +116,13 @@ const FRAMEWORK_DDL: readonly string[] = [
      row_uid TEXT NOT NULL,
      liveness TEXT NOT NULL
    ) WITHOUT ROWID`,
+  // Per §7.3, each domain column tracks which identity it was last materialized from.
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA_COLUMNS_TABLE} (
+     table_name TEXT NOT NULL,
+     column_name TEXT NOT NULL,
+     identity TEXT NOT NULL,
+     PRIMARY KEY (table_name, column_name)
+   )`,
 ];
 
 async function tableColumns(tx: AsyncSqlTransaction, tableName: string): Promise<ReadonlySet<string>> {
@@ -124,43 +135,88 @@ async function tableColumns(tx: AsyncSqlTransaction, tableName: string): Promise
 }
 
 /**
- * Idempotent DDL: framework tables, generated domain tables, additive
- * columns via `PRAGMA table_info`, then indexes. Indexes run last and
- * unconditionally: an `index: true` field added to an existing table gets
- * its column from the ADD COLUMN phase before `generateClientIndexDdl`
- * indexes it, and a fresh table already has the column from
- * `generateClientDdl`. One transaction so a caller never sees a partially
- * migrated schema.
+ * Per §7.3, installs framework tables only. Runs before `SqliteClientStore.bootstrap()`,
+ * which needs `${DOC_TABLE}` to exist.
  */
-export async function installClientSchema(executor: AsyncSqlExecutor, schema: SchemaDefinition): Promise<void> {
+export async function installFrameworkSchema(executor: AsyncSqlExecutor): Promise<void> {
   await executor.transaction(async (tx) => {
     for (const sql of FRAMEWORK_DDL) {
       await tx.run({ sql, parameters: [] });
     }
+  });
+}
+
+async function trackedIdentities(tx: AsyncSqlTransaction): Promise<Map<string, string>> {
+  const rows = await tx.all({
+    sql: `SELECT table_name, column_name, identity FROM ${SCHEMA_COLUMNS_TABLE}`,
+    parameters: [],
+    decode: (row: SqlRow): readonly [string, string] => [
+      joinKey(String(row["table_name"]), String(row["column_name"])),
+      String(row["identity"]),
+    ],
+  });
+  return new Map(rows);
+}
+
+/**
+ * Per §7.3, reconciles domain DDL over the durable state `store.load()`
+ * returned. A missing column is added with its companions; a column whose
+ * tracked identity differs is cleared. Re-materializes `durable` filtered to
+ * the identities just reconciled, touching only those columns. The presence
+ * column is materialized with the same logic every write uses.
+ */
+export async function reconcileClientSchema(
+  executor: AsyncSqlExecutor,
+  schema: SchemaDefinition,
+  generated: GeneratedSchema,
+  durable: ClientDurableState,
+): Promise<void> {
+  await executor.transaction(async (tx) => {
     for (const sql of splitSql(generateClientDdl(schema))) {
       await tx.run({ sql, parameters: [] });
     }
+    const tracked = await trackedIdentities(tx);
+    const reconciled = new Set<string>();
     for (const [tableName, collection] of Object.entries(schema.collections)) {
       const existingColumns = await tableColumns(tx, tableName);
       for (const sql of generateClientAddMissingColumnDdl(tableName, collection, existingColumns)) {
         await tx.run({ sql, parameters: [] });
       }
-      // A presence column just added by the loop above defaults every
-      // existing row to ABSENT (0). Backfill from the domain column itself,
-      // which is the only evidence of PRESENT a pre-existing row carries.
-      for (const name of Object.keys(collection.fields)) {
-        const presenceColumn = `_weft_present_${name}`;
-        if (existingColumns.has(presenceColumn)) continue;
+      for (const [columnName, field] of Object.entries(collection.fields)) {
+        const identity = identityOf(columnName, field);
+        const trackedKey = joinKey(tableName, columnName);
+        const trackedIdentity = tracked.get(trackedKey);
+        if (trackedIdentity === identity) continue;
+        if (trackedIdentity !== undefined) {
+          await tx.run({
+            sql:
+              `UPDATE ${quoteIdent(tableName)} SET ${quoteIdent(columnName)} = NULL, ` +
+              `${quoteIdent(`_weft_present_${columnName}`)} = 0, ` +
+              `${quoteIdent(`_weft_relay_${columnName}`)} = NULL, ` +
+              `${quoteIdent(`_weft_relay_hlc_${columnName}`)} = NULL`,
+            parameters: [],
+          });
+        }
         await tx.run({
           sql:
-            `UPDATE ${quoteIdent(tableName)} SET ${quoteIdent(presenceColumn)} = ` +
-            `CASE WHEN ${quoteIdent(name)} IS NOT NULL THEN 1 ELSE 0 END`,
-          parameters: [],
+            `INSERT INTO ${SCHEMA_COLUMNS_TABLE} (table_name, column_name, identity) VALUES (?, ?, ?) ` +
+            "ON CONFLICT (table_name, column_name) DO UPDATE SET identity = excluded.identity",
+          parameters: [tableName, columnName, identity],
         });
+        reconciled.add(identity);
       }
     }
     for (const sql of splitSql(generateClientIndexDdl(schema))) {
       await tx.run({ sql, parameters: [] });
+    }
+    if (reconciled.size > 0) {
+      const empty: ClientDurableState = {
+        ...durable,
+        shadow: { epoch: durable.shadow.epoch, fields: {}, rows: {} },
+        overlay: { fields: {}, rows: {} },
+      };
+      const batch = buildMaterializationBatch(generated, empty, durable, reconciled);
+      await applyMaterializationBatch(tx, generated, batch);
     }
   });
 }
@@ -308,9 +364,8 @@ export class SqliteClientStore implements AtomicStore {
   }
 
   /**
-   * Seeds the framework row and the maps that go with it. Idempotent: the
-   * first bootstrap wins. `load()` has nothing to invent, so this must run
-   * after `installClientSchema` and before the first `load()`.
+   * Seeds the framework row and the maps that go with it. Idempotent; the
+   * first call wins. Runs after `installFrameworkSchema` and before the first `load()`.
    */
   async bootstrap(initial: ClientDurableState): Promise<void> {
     const base = await this.executor.transaction(async (tx) => {
@@ -439,7 +494,7 @@ async function upsert<Value>(
   entries: readonly (readonly [string, Value])[],
 ): Promise<void> {
   const chunkSize = Math.max(1, Math.floor(PARAMETER_BUDGET / spec.columns.length));
-  const tuple = `(${spec.columns.map(placeholderFor).join(",")})`;
+  const tuple = `(${spec.columns.map(() => "?").join(",")})`;
   for (let start = 0; start < entries.length; start += chunkSize) {
     const chunk = entries.slice(start, start + chunkSize);
     const parameters: SqlValue[] = [];
@@ -449,16 +504,6 @@ async function upsert<Value>(
       parameters,
     });
   }
-}
-
-/**
- * wa-sqlite's `bind_blob` mallocs the byte length, and `sqlite3_malloc(0)`
- * returns a NULL pointer, which SQLite binds as SQL NULL. A `diff3` field
- * encodes its raw UTF-8, so an empty prose field is zero bytes and would
- * violate `NOT NULL`. `COALESCE` restores what the caller bound.
- */
-function placeholderFor(column: string): string {
-  return column === "value" ? "COALESCE(?, x'')" : "?";
 }
 
 async function removeKeys(tx: AsyncSqlTransaction, table: string, keys: readonly string[]): Promise<void> {

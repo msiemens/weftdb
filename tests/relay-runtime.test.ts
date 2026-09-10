@@ -55,9 +55,6 @@ import type {
   RelaySeq,
   RequestId,
   RowUid,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   SessionClientBody,
   SessionId,
@@ -83,18 +80,6 @@ const ROW_UID = "w:writer-1#1" as RowUid;
 
 /** `startTestRelay`'s deterministic `mintEpoch`, so a fresh scope is nameable. */
 const EPOCH = `epoch:fixed:${String(SCOPE)}` as Epoch;
-
-const SCHEMA_V1 = 1 as SchemaVersion;
-const HASH_V1 = "06f47d683c2fe14717a21d641ba857b22a954fcb5373f7e8d0a66b1f35815324" as SchemaHash;
-const SCHEMA_V2 = 2 as SchemaVersion;
-const HASH_V2 = "5c1a0f7e2b9d4836a10c6f5e8d7b3924cfe0a15d6b8437205e9c1fa3d70b6482" as SchemaHash;
-
-/**
- * §7.5 has a brand-new scope adopt the first build it is handed without
- * incrementing, so the first negotiated generation is 0.
- */
-const GENERATION_0 = 0 as SchemaGeneration;
-const GENERATION_1 = 1 as SchemaGeneration;
 
 /** The captured attempt's wall clock. Every fake relay clock starts here so
  * §6.1's future-clock ceiling admits the ops as authored. */
@@ -156,8 +141,6 @@ const CREATE_HASH = "sha256:1cd619bd6fb5a5080a29996694dd2ff82023f58bfdcbc33dba71
 
 interface HandshakeOptions {
   readonly scopeId?: ScopeId;
-  readonly schemaVersion?: SchemaVersion;
-  readonly schemaHash?: SchemaHash;
   readonly acquireWriterFence?: boolean;
   readonly cursorEpoch?: Epoch | null;
   readonly lastRelaySeq?: RelaySeq | null;
@@ -172,8 +155,6 @@ function handshakeEnvelope(options: HandshakeOptions = {}): ClientEnvelope {
       kind: "handshake",
       scopeId: options.scopeId ?? SCOPE,
       installationId: INSTALLATION,
-      schemaVersion: options.schemaVersion ?? SCHEMA_V1,
-      schemaHash: options.schemaHash ?? HASH_V1,
       cursorEpoch: options.cursorEpoch ?? null,
       lastRelaySeq: options.lastRelaySeq ?? (0 as RelaySeq),
       acquireWriterFence: options.acquireWriterFence ?? true,
@@ -207,7 +188,6 @@ interface PushOptions {
   readonly attemptNo?: AttemptNo;
   readonly txnId?: TxnId;
   readonly attemptHash?: AttemptHash;
-  readonly authoredSchemaGeneration?: SchemaGeneration;
   readonly ops?: readonly MutationOp[];
 }
 
@@ -224,7 +204,6 @@ function pushEnvelope(options: PushOptions = {}): ClientEnvelope {
       txnId: options.txnId ?? ("txn:local:create-1" as TxnId),
       attemptNo: options.attemptNo ?? (0 as AttemptNo),
       authoredEpoch: EPOCH,
-      authoredSchemaGeneration: options.authoredSchemaGeneration ?? GENERATION_0,
       kind: "mutation",
       ops: options.ops ?? createOps(),
     },
@@ -242,18 +221,17 @@ function deletePushEnvelope(): ClientEnvelope {
   });
 }
 
-function pullEnvelope(fromSeq: number, generation: SchemaGeneration = GENERATION_0): ClientEnvelope {
+function pullEnvelope(fromSeq: number): ClientEnvelope {
   const body: PullRequest = {
     kind: "pull",
     epoch: EPOCH,
-    schemaGeneration: generation,
     fromSeq: fromSeq as RelaySeq,
   };
   return sessionEnvelope(body);
 }
 
-function snapshotEnvelope(generation: SchemaGeneration = GENERATION_0): ClientEnvelope {
-  return sessionEnvelope({ kind: "snapshot", epoch: EPOCH, schemaGeneration: generation });
+function snapshotEnvelope(): ClientEnvelope {
+  return sessionEnvelope({ kind: "snapshot", epoch: EPOCH });
 }
 
 // ---------------------------------------------------------------------------
@@ -412,18 +390,6 @@ describe("the serialized write boundary", () => {
     // Handshake is a write because §3.6 acquires a writer fence. Retirement is
     // a write because §3.7 changes writer status.
     expect(store.calls).toEqual(["write", "write", "read", "read", "read", "write"]);
-  });
-
-  it("runs an operator sweep and a schema rollback on the same write boundary", async () => {
-    const store = new RecordingStore(new InMemoryLinearizableStore(emptyRelayState()));
-    const relay = startRelay(store);
-    await relay.send(handshakeEnvelope());
-    store.calls.length = 0;
-
-    await relay.runtime.gc(SCOPE);
-    await relay.runtime.rollbackSchema(SCOPE, SCHEMA_V1, HASH_V1);
-
-    expect(store.calls).toEqual(["write", "write"]);
   });
 
   it("evaluates authority against the state it commits to, not a snapshot taken on arrival", async () => {
@@ -670,59 +636,6 @@ describe("pull below the tombstone floor", () => {
 });
 
 // ---------------------------------------------------------------------------
-// §7.5 / §7.7 the schema handshake
-// ---------------------------------------------------------------------------
-
-describe("the schema handshake", () => {
-  it("adopts a higher unpinned version and increments the generation", async () => {
-    const relay = startRelay();
-    const first = handshakeBody(await relay.send(handshakeEnvelope()));
-    expect(first.disposition).toBe("normal");
-    expect(first.schemaGeneration).toBe(GENERATION_0);
-
-    const upgraded = handshakeBody(
-      await relay.send(handshakeEnvelope({ schemaVersion: SCHEMA_V2, schemaHash: HASH_V2 })),
-    );
-
-    expect(upgraded.disposition).toBe("normal");
-    expect(upgraded.schemaRefusal).toBeNull();
-    expect(upgraded.schemaVersion).toBe(SCHEMA_V2);
-    expect(upgraded.schemaGeneration).toBe(GENERATION_1);
-  });
-
-  it("refuses a lower version as a mismatch", async () => {
-    const relay = startRelay();
-    await relay.send(handshakeEnvelope());
-    await relay.send(handshakeEnvelope({ schemaVersion: SCHEMA_V2, schemaHash: HASH_V2 }));
-
-    const older = handshakeBody(await relay.send(handshakeEnvelope()));
-
-    expect(older.disposition).toBe("schema_mismatch");
-    expect(older.schemaRefusal).toBe("schema_mismatch");
-    expect(older.schemaVersion).toBe(SCHEMA_V2);
-  });
-
-  it("pins the selection on an operator rollback, so a newer build cannot undo it", async () => {
-    const relay = startRelay();
-    await relay.send(handshakeEnvelope());
-    await relay.send(handshakeEnvelope({ schemaVersion: SCHEMA_V2, schemaHash: HASH_V2 }));
-
-    await relay.runtime.rollbackSchema(SCOPE, SCHEMA_V1, HASH_V1);
-    const rolled = await relay.state();
-    expect(scopeOf(rolled)?.schemaVersion).toBe(SCHEMA_V1);
-    expect(scopeOf(rolled)?.schemaPinned).toBe(true);
-
-    const blocked = handshakeBody(
-      await relay.send(handshakeEnvelope({ schemaVersion: SCHEMA_V2, schemaHash: HASH_V2 })),
-    );
-
-    expect(blocked.disposition).toBe("schema_mismatch");
-    expect(blocked.schemaRefusal).toBe("schema_upgrade_blocked");
-    expect(scopeOf(await relay.state())?.schemaVersion).toBe(SCHEMA_V1);
-  });
-});
-
-// ---------------------------------------------------------------------------
 // Authentication and scope authority
 // ---------------------------------------------------------------------------
 
@@ -760,7 +673,7 @@ describe("authentication", () => {
 });
 
 function pullBody(): PullRequest {
-  return { kind: "pull", epoch: EPOCH, schemaGeneration: GENERATION_0, fromSeq: 0 as RelaySeq };
+  return { kind: "pull", epoch: EPOCH, fromSeq: 0 as RelaySeq };
 }
 
 // ---------------------------------------------------------------------------

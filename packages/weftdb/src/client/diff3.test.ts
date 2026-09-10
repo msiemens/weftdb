@@ -1,16 +1,10 @@
 /**
- * Property tests for the production §4.9 diff3 resolver and conflict encoding.
- * The world model uses a stand-in resolver, so it does not exercise these
- * production merge semantics.
- *
- * Identities below hold for any input (empty strings, trailing newlines,
- * marker-like text). Examples pin the wire-visible marker format.
+ * §4.9 Pure diff3 text algorithm and conflict encoding.
  */
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
-import { diff3, diff3MergeResolver, hasConflictMarkers } from "./diff3.ts";
-import type { CanonicalBytes, FieldRecord } from "../core/protocol/index.ts";
+import { diff3, hasConflictMarkers } from "./diff3.ts";
 
 /**
  * Biased toward shared lines and a small alphabet. Independent random
@@ -157,57 +151,5 @@ describe("diff3 conflict encoding", () => {
     // Detection requires both boundary markers.
     expect(hasConflictMarkers("<<<<<<< WEFT_LOCAL\njust writing about merges")).toBe(false);
     expect(hasConflictMarkers("a\nb")).toBe(false);
-  });
-});
-
-describe("diff3MergeResolver §4.9 wiring", () => {
-  const bytes = (text: string): CanonicalBytes => new TextEncoder().encode(text);
-  const decode = (value: CanonicalBytes): string => new TextDecoder().decode(value);
-  const present = (value: string): { kind: "present"; record: FieldRecord } => ({
-    kind: "present",
-    record: { value: bytes(value) } as FieldRecord,
-  });
-
-  it("treats an absent base and an absent current as empty text (§2.10)", () => {
-    // §2.10 absence maps to empty text; a first write against nothing is not a conflict.
-    const merged = diff3MergeResolver({
-      local: bytes("mine"),
-      base: null,
-      current: { kind: "absent" },
-    } as never);
-    expect(decode(merged)).toBe("mine");
-  });
-
-  it("takes the local edit when the current value never moved", () => {
-    const merged = diff3MergeResolver({
-      local: bytes("edited"),
-      base: bytes("original"),
-      current: present("original"),
-    });
-    expect(decode(merged)).toBe("edited");
-  });
-
-  it("returns the conflict block as the value, since MergeResolver has no other channel", () => {
-    const merged = diff3MergeResolver({
-      local: bytes("mine"),
-      base: bytes("original"),
-      current: present("theirs"),
-    });
-    expect(hasConflictMarkers(decode(merged))).toBe(true);
-  });
-
-  it("round-trips non-ASCII text, so the codec is not lossy", () => {
-    fc.assert(
-      fc.property(fc.string({ unit: "grapheme" }), (value) => {
-        // Codegen encodes diff3 field bytes as UTF-8.
-        const merged = diff3MergeResolver({
-          local: bytes(value),
-          base: null,
-          current: { kind: "absent" },
-        } as never);
-        expect(decode(merged)).toBe(value);
-      }),
-      { numRuns: 200 },
-    );
   });
 });

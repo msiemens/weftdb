@@ -15,7 +15,10 @@ import { KeyedPool, type PoolHandle } from "../shared/keyed-pool.ts";
  * be started: this router calls `start()` once when the database is first
  * opened.
  */
-export interface OpenedDatabase extends Pick<SharedDatabaseOptions, "host" | "rows" | "schemaHash" | "setCredential"> {
+export interface OpenedDatabase extends Pick<
+  SharedDatabaseOptions,
+  "host" | "rows" | "artifactHash" | "setCredential"
+> {
   /** Releases whatever `openDatabase` allocated after the host has stopped. */
   close(): Promise<void>;
 }
@@ -124,7 +127,7 @@ export class DatabaseRouter {
     const shared = shareDatabase({
       host: opened.host,
       rows: opened.rows,
-      schemaHash: opened.schemaHash,
+      artifactHash: opened.artifactHash,
       onIdle: () => void this.#releaseAll(key),
       ...(opened.setCredential === undefined ? {} : { setCredential: opened.setCredential }),
     });

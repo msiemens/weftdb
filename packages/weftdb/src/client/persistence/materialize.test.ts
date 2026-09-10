@@ -12,7 +12,6 @@ import fc from "fast-check";
 
 import { buildMaterializationBatch } from "./materialize.ts";
 import { openLocalKeys } from "../../core/client/index.ts";
-import { authorLocalMutation } from "../../core/client/index.ts";
 import { fieldKeyOf, rowKeyOf } from "../../core/client/index.ts";
 import type { ClientDurableState } from "../../core/client/index.ts";
 import {
@@ -25,9 +24,18 @@ import {
   initialDurableState,
   encodeRowUid,
 } from "../../../../../tests/world/world.fixtures.ts";
+import {
+  ensureRow,
+  hlcAt,
+  identityFor as sharedIdentityFor,
+  withLocalOp,
+  withRawShadowField as sharedWithRawShadowField,
+  withShadowField as sharedWithShadowField,
+  type FixtureContext,
+} from "../../../../../tests/world/durable-state.ts";
 import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
 import { defineSchema, S } from "../../schema.ts";
-import type { CreatorRowSeq, FieldName, Hlc, RowUid, WriterId } from "../../core/protocol/index.ts";
+import type { CreatorRowSeq, FieldName, RowUid, WriterId } from "../../core/protocol/index.ts";
 
 const definition = defineSchema({
   notes: S.collection({
@@ -37,83 +45,42 @@ const definition = defineSchema({
   }),
 });
 const schema = buildSchemaDescriptor(definition, { scopeId: SCOPE_ID });
+const ctx: FixtureContext = { definition, table: TABLE, scopeId: SCOPE_ID };
 
 const base = (): ClientDurableState => initialDurableState(CLIENT_IDS[0]);
 
 const rowUidFor = (n: number): RowUid => encodeRowUid(`w-${String(CLIENT_IDS[0])}` as WriterId, n as CreatorRowSeq);
 
-const HLC = { wallMs: 1, counter: 1, writerId: "w-remote" } as unknown as Hlc;
+const HLC = hlcAt(1, "w-remote" as WriterId);
 
-/**
- * Authoritative row with no fields. `authorLocalMutation` resolves against
- * shadow rows; without one, authoring returns null. Installing rows only as
- * a side effect of fields cannot express §2.10 (edit a row whose fields
- * are all absent).
- */
+const identityFor = (field: string): FieldName => sharedIdentityFor(ctx, field);
+
+/** Authoritative row with no fields. `authorLocalMutation` resolves against shadow rows or returns null. */
 function withRow(state: ClientDurableState, rowUid: RowUid): ClientDurableState {
-  return {
-    ...state,
-    shadow: {
-      ...state.shadow,
-      rows: {
-        ...state.shadow.rows,
-        [rowKeyOf({ table: TABLE, rowUid })]: {
-          table: TABLE,
-          rowUid,
-          liveness: { state: "live", hlc: HLC },
-        } as never,
-      },
-    },
-  };
+  return ensureRow(state, ctx, rowUid, HLC);
+}
+
+/** Shadow (authoritative) field value under an arbitrary wire identity, pulled from the relay. */
+function withRawShadowField(
+  state: ClientDurableState,
+  table: typeof TABLE,
+  rowUid: RowUid,
+  identity: FieldName,
+  value: string,
+): ClientDurableState {
+  return sharedWithRawShadowField(state, { ...ctx, table }, rowUid, identity, canonical(value), HLC);
 }
 
 /** Shadow (authoritative) field value, as a pull would install. */
 function withShadowField(state: ClientDurableState, rowUid: RowUid, field: string, value: string): ClientDurableState {
-  const address = { table: TABLE, rowUid, field: field as FieldName };
-  const hlc = { wallMs: 1, counter: 1, writerId: "w-remote" } as unknown as Hlc;
-  return {
-    ...state,
-    shadow: {
-      ...state.shadow,
-      fields: {
-        ...state.shadow.fields,
-        [fieldKeyOf(address)]: { ...address, value: canonical(value), hlc } as never,
-      },
-      rows: {
-        ...state.shadow.rows,
-        [rowKeyOf({ table: TABLE, rowUid })]: {
-          table: TABLE,
-          rowUid,
-          liveness: { state: "live", hlc },
-        } as never,
-      },
-    },
-  };
+  return sharedWithShadowField(state, ctx, rowUid, field, canonical(value), HLC);
 }
 
 /** Unsettled local intent over one field, via `authorLocalMutation`. */
 function withLocalEdit(state: ClientDurableState, rowUid: RowUid, field: string, value: string): ClientDurableState {
-  const authored = authorLocalMutation(
-    state,
-    {
-      ops: [
-        {
-          kind: "set",
-          target: { kind: "row", row: { table: TABLE, rowUid } },
-          field: field as FieldName,
-          value: canonical(value),
-          // Schema merge mode is `mode`, not `merge`. Wrong name makes
-          // `authorLocalMutation` return null: a test that skips the
-          // check would pass while proving nothing.
-          mode: "lww",
-        },
-      ],
-    } as never,
-    demoAuthoringConfig,
-    1_000,
-  );
-  if (authored === null) throw new Error("fixture failed to author; the test would prove nothing");
-  return authored.durable;
+  const outcome = withLocalOp(state, ctx, rowUid, { kind: "set", field, value }, demoAuthoringConfig, 1_000, HLC);
+  if (!outcome.authored) throw new Error("fixture failed to author; the test would prove nothing");
+  return outcome.durable;
 }
 
 describe("buildMaterializationBatch ownership", () => {
@@ -204,7 +171,7 @@ describe("buildMaterializationBatch cases", () => {
   it("shows an authoritative value when no local intent owns the key", () => {
     const next = withShadowField(base(), rowUid, "title", "from relay");
     const batch = buildMaterializationBatch(schema, base(), next);
-    const write = batch.domain.find((w) => String(w.address.field) === "title");
+    const write = batch.domain.find((w) => w.column === "title");
     expect(write?.source).toBe("authoritative");
     expect(write?.value).toEqual(canonical("from relay"));
   });
@@ -215,7 +182,7 @@ describe("buildMaterializationBatch cases", () => {
     const withRemote = withShadowField(base(), rowUid, "title", "from relay");
     const next = withLocalEdit(withRemote, rowUid, "title", "mine");
     const batch = buildMaterializationBatch(schema, base(), next);
-    const write = batch.domain.find((w) => String(w.address.field) === "title");
+    const write = batch.domain.find((w) => w.column === "title");
     expect(write?.source).toBe("local");
     expect(write?.value).toEqual(canonical("mine"));
   });
@@ -225,19 +192,52 @@ describe("buildMaterializationBatch cases", () => {
     const previous = withShadowField(base(), rowUid, "tag", "was here");
     const next: ClientDurableState = { ...previous, shadow: { ...previous.shadow, fields: {} } };
     const batch = buildMaterializationBatch(schema, previous, next);
-    const write = batch.domain.find((w) => String(w.address.field) === "tag");
+    const write = batch.domain.find((w) => w.column === "tag");
     expect(write?.value).toBeNull();
   });
 
   it("maps a field to its generated column name", () => {
     const next = withShadowField(base(), rowUid, "title", "x");
     const batch = buildMaterializationBatch(schema, base(), next);
-    const write = batch.domain.find((w) => String(w.address.field) === "title");
+    const write = batch.domain.find((w) => String(w.address.field) === identityFor("title"));
     // Column name comes from the descriptor. The field name can differ
     // after a rename.
     expect(write?.column).toBe(
-      schema.tables.find((t) => String(t.table) === String(TABLE))?.fields.find((f) => String(f.field) === "title")
-        ?.column,
+      schema.tables
+        .find((t) => String(t.table) === String(TABLE))
+        ?.fields.find((f) => String(f.field) === identityFor("title"))?.column,
     );
+  });
+
+  it("drops a shadow field whose identity this schema does not declare, but still materializes its row", () => {
+    const ghost = "mystery~string" as FieldName;
+    let next = withShadowField(base(), rowUid, "title", "declared");
+    next = withRawShadowField(next, TABLE, rowUid, ghost, "undeclared");
+    const batch = buildMaterializationBatch(schema, base(), next);
+    expect(batch.domain.some((w) => String(w.address.field) === ghost)).toBe(false);
+    expect(batch.domain.find((w) => w.column === "title")?.value).toEqual(canonical("declared"));
+    // The row still materializes even when not every touched field is declared.
+    // Liveness and dirty tracking remain independent of field coverage.
+    expect(batch.liveness.some((w) => rowKeyOf(w.row) === rowKeyOf({ table: TABLE, rowUid }))).toBe(true);
+  });
+
+  it("drops every write for a table this schema does not declare", () => {
+    const ghostTable = "ghost_table" as typeof TABLE;
+    const next = withRawShadowField(base(), ghostTable, rowUid, "mystery~string" as FieldName, "x");
+    const batch = buildMaterializationBatch(schema, base(), next);
+    expect(batch.domain).toEqual([]);
+    expect(batch.shadow).toEqual([]);
+    expect(batch.liveness).toEqual([]);
+    expect(batch.deleteRows).toEqual([]);
+  });
+
+  it("marks a row dirty for an owned field the identity filter excludes from the domain write", () => {
+    // §7.3 reconciliation. `dirtyRows` reads `ownership.fields` directly.
+    // Skipped identities flag their row dirty via that path.
+    const next = withLocalEdit(withRow(base(), rowUid), rowUid, "title", "mine");
+    const batch = buildMaterializationBatch(schema, base(), next, new Set());
+    expect(batch.domain).toEqual([]);
+    const liveness = batch.liveness.find((w) => rowKeyOf(w.row) === rowKeyOf({ table: TABLE, rowUid }));
+    expect(liveness?.dirty).toBe(true);
   });
 });

@@ -31,7 +31,7 @@ import {
 } from "../packages/weftdb/src/client/index.ts";
 import { nodeSqlite, nodeSqliteFile } from "../packages/weftdb/src/client/storage/node.ts";
 import { initialDurableState } from "../packages/weftdb/src/client/bootstrap.ts";
-import { installClientSchema, SqliteClientStore } from "../packages/weftdb/src/client/persistence/sqlite.ts";
+import { installFrameworkSchema, SqliteClientStore } from "../packages/weftdb/src/client/persistence/sqlite.ts";
 import type { TimerScheduler } from "../packages/weftdb/src/client/runtime.ts";
 import { buildSchemaDescriptor, defineSchema, S } from "../packages/weftdb/src/schema.ts";
 import { openSqliteExecutor } from "../packages/weftdb/src/relay/storage/node-sqlite.ts";
@@ -46,7 +46,6 @@ import type {
   ClientId,
   CreatorRowSeq,
   DeviceTxnSeq,
-  FieldName,
   Hlc,
   LogicalIntentId,
   RowUid,
@@ -685,13 +684,13 @@ async function seedQuarantinedIntent(
   const raw = openSqliteExecutor(nodeSqliteFile(file, "scope-a"));
   try {
     const executor = asyncSqlExecutor(raw);
-    await installClientSchema(executor, definition);
+    await installFrameworkSchema(executor);
     const schema = buildSchemaDescriptor(definition, { scopeId: scopeId as ScopeId });
-    const base = initialDurableState(schema, { scopeId: scopeId as ScopeId });
+    const base = initialDurableState({ scopeId: scopeId as ScopeId });
 
     const notes = schema.tables.find((table) => String(table.table) === "notes");
     if (notes === undefined) throw new Error("the schema lost its notes table");
-    const title = notes.fields.find((field) => String(field.field) === "title");
+    const title = notes.fields.find((field) => field.column === "title");
     if (title === undefined) throw new Error("the schema lost notes.title");
 
     const creatorRowSeq = 1 as CreatorRowSeq;
@@ -712,7 +711,7 @@ async function seedQuarantinedIntent(
           mode: "lww",
           table: "notes" as TableName,
           rowUid,
-          field: "title" as FieldName,
+          field: title.field,
           value: title.codec.encode("work nobody adjudicated"),
           hlc,
         },

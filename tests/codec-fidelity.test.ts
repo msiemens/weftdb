@@ -1,21 +1,12 @@
 /**
- * §2.10 fidelity across the two boundaries a value crosses on its way to disk
- * and back: the field codec, and the client store.
- *
- * Stated over the value surface rather than over remembered failures.
- * `9f69a98` (a text key truncated at its NUL separator), `2d7eb6d` (an empty
- * value stored as SQL NULL) and `0b8e301` (an undefined opening field encoded
- * as zero bytes) were one shape: something empty, zero-length, or holding a
- * terminator did not survive a boundary. A new field type or a third driver
- * reintroduces that shape unless something sweeps it.
- *
- * The store half runs against both drivers, which differ on exactly the point
- * `9f69a98` turned on.
+ * §2.10 Codec fidelity across field codec and store boundaries.
  */
 
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { beforeAll, describe, expect, it } from "vitest";
+import fc from "fast-check";
+import { Temporal } from "@js-temporal/polyfill";
 import factory from "wa-sqlite/dist/wa-sqlite.mjs";
 import { Factory } from "wa-sqlite";
 
@@ -24,18 +15,28 @@ import {
   waSqliteExecutor,
   type WaSqliteApi,
 } from "../packages/weftdb/src/client/storage/wasm-sqlite.ts";
-import { installClientSchema, SqliteClientStore } from "../packages/weftdb/src/client/persistence/sqlite.ts";
+import {
+  installFrameworkSchema,
+  reconcileClientSchema,
+  SqliteClientStore,
+} from "../packages/weftdb/src/client/persistence/sqlite.ts";
+import {
+  applyMaterializationBatch,
+  buildMaterializationBatch,
+} from "../packages/weftdb/src/client/persistence/materialize.ts";
 import { configureClient, sqlite, type RelayTransport } from "../packages/weftdb/src/client/index.ts";
 import { LIVENESS_STATE_COLUMN, reactiveSqlQuery } from "../packages/weftdb/src/client/query/index.ts";
 import { openSqliteExecutor } from "../packages/weftdb/src/relay/storage/node-sqlite.ts";
 import { decodeHlc, encodeHlc } from "../packages/weftdb/src/shared/codec/hlc.ts";
 import { asyncSqlExecutor, type AsyncSqlExecutor } from "../packages/weftdb/src/shared/sql/executor.ts";
-import { buildSchemaDescriptor } from "../packages/weftdb/src/codegen/runtime.ts";
-import { defineSchema, S } from "../packages/weftdb/src/codegen/dsl.ts";
-import { fieldKeyOf } from "../packages/weftdb/src/core/client/index.ts";
+import { buildSchemaDescriptor, codecForToken } from "../packages/weftdb/src/codegen/runtime.ts";
+import { defineSchema, identityOf, S } from "../packages/weftdb/src/codegen/dsl.ts";
+import { fieldKeyOf, rowKeyOf, type ClientDurableState } from "../packages/weftdb/src/core/client/index.ts";
 import type {
   CreatorRowSeq,
   FieldName,
+  Hlc,
+  RelaySeq,
   ScopeId,
   TableName,
   WriterId,
@@ -115,13 +116,17 @@ const codecSchema = defineSchema({
     flag: S.boolean(),
     payload: S.json(),
     body: S.string({ merge: "diff3" }),
+    when: S.date(),
   }),
 });
 
 function codecFor(field: string) {
+  const declared = codecSchema.collections["values"]?.fields[field];
+  if (declared === undefined) throw new Error(`no field ${field}`);
+  const identity = identityOf(field, declared);
   const descriptor = buildSchemaDescriptor(codecSchema, { scopeId: "scope-1" as ScopeId });
   const table = descriptor.tables.find((t) => String(t.table) === "values");
-  const found = table?.fields.find((f) => String(f.field) === field);
+  const found = table?.fields.find((f) => String(f.field) === identity);
   if (found === undefined) throw new Error(`no field ${field}`);
   return found.codec;
 }
@@ -188,22 +193,150 @@ describe("a field codec returns exactly what it was given", () => {
     expect(() => decodeHlc("1.2")).toThrow(/two dots/u);
     expect(() => decodeHlc("x.2.w-1")).toThrow(/digit runs/u);
   });
+});
 
-  it("encodes an empty diff3 string to zero bytes, and back", () => {
-    const codec = codecFor("body");
-    const encoded = codec.encode("");
-    expect(encoded).toHaveLength(0);
-    expect(codec.decode(encoded)).toBe("");
+/** §2.10 Fidelity per JSON's value representation. */
+function withoutNegativeZero(value: unknown): unknown {
+  if (typeof value === "number") return Object.is(value, -0) ? 0 : value;
+  if (Array.isArray(value)) return value.map(withoutNegativeZero);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, withoutNegativeZero(entry)]));
+  }
+  return value;
+}
+
+describe("a field codec round-trips arbitrary values (fast-check)", () => {
+  it("string codec", () => {
+    const codec = codecFor("text");
+    fc.assert(
+      fc.property(fc.string(), (value) => {
+        expect(codec.decode(codec.encode(value))).toBe(value);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it("number codec", () => {
+    const codec = codecFor("count");
+    fc.assert(
+      fc.property(
+        fc.double({ noNaN: true, noDefaultInfinity: true }).filter((value) => !Object.is(value, -0)),
+        (value) => {
+          expect(codec.decode(codec.encode(value))).toBe(value);
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it("boolean codec", () => {
+    const codec = codecFor("flag");
+    fc.assert(
+      fc.property(fc.boolean(), (value) => {
+        expect(codec.decode(codec.encode(value))).toBe(value);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it("json codec", () => {
+    const codec = codecFor("payload");
+    fc.assert(
+      fc.property(fc.jsonValue(), (value) => {
+        expect(codec.decode(codec.encode(value))).toEqual(withoutNegativeZero(value));
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it("date codec round-trips an arbitrary instant, decoded as a Temporal.Instant", () => {
+    const codec = codecFor("when");
+    fc.assert(
+      fc.property(fc.integer({ min: -8_640_000_000_000_000, max: 8_640_000_000_000_000 }), (epochMs) => {
+        const instant = Temporal.Instant.fromEpochMilliseconds(epochMs);
+        const decoded = codec.decode(codec.encode(instant));
+        expect(decoded instanceof Temporal.Instant).toBe(true);
+        expect((decoded as Temporal.Instant).equals(instant)).toBe(true);
+      }),
+      { numRuns: 200 },
+    );
   });
 });
 
 // ===========================================================================
-// The store boundary, against both drivers
+// §7.3 Materialization boundary codec mismatches
 // ===========================================================================
 
-const durableSchema = defineSchema({
-  [TABLE]: S.collection({ id: S.string(), title: S.string() }),
+describe("applyMaterializationBatch on a cross-codec decode failure (§7.3)", () => {
+  const crossDefinition = defineSchema({
+    values: S.collection({ count: S.number() }),
+  });
+  const crossSchema = buildSchemaDescriptor(crossDefinition, { scopeId: "scope-1" as ScopeId });
+  const crossTable = "values" as TableName;
+
+  it("writes SQL NULL and clears presence for bytes encoded under a different declared codec token, without throwing", async () => {
+    const executor = asyncSqlExecutor(openSqliteExecutor(":memory:"));
+    await installFrameworkSchema(executor);
+    const durable = initialDurableState(CLIENT_IDS[0]);
+    await reconcileClientSchema(executor, crossDefinition, crossSchema, durable);
+
+    const countField = crossDefinition.collections["values"]?.fields["count"];
+    if (countField === undefined) throw new Error("fixture: values.count is not declared");
+    const identity = identityOf("count", countField) as FieldName;
+    const rowUid = encodeRowUid("w-1" as WriterId, 1 as CreatorRowSeq);
+    const hlc: Hlc = { wallMs: 1, logicalCounter: 1, writerId: "w-remote" as WriterId };
+    const address = { table: crossTable, rowUid, field: identity };
+
+    const dateBytes = codecForToken("date").encode(Temporal.Now.instant());
+
+    const previous: ClientDurableState = durable;
+    const next: ClientDurableState = {
+      ...durable,
+      shadow: {
+        ...durable.shadow,
+        rows: {
+          ...durable.shadow.rows,
+          [rowKeyOf({ table: crossTable, rowUid })]: {
+            table: crossTable,
+            rowUid,
+            scopeId: "scope-1" as ScopeId,
+            liveness: { state: "live", hlc },
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+        fields: {
+          ...durable.shadow.fields,
+          [fieldKeyOf(address)]: {
+            ...address,
+            scopeId: "scope-1" as ScopeId,
+            value: dateBytes,
+            hlc,
+            relaySeq: 1 as RelaySeq,
+          },
+        },
+      },
+    };
+
+    const batch = buildMaterializationBatch(crossSchema, previous, next);
+    await expect(
+      executor.transaction(async (tx) => {
+        await applyMaterializationBatch(tx, crossSchema, batch);
+      }),
+    ).resolves.toBeUndefined();
+
+    const row = await executor.get({
+      sql: `SELECT count, _weft_present_count FROM "values" WHERE _weft_row_uid = ?`,
+      parameters: [String(rowUid)],
+      decode: (raw) => raw,
+    });
+    expect(row?.["count"]).toBeNull();
+    expect(row?.["_weft_present_count"]).toBe(0);
+  });
 });
+
+// ===========================================================================
+// Store boundary
+// ===========================================================================
 
 async function nodeExecutor(): Promise<AsyncSqlExecutor> {
   return asyncSqlExecutor(openSqliteExecutor(":memory:"));
@@ -218,9 +351,8 @@ const DRIVERS: readonly (readonly [string, () => Promise<AsyncSqlExecutor>])[] =
   ["wa-sqlite", waExecutor],
 ];
 
-/** Byte strings a field value may be, the zero-length one `2d7eb6d` lost included. */
+/** §3.21 Valid field byte values. */
 const BYTE_VALUES: readonly Uint8Array[] = [
-  new Uint8Array(0),
   new Uint8Array([0]),
   new Uint8Array([0, 0, 0]),
   new Uint8Array([0xff]),
@@ -291,7 +423,7 @@ describe.each(DRIVERS)("a domain string field survives the round trip, over %s",
 describe.each(DRIVERS)("the client store returns what it was given, over %s", (_name, makeExecutor) => {
   async function freshStore(): Promise<SqliteClientStore> {
     const executor = await makeExecutor();
-    await installClientSchema(executor, durableSchema);
+    await installFrameworkSchema(executor);
     return new SqliteClientStore(executor);
   }
 

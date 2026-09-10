@@ -59,7 +59,6 @@ tombstone_seq
 tombstone age
 
 relay epoch
-opaque schema hash/version/generation
 
 ```
 
@@ -86,7 +85,7 @@ A schema-conformant client:
 - does not intentionally mutate an application field declared immutable;
 - does not emit `set`, `delete`, or `restore` against a collection its schema treats as a log;
 - does not invent application fields outside its schema;
-- follows the schema generation negotiated for the scope.
+- encodes a field's bytes with the codec its identity names.
 
 The relay independently enforces all universal protocol safety rules.
 
@@ -312,7 +311,6 @@ txn_id
 attempt_no
 
 authored_epoch
-authored_schema_generation
 
 ops
 
@@ -328,7 +326,7 @@ attempt_hash =
 
 The client persists the canonical semantic body and hash before first network transmission.
 
-Everything in the body above is fixed at this moment, `authored_epoch` and `authored_schema_generation` included, and nothing re-stamps it: the hash *is* the attempt's identity, so rewriting a field of a stored body would change which transaction the relay has been asked about. An attempt consequently cannot be authored before both of those facts are known — the epoch per §2.1, the generation per §7.5 — and the intent waits as §2.12 held intent until they are. "Not yet transmitted, so safe to rewrite" is not an available escape: transmission history is not durable, rollback-proof evidence (§2.5).
+Everything in the body above is fixed at this moment, `authored_epoch` included, and nothing re-stamps it: the hash *is* the attempt's identity, so rewriting a field of a stored body would change which transaction the relay has been asked about. An attempt consequently cannot be authored before the epoch is known (§2.1), and the intent waits as §2.12 held intent until it is. "Not yet transmitted, so safe to rewrite" is not an available escape: transmission history is not durable, rollback-proof evidence (§2.5).
 
 The hash excludes ephemeral transport metadata:
 
@@ -656,43 +654,22 @@ logical_intent_id
 the application's intent — target, canonical value
 ```
 
-This is the state a local mutation takes while authoring is paused. Four
-conditions pause it:
-
-- §6.2's clock-skew repair;
-- §3.17's writer migration;
-- §6.3's blocked clock;
-- the genesis condition — the client has never been told the protocol
-  incarnation §2.4 requires an attempt to name. This is two independent facts,
-  the epoch (§2.1) and the schema generation (§7.5), each learned from a
-  handshake but on its own condition, and either one absent holds authoring.
+This is the state a local mutation takes while authoring is paused. Its
+recurring conditions are §6.2's clock-skew repair, §3.17's writer migration,
+and §6.3's blocked clock. A further, non-recurring condition also pauses it:
+the genesis condition — the client has never been told the epoch (§2.1) that
+§2.4 requires an attempt to name.
 
 The domain change commits and the intent is recorded durably in the same
 transaction (§7.13); the semantic attempt is authored when authoring resumes.
 Local writes are therefore accepted, never refused, for conditions the
 application can neither observe nor influence.
 
-The schema half of the genesis condition is the exception to that last clause,
-and the accept-never-refuse rule still governs it: the write must not be lost.
-But a refused schema identity is a property of the client's own build, its
-remedy is an application upgrade or an operator unpinning §7.7's rollback, and
-it can persist for as long as that takes. A client held for this reason
-therefore exposes the §7.5 refusal it is held behind — `schema_mismatch`,
-`schema_hash_mismatch`, `schema_upgrade_blocked` — and the fact that intent is
-accumulating unsent, so the application can tell the user something actionable
-rather than silently queueing writes for days.
-
-The fourth is the only one that is not re-enterable. The first three are
-recurring procedures; the genesis condition ends the first time each fact is
-learned and never returns — per §2.1 for the epoch, and because §7.7 forbids a
-generation moving backward, so a client that has been told one cannot unlearn
-it either. It is also the only one whose pause condition is a property of the
-client rather than of a procedure in progress, which is why it is read directly
-from the absence of a known epoch or a known generation rather than tracked as
-a flag. The two are read separately. Neither stands in for the other: a
-handshake may fence a writer while refusing its schema identity (§7.5), and it
-may accept a schema identity while refusing to fence, so each fact may be
-learned while the other is still absent.
+Genesis alone is not re-enterable: it ends the first time the epoch is learned
+(§2.1) and never returns. It is also the only one whose pause condition is a
+property of the client rather than of a procedure in progress, which is why it
+is read directly from the absence of a known epoch rather than tracked as a
+flag.
 
 It is a separate record rather than a transaction record with an absent attempt,
 because a transaction record requires `writer_id`, `device_txn_seq` and
@@ -960,36 +937,11 @@ scope_state(
     server_seq,
     tombstone_floor_seq,
 
-    schema_hash,
-    schema_version,
-    schema_generation,
-    schema_selection_pinned,
-
     safe_server_time_ms,
     gc_clock_status
 )
 
 ```
-
-The `schema_*` columns of `scope_state` are the **current selection**. The accepted binding of a version number to a schema hash is kept separately and append-only:
-
-```text
-schema_versions(
-    scope_id,
-    schema_version,
-
-    schema_hash,
-    first_generation,
-
-    PRIMARY KEY(
-        scope_id,
-        schema_version
-    )
-)
-
-```
-
-This is the **schema registry** of §7.5. It is never rewritten, and it must not be garbage-collected while the scope exists, because reusable version numbers would reopen the ABA problem that §7.5 closes. It does not violate schema blindness (§7.1): these are opaque identities, retained in exactly the way writer watermarks are retained without understanding rows, and it is naturally tiny — one entry per released version, not per mutation.
 
 ```text
 writers(
@@ -1097,7 +1049,6 @@ processed_txn_seq
 acknowledged_receipt_seq
 open-slot identity/progression state
 writer fence/status
-schema generation
 epoch
 tombstone floor
 
@@ -1143,7 +1094,6 @@ check:
     writer status
     writer fence
     epoch
-    schema generation
     writer transaction sequence
 
 validate/apply any receipt acknowledgement watermark
@@ -1239,27 +1189,25 @@ and P later commits under fence 7
 
 ```
 
-### 3.5 Schema-generation and epoch linearization
+### 3.5 Epoch linearization
 
-Schema-generation advances use the same write serialization.
+Epoch replacement uses the same write serialization.
 
-An old generation-N mutation either:
+An old-epoch mutation either:
 
 ```text
-commits before N+1 becomes current
+commits before the new epoch becomes current
 
 ```
 
 or:
 
 ```text
-obtains serialization after N+1
-rechecks generation
+obtains serialization after replacement
+rechecks epoch
 fails
 
 ```
-
-The same rule applies to a live epoch transition.
 
 When epoch replacement occurs because the entire relay database was restored, the relay must mint the new epoch before accepting network requests against the restored database.
 
@@ -1270,7 +1218,7 @@ A handshake that acquires mutation authority runs the authority-changing part in
 It:
 
 1. re-reads the scope;
-2. validates epoch/schema state;
+2. validates epoch state;
 3. re-reads the writer;
 4. increments `writer.fence`;
 5. commits;
@@ -1280,7 +1228,7 @@ A competing mutation therefore serializes either before or after that authority 
 
 A handshake acquires mutation authority only when it asks to. The request states whether the client needs a writer fence; steps 3 and 4 above run only under that request, and a handshake that does not make it advances nothing. A client that did not acquire holds no mutation authority afterwards — not the writer's current fence, which would place two live connections at one fence and defeat §2.2's purpose, but none.
 
-A client asks when it is about to exercise or verify writer authority: when it may transmit, when it is performing §3.13's status scan, when it is about to retire the writer under §3.7, or when it has never had an epoch confirmed at all (§2.1). It does not ask when it is re-establishing a session merely to learn the relay's current epoch, schema selection or head.
+A client asks when it is about to exercise or verify writer authority: when it may transmit, when it is performing §3.13's status scan, when it is about to retire the writer under §3.7, or when it has never had an epoch confirmed at all (§2.1). It does not ask when it is re-establishing a session merely to learn the relay's current epoch or head.
 
 ### 3.7 Writer retirement
 
@@ -1293,7 +1241,7 @@ A divergent writer can be explicitly retired.
 - runs inside the same serialized relay write path;
 - sets `writer.status = retired`.
 
-The fence it requires is obtained the same way §3.13's is, by a handshake that asks for one under §3.6, and §7.5's verdict on the client's build does not gate that request. A client whose schema the relay refuses can therefore still retire its writer, which is what keeps §3.17's migration reachable for exactly the client most likely to need it.
+The fence it requires is obtained the same way §3.13's is, by a handshake that asks for one under §3.6.
 
 A retired writer:
 
@@ -1524,7 +1472,7 @@ There is no `liveness_conflict` outcome. A field write does not CAS the row's li
 
 #### Which errors do not consume the slot
 
-`missing_predecessor`, stale fence, schema mismatch, epoch mismatch, authentication failure, `attempt_identity_conflict`, `slot_identity_conflict`, `invalid_attempt_progression`, `receipt_window_full`, and other writer-divergence errors do not consume the slot.
+`missing_predecessor`, stale fence, epoch mismatch, authentication failure, `attempt_identity_conflict`, `slot_identity_conflict`, `invalid_attempt_progression`, `receipt_window_full`, and other writer-divergence errors do not consume the slot.
 
 These are not outcomes. They create no receipt, do not advance `processed_txn_seq`, do not mutate synchronized state, and do not change the open-slot binding. Only a stored terminal receipt consumes a writer slot; every other relay error leaves the slot exactly as it was.
 
@@ -1686,9 +1634,6 @@ A persisted unresolved semantic attempt is `PROVEN_UNPROCESSED` only when all of
 
 1. the client pauses transmission for that writer (authoring may continue: this procedure classifies what was unresolved when it began, and a transaction authored afterwards is simply not in that set);
 2. it **freshly acquires** a new writer fence `Fnew` from the relay, within this paused procedure;
-
-   This acquisition is a request for authority, not a schema negotiation. §7.5's verdict on the client's build does not gate it. A build the relay has refused still needs to know the fate of the intent it authored before the refusal, and this procedure is the only thing that can tell it.
-
 3. transaction status is read under the new fenced session;
 4. the relay shows no matching receipt, no foreign/bound slot identity for that local transaction, and the slot is not already terminal.
 
@@ -1927,7 +1872,7 @@ no synchronized-state mutation
 
 This is not an outcome, for the same reason the non-outcome errors of §3.10 are not: nothing about relay state moved, so retrying the identical malformed request is always safe.
 
-**A recognized push whose operation content is malformed.** Once the envelope decodes into a `push` naming a real `(writer_id, device_txn_seq, txn_id, attempt_no, attempt_hash)`, it is a genuine attempt at that slot even if an entry of `ops` is not a well-formed `create`, `set`, `delete`, or `restore` — an unrecognized op kind, or a required field of the wrong shape (a `table` that is not a string, an `hlc` that is not a valid clock triple, and so on). The relay checks every op's shape before reading any op's content, in array order. The first structurally invalid op ends evaluation exactly as the first semantically rejected op would (§4.16): no later op is read, and no domain field or row register changes.
+**A recognized push whose operation content is malformed.** Once the envelope decodes into a `push` naming a real `(writer_id, device_txn_seq, txn_id, attempt_no, attempt_hash)`, it is a genuine attempt at that slot even if an entry of `ops` is not a well-formed `create`, `set`, `delete`, or `restore` — an unrecognized op kind, a required field of the wrong shape (a `table` that is not a string, an `hlc` that is not a valid clock triple, and so on), or a `set` whose value is zero bytes. The last of these is the same kind of shape fault as the others; a conformant client never sends one. The relay checks every op's shape before reading any op's content, in array order. The first structurally invalid op ends evaluation exactly as the first semantically rejected op would (§4.16): no later op is read, and no domain field or row register changes.
 
 The rejection this produces is evaluated at the same point in processing as `hlc_reuse` and the creator-UID rejections — under the writer's already-checked fence, epoch, and slot progression (§3.2–§3.8) — and it is the same kind of thing they are: a genuine terminal receipt.
 
@@ -1951,7 +1896,7 @@ outcome.failed_op_index = null
 
 ```
 
-`protocol_version_mismatch` is a permanent rejection (§3.10): one terminal receipt is stored, `processed_txn_seq` advances, the open-slot binding clears, and no domain field or row register changes. Unlike `epoch_changed` or `schema_generation_changed`, no later handshake on the same build can repair it: `protocol_version` is fixed by the client's compiled wire format, not by relay-side state the client can re-read. A corrected attempt requires the client to run a build that implements a `protocol_version` this relay accepts.
+`protocol_version_mismatch` is a permanent rejection (§3.10): one terminal receipt is stored, `processed_txn_seq` advances, the open-slot binding clears, and no domain field or row register changes. Unlike `epoch_changed`, no later handshake on the same build can repair it: `protocol_version` is fixed by the client's compiled wire format, not by relay-side state the client can re-read. A corrected attempt requires the client to run a build that implements a `protocol_version` this relay accepts.
 
 An `abort` attempt is not subject to this check. It carries no `ops` for the relay to misinterpret, so a mismatched `protocol_version` on an abort is harmless: it only closes the writer's own slot.
 
@@ -2431,7 +2376,6 @@ Realtime sockets, if used, carry hints such as:
 ```text
 latest_server_seq_hint
 epoch
-schema_generation
 
 ```
 
@@ -2575,13 +2519,6 @@ closing `PULL CURRENT STATE` fires when at least one of the following holds.
 3. **A bounded interval has elapsed since the last pull**, whatever the
    evidence says.
 
-A session replaced by a refusal the client cannot resolve locally — §7.5's
-schema refusals are the case that matters — is re-established on a bounded,
-backed-off interval, not immediately. The refusal is resolved by an application
-upgrade or an operator action (§7.7), neither of which another handshake brings
-closer, and the interval is bounded above by §6.6's tombstone retention for the
-same reason clause 3 is.
-
 Clause 3 is not an optimization and may not be omitted. Clauses 1 and 2 are
 both *evidence*, and a client's evidence only refreshes by contacting the
 relay — which those clauses would prevent. A client that is caught up, holds
@@ -2597,19 +2534,11 @@ this protocol close every other route to that evidence:
   transports have no relay-initiated message.
 - **A client does not handshake periodically.** A session is established once
   and replaced only by §3.13's fenced status scan, writer retirement, or a
-  pull refused `epoch_mismatch` or `schema_generation_changed`. An ordinary
-  transport drop and reconnect is none of these, so a client may hold one
-  stale handshake indefinitely.
+  pull refused `epoch_mismatch`. An ordinary transport drop and reconnect is
+  none of these, so a client may hold one stale handshake indefinitely.
 
   The first two replace the session in order to acquire authority and ask for
   a fence. The third replaces it in order to learn what changed, and does not.
-  This matters because the third can recur without limit: a client whose build
-  §7.5 refuses has every pull refused `schema_generation_changed` for as long
-  as the refusal lasts, and its cursor can never advance, so the "evidence it
-  is behind" clause above stays satisfied and nothing paces the cycle. Were
-  that cycle to acquire a fence each turn it would revoke the mutation
-  authority of every other copy of that writer, without limit, on behalf of a
-  client that cannot transmit at all.
 
 The interval is an implementation choice, bounded above by §6.6's tombstone
 retention: a client that does not pull within it may find its cursor below the
@@ -2627,7 +2556,6 @@ session_id
 request_id
 
 epoch
-schema_generation
 from_seq
 
 ```
@@ -2638,7 +2566,6 @@ The relay opens one SQLite read transaction and captures:
 through_seq
 tombstone_floor_seq
 epoch
-schema_generation
 
 ```
 
@@ -2648,9 +2575,6 @@ It validates:
 
 ```text
 request epoch == snapshot epoch
-
-request schema generation
-    == snapshot generation
 
 from_seq <= through_seq
 
@@ -2734,8 +2658,6 @@ request_id is the active pull
 
 response epoch is current
 
-response schema_generation is current
-
 response.from_seq
     == local last_server_seq
 
@@ -2756,7 +2678,6 @@ revalidate:
     session
     request
     epoch
-    schema generation
     current last_server_seq
 
 stage/apply all incoming
@@ -2885,7 +2806,7 @@ request_id
 
 ```
 
-and the expected epoch/schema-generation target.
+and the expected epoch target.
 
 A snapshot is one atomic request/response, at most one may be active at a
 time, and superseding it closes the old carrier — so `session_id` and
@@ -2900,8 +2821,6 @@ The relay reads:
 through_seq
 tombstone_floor_seq
 epoch
-schema_generation
-schema_hash
 
 all current rows
 all current fields
@@ -2917,7 +2836,7 @@ session_id is current
 
 request_id is the active request
 
-epoch/generation match target
+epoch matches target
 
 ```
 
@@ -3459,19 +3378,46 @@ relay knows only:
 
 ### 7.3 Additive wire evolution
 
-Once released, an existing synchronized field's wire contract is immutable.
-
-The following changes require a new field identity:
+A synchronized field's wire identity is:
 
 ```text
-rename
-wire-codec/type change
-merge-strategy change
-incompatible semantic reinterpretation
+name~codec
 
 ```
 
-Application fields may be deprecated but their old synchronized wire identities remain reserved.
+`name` is the field's declared `wire` name, or its local field name when none is declared. `codec` is one of:
+
+```text
+string
+number
+boolean
+json
+date
+
+```
+
+An enum field's codec token is `string`: an enum and a `string` field of the same name are one identity, so narrowing a `string` field to an enum, or widening an enum field to `string`, is not a wire change.
+
+Declaring `wire` keeps identity across a local rename: identity follows `wire`, so the application-visible field name may change without moving what synchronizes with a device that has not upgraded.
+
+A collection declares `retired`, and the schema declares its own top-level `retired`: the identities a collection once synchronized and no longer does, and the collections the schema once declared and no longer does. Bytes an older device still holds may name a retired identity or collection; nothing currently declared claims them.
+
+None of the following changes wire identity:
+
+```text
+nullable
+default
+enum values
+merge mode
+index
+jsonType
+rank scope
+relationships
+collection kind
+
+```
+
+A rename that does not declare `wire`, or a change of codec token, is a new identity. The relay and an unrelated client see it as an unrelated field: nothing migrates or reinterprets bytes stored under the identity it replaces.
 
 ### 7.4 Retracted
 
@@ -3479,146 +3425,23 @@ The content of this section has been retracted and is no longer part of
 the protocol. The number is retained so that the surrounding section
 numbering is unchanged.
 
-### 7.5 Opaque relay schema fencing
+### 7.5 Retracted
 
-The relay stores only opaque fencing metadata, in **two separate structures** (§2.14):
+The content of this section has been retracted and is no longer part of
+the protocol. The number is retained so that the surrounding section
+numbering is unchanged.
 
-```text
-schema registry
-    schema_version → accepted schema_hash
-                     + first_generation
-    append-only; never rewritten; never GC'd
+### 7.6 Retracted
 
-current selection
-    schema_hash
-    schema_version
-    schema_generation
-    schema_selection_pinned
+The content of this section has been retracted and is no longer part of
+the protocol. The number is retained so that the surrounding section
+numbering is unchanged.
 
-```
+### 7.7 Retracted
 
-`schema_version` is not merely an ordering hint. Once a `(version, hash)` pair has been accepted, that association is protocol history. The registry, not the current selection, is what a presented version is checked against:
-
-```text
-version never before registered
-    → a permitted upgrade may bind it to the
-      presented hash
-
-version v registered as (v, h)
-    → (v, h) is the only valid representation of v
-
-presented (v, h2) with h2 != h
-    → hard mismatch, always, whatever version is
-      currently selected
-
-```
-
-Handshake semantics are:
-
-```text
-presented version is registered
-with a different hash
-    → hard mismatch
-
-no established selection
-    → register if new, then adopt hash/version
-
-same version as current selection
-+ same hash
-    → compatible
-
-higher version than current selection,
-selection not pinned
-    → register the pair if new
-      adopt hash/version
-      increment schema_generation
-
-higher version than current selection,
-selection pinned
-    → schema_upgrade_blocked
-
-lower version than current selection
-    → schema mismatch
-
-```
-
-A client's `schema_generation` is learned, never assumed. It is established only by a handshake whose presented `(schema_version, schema_hash)` this table accepts; a handshake that the table refuses establishes none, and a client that has never had one accepted has no generation at all. §2.4 fixes `authored_schema_generation` into an attempt's identity at authoring time, so a mutation authored before that point names a generation the relay never issued and is refused by §7.6 for the whole life of that attempt. Because §2.3 forbids gaps in a writer's sequence, such an attempt also blocks every later transaction from the same writer. Local mutations by a client that has never been told a generation are held as §2.12 accepted-but-unauthored intent, and authored once one arrives.
-
-Schema-identity acceptance and writer-fence acquisition are separate outcomes of one handshake. A handshake may fence a writer while refusing its schema identity: the relay refuses what the client may execute, not who the client is. A client that holds a current fence and a known epoch has therefore not necessarily been given a generation, and §2.1's genesis condition being discharged is not evidence that this one is.
-
-The registry check runs first, so it applies to every branch below it, including "higher version" and "no established selection". A scope with no current selection may still hold registry entries, so its "register if new" step cannot rebind a released version either. This closes an ABA problem on version identity: because §7.7 permits an operator to roll the current selection backward, an already-released version would otherwise stop being the current one and so escape the same-version comparison, letting a different build re-bind that released version number to a different wire contract — and permanently locking out the build that legitimately owns it. Comparing against the registry instead of the selection makes a released version's meaning immutable, which is what §7.3 already requires of released wire identities.
-
-The binding holds against the complete failure model, including relay restoration from backup: a restored database brings its registry with it, so a restoration cannot rebind a released version either.
-
-The authority-changing update is serialized through the relay write-linearization boundary.
-
-### 7.6 Active-session schema fencing
-
-Each semantic attempt records:
-
-```text
-authored_schema_generation
-
-```
-
-A new attempt may execute only when that generation is still current inside the serialized relay mutation transaction.
-
-A request that validated N before entering the write transaction must re-read and fail if N+1 committed first.
-
-A previously executed N receipt remains retrievable after N+1 becomes active.
-
-A generation that was never current is not a stale generation. The re-read rule above describes an attempt that was valid when authored and lost a race; an attempt naming a generation the relay never issued was never executable at any instant and never becomes so, since §7.7 forbids the generation moving backward. §7.5's genesis condition exists so that no such attempt is authored.
-
-Refusing a client's schema identity refuses what that client may execute, not who it is. It neither grants nor withholds a writer fence: whether a handshake acquires one is decided by §3.6's request alone. In particular a client whose schema this section refuses may still acquire a fence for §3.13's status scan and §3.7's retirement, and must be able to — it is precisely the client most likely to need both.
-
-### 7.7 Schema rollback
-
-Rollback is explicit operator action.
-
-It changes only the **current selection**. It never creates, rewrites, or reopens a registry binding (§7.5). It must therefore reference an already registered pair:
-
-```text
-rollback to (v, h)
-where the registry holds (v, h)
-    → permitted
-
-rollback to (v, hX)
-where the registry holds (v, h), hX != h
-    → refused
-
-rollback to an unregistered version
-    → refused
-
-```
-
-Otherwise the privileged operator API would become a second route to changing what a released version means.
-
-A permitted rollback installs the selected opaque hash/version and increments:
-
-```text
-schema_generation
-
-```
-
-Generation never moves backward.
-
-Rollback is also **sticky**. It sets:
-
-```text
-schema_selection_pinned = true
-
-```
-
-While pinned, no handshake may advance the selection: a client presenting a legitimately higher version receives `schema_upgrade_blocked` rather than silently undoing the rollback.
-
-Returning to automatic advancement is explicit operator action:
-
-```text
-unpin
-
-```
-
-after which §7.5's registry rules still apply, so a rolled-back version may become current again only under the hash it is registered with.
+The content of this section has been retracted and is no longer part of
+the protocol. The number is retained so that the surrounding section
+numbering is unchanged.
 
 ### 7.8 Retracted
 
@@ -3648,6 +3471,10 @@ Generated query compilation ensures synchronized rows are filtered by current vi
 _weft_liveness_state = 'LIVE'
 
 ```
+
+A further predicate hides a row a non-nullable field has no honest value for. For a non-nullable field `c` with no declared default, `_weft_present_c = 1 AND c IS NOT NULL`: an absent value has no default to cover it, so absence hides the row exactly as a stored null does. For a non-nullable field `c` with a declared default, `(_weft_present_c = 0 OR c IS NOT NULL)`: the default covers absence, so only a stored null hides the row. One such predicate, covering every non-nullable field of a table, applies on that table's every read path.
+
+An enum field's read is open: a stored value outside the field's declared set is shown as read, not hidden or refused. Such a value arises from a device on another build writing a value this build's declared set does not list, because enum values are not identity (§7.3).
 
 A client may materialize a generated `_weft_deleted_hlc` column — NULL when
 live, the liveness HLC when deleted — if that suits query compilation. It is a
@@ -3686,7 +3513,6 @@ Every state-changing relay request has exactly one serialized linearization posi
 
 ```text
 writer fence changes
-schema-generation changes
 epoch changes
 duplicate copies
 other writer mutations
@@ -3696,14 +3522,14 @@ other writer mutations
 Every mutable authority check is re-read after write serialization, including:
 
 - writer fence/status;
-- epoch and schema generation;
+- epoch;
 - writer sequence;
 - slot logical identity;
 - attempt progression;
 - retryable-receipt ceiling;
 - receipt-window admission.
 
-Therefore an authorization/fence/generation/progression condition cannot become stale between validation and commit.
+Therefore an authorization/fence/progression condition cannot become stale between validation and commit.
 
 ### 8.2 Duplicate-attempt theorem
 
@@ -3976,6 +3802,8 @@ If a client has installed authoritative current state through sequence `C`, then
 
 It follows that a terminal transaction whose candidate loses an existing register is finalized correctly with no readback: the winner's record is either delivered by the next ordinary incremental pull, when its `server_seq` exceeds the cursor, or already held, when it does not. No explicit point read is required, and none is defined (§5.4).
 
+An ordinary read never persists a read-time default. A `create` that omits a non-nullable field with a declared default writes that default as the field's value.
+
 ### 8.22 Exact-base ancestry theorem
 
 For schema-conformant diff3 use:
@@ -4079,11 +3907,11 @@ The content of this section has been retracted and is no longer part of
 the protocol. The number is retained so that the surrounding section
 numbering is unchanged.
 
-### 8.30 Schema-fencing theorem
+### 8.30 Retracted
 
-A transaction authored under generation N cannot newly execute after N+1 becomes current because generation is re-read inside the same serialized transaction that would commit the mutation.
-
-The relay need not know what either schema contains.
+The content of this section has been retracted and is no longer part of
+the protocol. The number is retained so that the surrounding section
+numbering is unchanged.
 
 ### 8.31 `server_seq` theorem
 
@@ -4105,7 +3933,7 @@ numbering is unchanged.
 
 ### 8.33 Quiescent convergence theorem
 
-Within one current epoch and schema generation:
+Within one current epoch:
 
 > Once all retryable writer slots have terminalized, all explicitly recoverable conflicts have either been resolved or remain intentionally quarantined, no new mutations occur, and every clean schema-conformant client has refreshed through the same relay sequence, all clean clients expose identical synchronized state.
 
@@ -4222,20 +4050,6 @@ while W1/seq 1 is still unresolved
 → W1 material survives for classification
 → push selector never transmits a W1 record
 
-relay registry holds (v1, h1)
-client presents (v2, h2)
-→ registered and adopted
-operator rolls selection back to (v1, h1)
-→ selection pinned
-a different v2 build presents (v2, h1)
-→ registry says v2 means h2
-→ hard mismatch, not silent adoption
-the legitimate (v2, h2) build presents again
-while pinned
-→ schema_upgrade_blocked
-operator unpins
-→ (v2, h2) may become current again
-
 client cursor below tombstone_floor_seq
 → cursor_below_tombstone_floor
 → client resyncs by snapshot
@@ -4261,11 +4075,6 @@ both miss optimistic receipt lookup
 first commits
 second obtains serialization
 → second returns receipt only
-
-old generation push begins
-generation N+1 commits
-old push reaches serialized mutation
-→ old push fails generation recheck
 
 same-fence request is delayed
 status queried without new fence
@@ -4421,17 +4230,11 @@ The distinction is between a stale fact and an ungrounded one. A client holding 
 
 An absent epoch is distinct from a structurally valid one. A client that has never confirmed an epoch holds no authored incarnation of any kind, only held intent, and — after a clone or rollback — inbox material from those holds carrying no `txn_id`.
 
-### 8.39 Grounded-generation stamp theorem
+### 8.39 Retracted
 
-No stored attempt names a schema generation no relay ever issued, and a client held for want of one says so.
-
-Equivalently: a client whose negotiated schema generation is absent holds no authored transaction, and exposes the §7.5 refusal it is held behind.
-
-A push whose generation disagrees with the relay's is refused `schema_generation_changed`, and §3.8 fixes the stamp at authoring, so an attempt naming a generation no relay issued is unpushable for the life of the record and §2.3 blocks the writer's later sequence behind it.
-
-This does not follow from §8.38 and does not imply it. The two stamps are granted by different verdicts of the same handshake — the writer fence supplies the epoch, the schema verdict supplies the generation — and §2.12 requires them read separately, so either may be absent while the other is known. A client may therefore satisfy §8.38 and violate this, or the reverse.
-
-The obligations also differ in what they demand of the client while the hold lasts. An absent epoch is resolved by reaching any relay, so §2.12's rule that held writes are invisible to the application stands. An absent generation need not resolve at all: the remedy is an application upgrade, or an operator unpinning a §7.7 rollback, and the hold can persist for as long as that takes. A client held on schema grounds must therefore surface the refusal it is held behind — `schema_mismatch`, `schema_hash_mismatch`, `schema_upgrade_blocked` — together with the fact that intent is accumulating unsent. Accepting the writes is still required; concealing why they are not moving is not.
+The content of this section has been retracted and is no longer part of
+the protocol. The number is retained so that the surrounding section
+numbering is unchanged.
 
 ### 8.40 Fence-grant liveness theorem
 
@@ -4446,3 +4249,11 @@ The relay, not merely the conforming client, enforces both finite bounds. A clie
 The relay ceiling is a resource invariant only. Retry policy is client-side and the relay is never told it (§3.20).
 
 The SQLite, worker, transport, and React implementations are treated as refinements of this abstract state machine rather than as the source of its semantics.
+
+### 8.41 Visible-projection convergence theorem
+
+Within one current epoch:
+
+> Two quiescent, schema-conformant clients declaring the same schema expose identical visible rows, where a visible row is the §7.11 row-hiding predicate's projection over the synchronized state.
+
+§8.33 already gives synchronized-state agreement between quiescent clients regardless of which schema either declares; this theorem is the same agreement carried through §7.11's projection for two clients whose schemas happen to match.

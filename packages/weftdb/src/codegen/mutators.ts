@@ -15,7 +15,7 @@
  *   offer a call that always fails).
  */
 
-import { type CollectionDefinition, type SchemaDefinition } from "./dsl.ts";
+import { type CollectionDefinition, type FieldDefinition, type SchemaDefinition } from "./dsl.ts";
 import { assertDistinctGeneratedNames, propertyName, typeName } from "./shared.ts";
 
 export interface MutatorOptions {
@@ -37,23 +37,48 @@ ${sections.join("\n\n")}
 `;
 }
 
+function enumFieldsOf(collection: CollectionDefinition): ReadonlyArray<readonly [string, FieldDefinition]> {
+  return Object.entries(collection.fields).filter(([, field]) => field.values !== undefined);
+}
+
+/** Per §7.3, type guard `isKnown<Table><Field>` over an enum field's declared values. */
+function enumGuardName(table: string, name: string): string {
+  return `isKnown${table}${typeName(name, "")}`;
+}
+
+/** Per §7.3, the closed union type that `isKnown<Table><Field>` narrows to. */
+function enumValueType(table: string, name: string): string {
+  return `${table}${typeName(name, "")}Value`;
+}
+
+function enumGuard(table: string, name: string, field: FieldDefinition): string {
+  const values = field.values ?? [];
+  const literal = values.map((value) => JSON.stringify(value)).join(" | ");
+  const checks = values.map((value) => `value === ${JSON.stringify(value)}`).join(" || ");
+  return (
+    `export type ${enumValueType(table, name)} = ${literal};\n` +
+    `export function ${enumGuardName(table, name)}(value: string): value is ${enumValueType(table, name)} {\n  return ${checks};\n}`
+  );
+}
+
 function generateTableMutators(tableName: string, collection: CollectionDefinition): string {
   const table = typeName(tableName, "");
   const tableKey = JSON.stringify(tableName);
-  const rowType = `AppSchema[${tableKey}]["row"]`;
+  const rowType = `AppSchema[${tableKey}]["write"]`;
+  const enumFields = enumFieldsOf(collection);
 
-  // §2.10: a field omitted from create is ABSENT, not null or zero.
-  // The schema answers with nullable (absent reads as null) or a read-time
-  // `default`. A non-nullable field with neither has no answer, so `create`
-  // requires it rather than accepting `Partial` over every field and failing
-  // at read.
+  const parts: string[] = enumFields.map(([name, field]) => enumGuard(table, name, field));
+
+  // Per §2.10 and §7.3, a field omitted from create is ABSENT. The schema
+  // answers with nullable or a `default`. A non-nullable field without either
+  // becomes required.
   const required = Object.entries(collection.fields)
     .filter(([, field]) => field.nullable !== true && field.default === undefined)
     .map(([name]) => JSON.stringify(propertyName(name)));
   const openingType =
     required.length === 0 ? `Partial<${rowType}>` : `Partial<${rowType}> & Pick<${rowType}, ${required.join(" | ")}>`;
 
-  const parts: string[] = [
+  parts.push(
     overload({
       name: `create${table}`,
       params: `openingFields: ${openingType}`,
@@ -61,7 +86,7 @@ function generateTableMutators(tableName: string, collection: CollectionDefiniti
       txReturn: "RowUid",
       body: `return db.create(${tableKey}, openingFields);`,
     }),
-  ];
+  );
 
   // Log tables are create-only. Generating set/delete/restore would
   // compile then fail locally as schema conformance.

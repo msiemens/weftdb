@@ -181,7 +181,6 @@ export function searchCell(world: WorldState): string {
     if (client.ephemeral.statusScan !== null) stalled += 1;
     if (durable.resyncRequired) stalled += 1;
     if (durable.blockedClock) stalled += 1;
-    if (durable.schemaRefusal !== null) ungrounded += 1;
     if (durable.writerEpoch === null) ungrounded += 1;
   }
 

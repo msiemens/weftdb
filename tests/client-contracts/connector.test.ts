@@ -40,7 +40,7 @@ runConnectorContract("nodeSqlite (:memory:)", {
 class InertStore implements AtomicStore {
   durable: ClientDurableState | null = null;
   load(): Promise<ClientDurableState> {
-    this.durable ??= initialDurableState(schemaOf(identityA), { scopeId: identityA.scopeId as ScopeId });
+    this.durable ??= initialDurableState({ scopeId: identityA.scopeId as ScopeId });
     return Promise.resolve(this.durable);
   }
   commit(_expected: ClientDurableState["revision"], next: ClientDurableState): Promise<void> {

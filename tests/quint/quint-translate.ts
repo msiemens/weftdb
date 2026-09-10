@@ -13,13 +13,7 @@ import type {
   LocalMutationTarget,
 } from "../../packages/weftdb/src/core/client/index.ts";
 import { createRelayProtocol } from "../../packages/weftdb/src/core/relay/index.ts";
-import type {
-  ClientId,
-  FieldName,
-  RowAddress,
-  SchemaHash,
-  SchemaVersion,
-} from "../../packages/weftdb/src/core/protocol/index.ts";
+import type { ClientId, FieldName, RowAddress } from "../../packages/weftdb/src/core/protocol/index.ts";
 import { buildCreateRowOps, type OpeningField } from "../../packages/weftdb/src/client/create-ops.ts";
 import {
   clientNowMs,
@@ -98,14 +92,6 @@ function mergeModeOf(f: FieldName): "lww" | "exact_base" {
   return f === ("body" as FieldName) ? "exact_base" : "lww";
 }
 
-function translateSchemaHash(quintHash: number): SchemaHash {
-  return `sha-v${String(quintHash)}` as SchemaHash;
-}
-
-function translateSchemaVersion(quintVersion: number): SchemaVersion {
-  return quintVersion as SchemaVersion;
-}
-
 // ===========================================================================
 // Row identity registry: Quint `RowRef` (`{table, creator, cseq}`) minted by
 // an authoring_create step -> the `RowAddress` the world assigned it.
@@ -145,7 +131,6 @@ export type TranslationFamily =
   | "authoring_restore"
   | "authoring_multi"
   | "handshake"
-  | "schema_handshake"
   | "deliver_push"
   | "deliver_pull"
   | "deliver_snap"
@@ -169,7 +154,6 @@ export function familyNeedsCommand(family: TranslationFamily): boolean {
     case "authoring_restore":
     case "authoring_multi":
     case "handshake":
-    case "schema_handshake":
     case "deliver_push":
     case "deliver_pull":
     case "deliver_snap":
@@ -208,8 +192,6 @@ const NAME_FAMILY: Readonly<Record<string, TranslationFamily>> = {
   clientTxnMultiP: "authoring_multi",
   clientHandshake: "handshake",
   clientHandshakeP: "handshake",
-  clientSchemaHandshake: "schema_handshake",
-  clientSchemaHandshakeP: "schema_handshake",
   relayHandlePush: "deliver_push",
   relayHandlePushMsg: "deliver_push",
   relayHandlePushReq: "deliver_push",
@@ -445,13 +427,11 @@ function quintRecordFromField(state: QuintItfState, pickName: string, fieldName:
 }
 
 /**
- * The one entry point: given the running world, the row registry, and the
- * transition from `prev` to `cur`, produce the `WorldCommand`s to apply (if
- * any) and a coverage-report-shaped explanation. `handshake`/`schema_handshake`
- * return only their leading command(s) (`upgrade_client_schema` and/or
- * `wake_sync`); the runner (`quint-replay.ts`) threads the rest of that
- * composite through, since it depends on the world state the leading
- * command(s) actually produced.
+ * The entry point. Given the running world, row registry, and transition
+ * from `prev` to `cur`, produces the `WorldCommand`s to apply and a coverage
+ * report explanation. `handshake` returns only its leading command (`wake_sync`).
+ * The runner (`quint-replay.ts`) threads the remaining commands, which depend
+ * on the world state the leading command produced.
  */
 export function translateQuintStep(
   world: WorldState,
@@ -618,8 +598,7 @@ export function translateQuintStep(
       };
     }
 
-    case "handshake":
-    case "schema_handshake": {
+    case "handshake": {
       if (cid === null) return { status: "unrecognized", reason: "no cid pick", commands: [] };
       const clientState = world.clients[cid];
       if (clientState === undefined) {
@@ -635,23 +614,8 @@ export function translateQuintStep(
           commands: [],
         };
       }
-      const commands: WorldCommand<QuintReplayMutation>[] = [];
-      if (family === "schema_handshake") {
-        const verPick = cur.picks["ver"];
-        const hashPick = cur.picks["hash"];
-        if (verPick === undefined || !verPick.some || hashPick === undefined || !hashPick.some) {
-          return { status: "unrecognized", reason: "schema_handshake missing ver/hash picks", commands: [] };
-        }
-        commands.push({
-          kind: "upgrade_client_schema",
-          clientId: cid as ClientId,
-          schemaVersion: translateSchemaVersion(Number(verPick.value)),
-          schemaHash: translateSchemaHash(Number(hashPick.value)),
-        });
-      }
       const event: ClientEvent = { kind: "wake_sync", nowMs: clientNowMs(world, cid as ClientId) };
-      commands.push({ kind: "client_event", clientId: cid as ClientId, event });
-      return { status: "translated", commands };
+      return { status: "translated", commands: [{ kind: "client_event", clientId: cid as ClientId, event }] };
     }
 
     case "deliver_push": {

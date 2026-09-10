@@ -39,7 +39,6 @@ import {
   canonical,
   initialDurableState,
   INITIAL_EPOCH,
-  INITIAL_SCHEMA_GENERATION,
   LWW_FIELDS,
   encodeRowUid,
   SCOPE_ID,
@@ -64,7 +63,6 @@ function bodyFor(writerId: WriterId, seq: number): SemanticAttemptBody {
     txnId: `txn:${String(writerId)}:${seq}` as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: INITIAL_EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {

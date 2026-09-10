@@ -27,9 +27,6 @@ import {
   type RequestId,
   type Revision,
   type RowAddress,
-  type SchemaGeneration,
-  type SchemaHash,
-  type SchemaVersion,
   type ScopeId,
   type SemanticAttemptBody,
   type SessionId,
@@ -52,9 +49,13 @@ import type {
 import type { AuthContext, RelayConfig, RelayState, ScopeState } from "../../packages/weftdb/src/core/relay/index.ts";
 import { UNNEGOTIATED_EPOCH } from "../../packages/weftdb/src/client/bootstrap.ts";
 import { buildCreateRowOps, type OpeningField } from "../../packages/weftdb/src/client/create-ops.ts";
+import { buildSchemaDescriptor, defineSchema, S } from "../../packages/weftdb/src/schema.ts";
+import type { SchemaDefinition } from "../../packages/weftdb/src/codegen/dsl.ts";
+import type { SchemaDescriptor } from "../../packages/weftdb/src/client/schema.ts";
 import { encodeRowUid, parseRowUid } from "../../packages/weftdb/src/shared/codec/row-uid.ts";
 import { attemptHashOf } from "../../packages/weftdb/src/shared/codec/attempt-hash.ts";
 import { digestCanonicalBytes as valueDigest } from "../../packages/weftdb/src/shared/codec/digest.ts";
+import { stableStringify } from "../../packages/weftdb/src/shared/codec/json-value.ts";
 import { rowKey, type WorldLocalMutationModel, type WorldState } from "./world.ts";
 
 export { attemptHashOf, encodeRowUid, parseRowUid, valueDigest, UNNEGOTIATED_EPOCH };
@@ -88,6 +89,10 @@ export interface WorldConfig {
   readonly tombstoneTtlMs: number;
   /** §6.6 forward jump past which `withRelayTime` pauses GC instead of advancing. */
   readonly maxRelayClockJumpMs: number;
+  /**
+   * §7.2 per-client declared schema, keyed by `String(clientId)`.
+   */
+  readonly clientSchemas?: ReadonlyMap<string, SchemaDescriptor>;
 }
 
 export const DEFAULT_WORLD_CONFIG: WorldConfig = {
@@ -130,22 +135,14 @@ export function relayConfigFrom(config: WorldConfig): RelayConfig {
 
 export const SCOPE_ID = "scope-1" as ScopeId;
 export const TABLE = "notes" as TableName;
+/**
+ * §7.3 this simulation's field names are wire identities directly.
+ */
 export const LWW_FIELDS: readonly FieldName[] = ["title" as FieldName, "tag" as FieldName];
 /** Declared diff3 in the client schema. The relay must not be able to tell. */
 export const EXACT_FIELDS: readonly FieldName[] = ["body" as FieldName];
 export const ALL_FIELDS: readonly FieldName[] = [...LWW_FIELDS, ...EXACT_FIELDS];
 export const INITIAL_EPOCH = "E1" as Epoch;
-export const INITIAL_SCHEMA_VERSION = 1 as SchemaVersion;
-export const INITIAL_SCHEMA_HASH = "sha-v1" as SchemaHash;
-/**
- * The build one device may be upgraded to (`upgrade_client_schema`). A second
- * §7.3 wire identity is required. With only one, the handshake always accepts
- * the schema, so §7.5 refusals (and the §2.12 hold while generation is
- * unnegotiated) are unreachable.
- */
-export const UPGRADE_SCHEMA_VERSION = 2 as SchemaVersion;
-export const UPGRADE_SCHEMA_HASH = "sha-v2" as SchemaHash;
-export const INITIAL_SCHEMA_GENERATION = 1 as SchemaGeneration;
 export const INITIAL_NOW_MS = 1_000;
 
 /**
@@ -156,10 +153,7 @@ export const INITIAL_NOW_MS = 1_000;
 export const GROUNDED_CLIENT_IDS: readonly ClientId[] = ["c1" as ClientId, "c2" as ClientId];
 
 /**
- * Clients that start at genesis: never completed a handshake, so no epoch
- * confirmed (§3.5) and no schema generation negotiated (§7.5). Seeding this
- * client is what stops §8.38/§8.39 from passing on an empty set. Grounded
- * the ordinary way: a handshake the generator puts on the wire and delivers.
+ * §3.5 Clients that have never completed a handshake.
  */
 export const GENESIS_CLIENT_IDS: readonly ClientId[] = ["c3" as ClientId];
 
@@ -172,13 +166,52 @@ export function isGenesisClient(clientId: ClientId): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// §7.2 Client schema projections
+// ---------------------------------------------------------------------------
+
+/** The narrow projection, exactly the three fields of `LWW_FIELDS` and `EXACT_FIELDS`. */
+export const NARROW_SCHEMA_DEFINITION: SchemaDefinition = defineSchema({
+  notes: S.collection({
+    title: S.string(),
+    tag: S.string({ nullable: true }),
+    body: S.string({ merge: "diff3", default: "" }),
+  }),
+});
+
+/** The narrow projection extended with one required-with-default and one nullable field. */
+export const WIDE_SCHEMA_DEFINITION: SchemaDefinition = defineSchema({
+  notes: S.collection({
+    title: S.string(),
+    tag: S.string({ nullable: true }),
+    body: S.string({ merge: "diff3", default: "" }),
+    extra: S.string({ default: "" }),
+    optional: S.string({ nullable: true }),
+  }),
+});
+
+/**
+ * §7.2 runtime descriptor for a client schema definition.
+ */
+export function schemaDescriptorFor(definition: SchemaDefinition): SchemaDescriptor {
+  const generated = buildSchemaDescriptor(definition, { scopeId: SCOPE_ID });
+  return { ...generated, ...demoAuthoringConfig };
+}
+
+// ---------------------------------------------------------------------------
 // Canonical value encoding
 // ---------------------------------------------------------------------------
 
 const ENCODER = new TextEncoder();
+const DECODER = new TextDecoder();
 
+/** §7.3 JSON string codec, the one production uses. */
 export function canonical(text: string): CanonicalBytes {
-  return ENCODER.encode(text);
+  return ENCODER.encode(stableStringify(text));
+}
+
+/** Inverse of `canonical`. */
+export function decodeCanonical(bytes: CanonicalBytes): string {
+  return JSON.parse(DECODER.decode(bytes)) as string;
 }
 
 // Re-exported rather than reimplemented: `core/relay/attempt.ts` compares
@@ -206,7 +239,6 @@ export interface CraftedPushSpec {
   readonly txnId: TxnId;
   readonly attemptNo: AttemptNo;
   readonly authoredEpoch: Epoch;
-  readonly authoredSchemaGeneration: SchemaGeneration;
   readonly ops: readonly MutationOp[];
 }
 
@@ -218,7 +250,6 @@ export function craftPush(spec: CraftedPushSpec): PushRequest {
     txnId: spec.txnId,
     attemptNo: spec.attemptNo,
     authoredEpoch: spec.authoredEpoch,
-    authoredSchemaGeneration: spec.authoredSchemaGeneration,
     kind: "mutation",
     ops: spec.ops,
   };
@@ -302,17 +333,6 @@ export function initialScopeState(nowMs: number): ScopeState {
     epoch: INITIAL_EPOCH,
     relaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: INITIAL_SCHEMA_VERSION,
-    schemaHash: INITIAL_SCHEMA_HASH,
-    schemaGeneration: INITIAL_SCHEMA_GENERATION,
-    schemaRegistry: {
-      [String(INITIAL_SCHEMA_VERSION)]: {
-        hash: INITIAL_SCHEMA_HASH,
-        firstGeneration: INITIAL_SCHEMA_GENERATION,
-      },
-    },
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs: nowMs,
     gcClockStatus: "ok",
     fields: {},
@@ -329,13 +349,8 @@ export function initialRelayState(nowMs: number): RelayState {
 }
 
 /**
- * An already-negotiated client (`c1`/`c2`).
- *
- * `writerEpoch` and `schemaGeneration` are seeded at the relay's values as
- * after an earlier handshake; `writerFence` is null because a fence does not
- * survive a session (§2.2). Epoch known and fence absent is the routine
- * between-sessions state (§2.1). Losing a fence does not unlearn an
- * epoch. Genesis is a client that has never confirmed one.
+ * §2.1 An already-negotiated client. `writerEpoch` holds the relay's value,
+ * `writerFence` is null, the routine between-sessions state.
  */
 export function initialDurableState(clientId: ClientId): ClientDurableState {
   return {
@@ -355,10 +370,6 @@ export function initialDurableState(clientId: ClientId): ClientDurableState {
     shadowEpoch: INITIAL_EPOCH,
     lastRelaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaGeneration: INITIAL_SCHEMA_GENERATION,
-    schemaRefusal: null,
-    schemaVersion: INITIAL_SCHEMA_VERSION,
-    schemaHash: INITIAL_SCHEMA_HASH,
 
     observedHlcFloor: null,
     lastEmittedHlc: null,
@@ -374,24 +385,8 @@ export function initialDurableState(clientId: ClientId): ClientDurableState {
 }
 
 /**
- * A genesis client: the durable state `client/bootstrap.ts` writes for an
- * empty store, with deterministic identities substituted for random ones
- * (`crypto.randomUUID` would make a trace unreplayable).
- *
- *   writerEpoch      null    : never confirmed, so §2.12 holds local
- *                               mutation rather than stamping an epoch no
- *                               relay holds (§2.1).
- *   schemaGeneration null    : never negotiated. §7.5 grants a generation
- *                               only to a handshake that accepts this build,
- *                               independently of the epoch.
- *   shadowEpoch      sentinel: a different question (what epoch is the
- *                               shadow content from); an empty shadow has no
- *                               answer. `admitHandshake` adopts the relay's
- *                               epoch at `lastRelaySeq === 0`.
- *   lastRelaySeq     0       : first pull is from the beginning.
- *
- * Seeding a "close enough" epoch or pre-adopting the relay's generation would
- * rebuild the blind spot this client exists to remove.
+ * §2.1 A genesis client. `writerEpoch` is null, `shadowEpoch` is UNNEGOTIATED_EPOCH,
+ * `lastRelaySeq` is 0.
  */
 export function genesisDurableState(clientId: ClientId): ClientDurableState {
   return {
@@ -410,13 +405,6 @@ export function genesisDurableState(clientId: ClientId): ClientDurableState {
     shadowEpoch: UNNEGOTIATED_EPOCH,
     lastRelaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    // §7.5: this build's own wire identity. Same values the grounded
-    // clients present, so the genesis client differs in exactly the
-    // two facts under test.
-    schemaGeneration: null,
-    schemaRefusal: null,
-    schemaVersion: INITIAL_SCHEMA_VERSION,
-    schemaHash: INITIAL_SCHEMA_HASH,
 
     observedHlcFloor: null,
     lastEmittedHlc: null,

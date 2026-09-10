@@ -32,34 +32,29 @@ function decodeDateText(table: string, field: string, text: string): Temporal.In
  *
  * SQLite has no boolean and stores json as text, so a cast would hand back the
  * storage type.
+ *
+ * §7.11 `requiredColumns` keeps a null or fallback-less-absent non-nullable
+ * field off every reader that applies it ahead of this call. §7.3 an enum
+ * value outside its declared set passes through as a value.
  */
 export function weftField(
   row: MaterializedRow,
   table: string,
   field: string,
   kind: WeftFieldKind,
-  nullable: boolean,
-  allowed: readonly unknown[] | null,
   fallback: unknown,
 ): unknown {
   const present = row.fields.has(field as FieldName);
   const value = row.fields.get(field as FieldName) ?? null;
   if (!present) {
-    // §2.10 absence: the read-time default, else undefined when nullable.
-    if (fallback !== undefined) {
-      if (kind !== "date") return fallback;
-      if (typeof fallback !== "string") weftDecodeError(table, field, "date text", fallback);
-      return decodeDateText(table, field, fallback);
-    }
-    if (nullable) return undefined;
-    weftDecodeError(table, field, kind, value);
+    // §2.10 absence uses read-time default or undefined.
+    if (fallback === undefined) return undefined;
+    if (kind !== "date") return fallback;
+    if (typeof fallback !== "string") weftDecodeError(table, field, "date text", fallback);
+    return decodeDateText(table, field, fallback);
   }
-  if (value === null) {
-    // §2.10 a stored null is a value rather than absence, so the read-time
-    // default does not apply to it.
-    if (nullable) return null;
-    weftDecodeError(table, field, kind, value);
-  }
+  // §2.10 stored null is a value, bypassing read-time default.
+  if (value === null) return null;
   if (kind === "boolean") {
     if (typeof value === "boolean") return value;
     if (value === 0 || value === 1) return value === 1;
@@ -79,8 +74,5 @@ export function weftField(
   }
   const expected = kind === "number" ? "number" : "string";
   if (typeof value !== expected) weftDecodeError(table, field, expected, value);
-  if (allowed !== null && !allowed.includes(value)) {
-    weftDecodeError(table, field, `one of ${JSON.stringify(allowed)}`, value);
-  }
   return value;
 }

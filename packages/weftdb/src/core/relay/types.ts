@@ -19,9 +19,6 @@ import type {
   RowRecord,
   RowUid,
   RowUidParts,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   SessionId,
   StringKeyed,
@@ -38,19 +35,14 @@ export interface AuthContext {
 }
 
 /**
- * §8.1 lists the reads that authorize a mutation: writer fence/status, epoch
- * and schema generation, writer sequence, slot logical identity, predecessor-
- * attempt relation, retryable-attempt budget, receipt-window admission.
- * Every one must be re-read after write serialization.
- * `relayPushWith` takes them as a parameter so a caller can pass the current
- * state (correct) or a stale pre-lock snapshot (§8.1 violation) and the
- * difference is observable.
+ * Per §8.1, authority values for mutation. Must be re-read after write
+ * serialization. `relayPushWith` accepts them as a parameter so the caller
+ * can pass current state or stale state; the difference is observable.
  */
 export interface WriterAuthority {
   readonly known: boolean;
   readonly writer: WriterState | null;
   readonly epoch: Epoch;
-  readonly schemaGeneration: SchemaGeneration;
 }
 
 export interface ScopeState {
@@ -58,24 +50,6 @@ export interface ScopeState {
   readonly epoch: Epoch;
   readonly relaySeq: RelaySeq;
   readonly tombstoneFloorSeq: TombstoneSeq;
-  readonly schemaVersion: SchemaVersion;
-  readonly schemaHash: SchemaHash;
-  readonly schemaGeneration: SchemaGeneration;
-  /**
-   * §7.5 schema registry, distinct from the selection above:
-   * append-only version -> hash bindings. Once accepted, a version is
-   * never rewritten or reused (ABA). Bindings are opaque identities (§7.1).
-   */
-  readonly schemaRegistry: StringKeyed<{
-    readonly hash: SchemaHash;
-    readonly firstGeneration: SchemaGeneration;
-  }>;
-  /**
-   * §7.7. A rollback pins the selection; automatic advancement
-   * resumes only on an explicit operator unpin.
-   */
-  readonly schemaPinned: boolean;
-  readonly pinnedVersion: SchemaVersion | null;
   readonly safeRelayTimeMs: number;
   readonly gcClockStatus: "ok" | "paused_clock_anomaly";
   /** §2.14 this scope's own field and row registers. */
@@ -136,13 +110,6 @@ export type RelayEvent =
   | {
       readonly kind: "gc";
       readonly scopeId: ScopeId;
-      readonly nowMs: number;
-    }
-  | {
-      readonly kind: "operator_schema_rollback";
-      readonly scopeId: ScopeId;
-      readonly schemaVersion: SchemaVersion;
-      readonly schemaHash: SchemaHash;
       readonly nowMs: number;
     };
 

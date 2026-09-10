@@ -532,13 +532,11 @@ export function authorLocalMutation(
     readonly reservedRows: ReadonlyMap<number, HeldRowIdentity>;
   },
 ): LocalMutationResult | null {
-  // §2.1/§7.5. An attempt must include a confirmed epoch (§3.5) and a granted
-  // generation; one authored before any handshake is refused `epoch_changed`
-  // / `schema_generation_changed` for its whole life (§3.8 fixes identity, so
-  // nothing can re-stamp it). `authoringPaused` already holds the intent
-  // (§2.12) in that state; this is defensive.
-  const { writerEpoch, schemaGeneration } = durable;
-  if (writerEpoch === null || schemaGeneration === null) return null;
+  // Per §2.1, an attempt names a confirmed epoch (§3.5). One authored before
+  // any handshake is refused `epoch_changed` throughout its lifetime, and §3.8
+  // fixes its identity. `authoringPaused` holds the intent before one is known (§2.12).
+  const { writerEpoch } = durable;
+  if (writerEpoch === null) return null;
 
   // Mint before `buildOps` so intra-attempt PENDING can name this record.
   const minted = config.mintIds(
@@ -563,7 +561,6 @@ export function authorLocalMutation(
     deviceTxnSeq: durable.nextDeviceTxnSeq,
     txnId: minted.txnId,
     authoredEpoch: writerEpoch,
-    authoredSchemaGeneration: schemaGeneration,
     ops: built.ops,
   });
 
@@ -805,21 +802,15 @@ export function heldIntentAdmits(
 }
 
 /**
- * §2.12. Accept a local mutation while authoring is paused, which is the axis
+ * Per §2.12, accept a local mutation while authoring is paused. This axis is
  * distinct from §3.13's transmission pause (`transmissionPaused` in `sync.ts`).
  *
  * The domain change commits and the intent is recorded durably with no
- * semantic attempt; §7.13 is satisfied because both land in one local
- * transaction. Refusing would surface an internal recovery condition, which
- * for four of the five pauses the application can neither observe nor
- * influence and which has no bounded duration, as a user-visible failure.
- * §2.12 keeps the same rule over the fifth, §7.5's refused schema identity,
- * and answers the accumulation with `heldIntentAdmits` and the pressure the
- * application is shown.
+ * semantic attempt. §7.13 is satisfied by their single transaction. §2.12
+ * governs the held accumulation via `heldIntentAdmits`.
  *
- * For §6.2 this is also the simpler order. Unauthored intent has no HLC,
- * so it is outside the suffix being rewritten and is stamped afterwards,
- * above the corrected floor.
+ * Unauthored intent lacks HLC, residing outside the suffix rewritten by §6.2.
+ * Stamped afterwards, above the corrected floor.
  */
 export function holdLocalMutation(
   durable: ClientDurableState,

@@ -262,6 +262,9 @@ importers:
 
   packages/weftdb-cli:
     dependencies:
+      '@js-temporal/polyfill':
+        specifier: ^0.5.1
+        version: 0.5.1
       weftdb:
         specifier: workspace:*
         version: link:../weftdb

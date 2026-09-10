@@ -9,13 +9,11 @@ import { WEFT_PROTOCOL_VERSION } from "../protocol/index.ts";
 import type {
   CreatorRowSeq,
   Epoch,
+  FieldName,
   Hlc,
   MutationOp,
   RelaySeq,
   RowUid,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   TableName,
   TombstoneSeq,
   WriterId,
@@ -41,12 +39,6 @@ function scopeState(): ScopeState {
     epoch: "epoch:test" as Epoch,
     relaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: 0 as SchemaVersion,
-    schemaHash: "" as SchemaHash,
-    schemaGeneration: 0 as SchemaGeneration,
-    schemaRegistry: {},
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs: 0,
     gcClockStatus: "ok",
     fields: {},
@@ -96,6 +88,37 @@ describe("evalAttempt against a structurally invalid op", () => {
       WEFT_PROTOCOL_VERSION,
     );
     expect(staged.failure).toMatchObject({ kind: "rejected", disposition: "malformed_op", failedOpIndex: 1 });
+  });
+
+  it("rejects a set op's zero-length value the same way, applying nothing from ops before it", () => {
+    const emptyOp: MutationOp = {
+      kind: "set",
+      mode: "lww",
+      table: TABLE,
+      rowUid: ROW_UID,
+      field: "x" as FieldName,
+      value: new Uint8Array(0),
+      hlc,
+    };
+    const scope = scopeState();
+    const staged = evalAttempt(
+      emptyState(),
+      scope,
+      [validCreateOp(), emptyOp],
+      WRITER,
+      0 as CreatorRowSeq,
+      CONFIG,
+      WEFT_PROTOCOL_VERSION,
+    );
+    expect(staged.failure).toEqual({
+      kind: "rejected",
+      disposition: "malformed_op",
+      failedOpIndex: 1,
+      detail: "invalid_op_shape",
+    });
+    expect(staged.dispositions).toEqual([]);
+    expect(staged.fields).toBe(scope.fields);
+    expect(staged.rows).toBe(scope.rows);
   });
 
   it("rejects an unrecognized op kind the same way", () => {

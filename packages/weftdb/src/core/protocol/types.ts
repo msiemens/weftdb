@@ -3,7 +3,7 @@
  * model, and production adapters.
  */
 
-type Brand<T, Name extends string> = T & { readonly __brand: Name };
+import type { Brand } from "../shared/brand.ts";
 
 export type ScopeId = Brand<string, "ScopeId">;
 export type InstallationId = Brand<string, "InstallationId">;
@@ -33,13 +33,10 @@ export type AttemptNo = Brand<number, "AttemptNo">;
 export type WriterFence = Brand<number, "WriterFence">;
 export type RelaySeq = Brand<number, "RelaySeq">;
 export type TombstoneSeq = Brand<number, "TombstoneSeq">;
-export type SchemaGeneration = Brand<number, "SchemaGeneration">;
-export type SchemaVersion = Brand<number, "SchemaVersion">;
 export type Epoch = Brand<string, "Epoch">;
 export type Revision = Brand<number, "Revision">;
 
 export type Digest = Brand<string, "Digest">;
-export type SchemaHash = Brand<string, "SchemaHash">;
 export type AttemptHash = Brand<string, "AttemptHash">;
 export type RowUid = Brand<string, "RowUid">;
 export type TableName = Brand<string, "TableName">;

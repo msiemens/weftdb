@@ -1,14 +1,12 @@
 /**
  * Text diff3 merge for §4.9 rebases after `merge_required`.
  *
- * `MergeResolver` is one function for the whole schema and sees only
- * `CanonicalBytes`, so it cannot consult a per-field codec. Codegen encodes
- * every diff3 field as raw UTF-8 (`diff3FieldCodec`), which is why a plain
- * `TextDecoder` is enough. Conflicts are embedded as markers in the returned
- * value: there is no separate conflicted channel.
+ * Pure text algorithm. `MergeResolver` is one function per schema; every
+ * diff3 field shares one byte convention. `codegen/runtime.ts` wraps it as
+ * decode, diff3, encode over the §7.3 JSON string codec. Conflicts are
+ * embedded as markers in the returned value. There is no separate conflicted
+ * channel.
  */
-
-import type { MergeInput, MergeResolver } from "../core/client/types.ts";
 
 export interface Diff3Result {
   readonly value: string;
@@ -140,18 +138,3 @@ function mergeByAnchors(
   }
   return { lines: outLines, conflicted };
 }
-
-const decoder = new TextDecoder();
-const encoder = new TextEncoder();
-
-/**
- * Maps absent base or current values to empty text. §2.10 absence is a real
- * state; diff3 has no third value for it.
- */
-export const diff3MergeResolver: MergeResolver = ({ local, base, current }: MergeInput) => {
-  const localText = decoder.decode(local);
-  const baseText = base === null ? "" : decoder.decode(base);
-  const currentText = current.kind === "absent" ? "" : decoder.decode(current.record.value);
-  const { value } = diff3(baseText, localText, currentText);
-  return encoder.encode(value);
-};

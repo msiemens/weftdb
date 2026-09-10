@@ -26,9 +26,6 @@ import type {
   RelaySeq,
   RowRecord,
   RowUid,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   TableName,
   TombstoneSeq,
@@ -50,12 +47,6 @@ function scopeState(): ScopeState {
     epoch: "E1" as Epoch,
     relaySeq: 5 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: 1 as SchemaVersion,
-    schemaHash: "sha-v1" as SchemaHash,
-    schemaGeneration: 1 as SchemaGeneration,
-    schemaRegistry: { "1": { hash: "sha-v1" as SchemaHash, firstGeneration: 1 as SchemaGeneration } },
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs: 1_000,
     gcClockStatus: "ok",
     fields: { [fieldKey(SCOPE, fieldRecord())]: fieldRecord() },
@@ -204,63 +195,6 @@ describe("SqliteRelayStore", () => {
       decode: (row) => Number(row["n"]),
     });
     expect(rows[0]).toBe(0);
-    executor2.close();
-  });
-
-  it("schema-version registry is append-only: an existing version is never rewritten", async () => {
-    const path = tempDbPath();
-    const executor1 = open(path);
-    installRelaySchema(executor1);
-    const store1 = new SqliteRelayStore(executor1);
-
-    const withV1 = fullState();
-    await store1.writeSerialized(() => ({ nextState: withV1, result: undefined }));
-
-    const withV2: RelayState = {
-      ...withV1,
-      scopes: {
-        [scopeKey(SCOPE)]: {
-          ...withV1.scopes[scopeKey(SCOPE)],
-          schemaVersion: 2 as SchemaVersion,
-          schemaHash: "sha-v2" as SchemaHash,
-          schemaRegistry: {
-            ...withV1.scopes[scopeKey(SCOPE)].schemaRegistry,
-            "2": { hash: "sha-v2" as SchemaHash, firstGeneration: 2 as SchemaGeneration },
-          },
-        },
-      },
-    };
-    await store1.writeSerialized(() => ({ nextState: withV2, result: undefined }));
-
-    // §7.5 forbids rebinding a registered version. A skipped rewrite would leave memory and
-    // the file disagreeing.
-    const rebound: RelayState = {
-      ...withV2,
-      scopes: {
-        [scopeKey(SCOPE)]: {
-          ...withV2.scopes[scopeKey(SCOPE)],
-          schemaRegistry: {
-            ...withV2.scopes[scopeKey(SCOPE)].schemaRegistry,
-            "1": { hash: "sha-v1-replaced" as SchemaHash, firstGeneration: 9 as SchemaGeneration },
-          },
-        },
-      },
-    };
-    await expect(store1.writeSerialized(() => ({ nextState: rebound, result: undefined }))).rejects.toThrow(
-      /rewrote registered schema version 1/u,
-    );
-    await expect(store1.readSnapshot((s) => s.scopes[scopeKey(SCOPE)]?.schemaRegistry)).resolves.toEqual({
-      "1": { hash: "sha-v1", firstGeneration: 1 },
-      "2": { hash: "sha-v2", firstGeneration: 2 },
-    });
-    executor1.close();
-
-    const executor2 = open(path);
-    const reloaded = loadRelayState(executor2);
-    expect(reloaded.scopes[scopeKey(SCOPE)]?.schemaRegistry).toEqual({
-      "1": { hash: "sha-v1", firstGeneration: 1 },
-      "2": { hash: "sha-v2", firstGeneration: 2 },
-    });
     executor2.close();
   });
 

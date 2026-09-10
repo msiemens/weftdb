@@ -62,7 +62,6 @@ Generated SQL is built by string interpolation, so `tests/property-sql-safety.te
 treats that as a claim to check. It feeds hostile names and values through:
 
 - `weft rehydrate`, whose input is a server snapshot.
-- `weft set-schema-hash`, whose input is a command line.
 - The DDL generator.
 
 The test then executes the result against SQLite and asks which tables exist and whether

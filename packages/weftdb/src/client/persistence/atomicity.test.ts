@@ -19,7 +19,7 @@ import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
 import { defineSchema, S } from "../../codegen/dsl.ts";
 import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
 import { createMaterializationHook } from "./materialize.ts";
-import { installClientSchema, SqliteClientStore } from "./sqlite.ts";
+import { installFrameworkSchema, reconcileClientSchema, SqliteClientStore } from "./sqlite.ts";
 import { ClientRuntime, type ClientRuntimeDependencies, type TimerScheduler } from "../runtime.ts";
 import { fieldKeyOf, rowKeyOf } from "../../core/client/index.ts";
 import {
@@ -219,9 +219,10 @@ async function open(path: string, failAt: number | null): Promise<Opened> {
   const raw = openSqliteExecutor(path);
   const counting = countingExecutor(raw);
   const executor = asyncSqlExecutor(counting);
-  await installClientSchema(executor, definition);
+  await installFrameworkSchema(executor);
   const store = new SqliteClientStore(executor);
   await store.bootstrap(initialDurableState(CLIENT_IDS[0]));
+  await reconcileClientSchema(executor, definition, generated, await store.load());
   counting.arm(failAt);
 
   const core = new ScriptedCore();

@@ -235,73 +235,32 @@ function nextRequestId(state: ClientState): RequestId {
 }
 
 /**
- * SPEC §2.12. Whether a local mutation must be held with no semantic attempt.
+ * Per §2.12, whether a local mutation must be held with no semantic attempt.
  *
- * Five pauses: §6.3 blocked clock, §3.17 writer migration, no confirmed
- * epoch (§2.1), no negotiated schema generation (§7.5), and a §7.5 verdict
- * that refuses this build's schema identity. Epoch and generation are
- * independent because a handshake may grant either while refusing the other.
- * An attempt includes both (§2.4). §3.8 fixes identity at authoring and
- * nothing re-stamps it, so an attempt authored before either fact is known
- * is refused for its whole life and §2.3 blocks every later slot behind it.
+ * Three conditions trigger holds. Blocked clock (§6.3), writer migration
+ * (§3.17), or no confirmed epoch (§2.1). §3.8 fixes authoring identity. An
+ * attempt before epoch confirmation is refused throughout its lifetime (§2.3).
  *
- * The refusal is a separate disjunct from the missing generation, and neither
- * covers the other. A build the relay has just refused keeps the generation an
- * earlier handshake granted it, because §7.7 forbids a generation moving
- * backward and §2.12 has a client that has been told one never unlearn it. A
- * refusal nonetheless means the relay's selection has moved past that
- * generation, so §7.6 refuses every attempt naming it, `schema_generation_changed`
- * creates no receipt, and the slot binding does not move. Authoring on would
- * queue work no push can land, with nothing bounding it; held intent is
- * bounded and reports its pressure.
+ * `writerFence === null` does not trigger holds, the normal gap between
+ * sessions and during migration with an epoch-aware client.
  *
- * Not `writerFence === null`: that is the routine gap between sessions and
- * during migration, where an epoch-aware client authors immediately.
- *
- * The §6.2/§3.17 conditions are derived, so a stored flag cannot disagree
- * with the condition it names. `blockedClock` is the one case that
- * outlives its step, which is why it alone is durable (§6.3).
+ * The §6.2 and §3.17 conditions are derived, so no stored flag can disagree
+ * with them. `blockedClock` alone outlives its step and is durable (§6.3).
  */
 export function authoringPaused(state: {
-  readonly durable: Pick<
-    ClientDurableState,
-    "blockedClock" | "writerEpoch" | "schemaGeneration" | "schemaRefusal" | "pendingTransactions" | "writerId"
-  >;
+  readonly durable: Pick<ClientDurableState, "blockedClock" | "writerEpoch" | "pendingTransactions" | "writerId">;
 }): boolean {
-  return (
-    state.durable.blockedClock ||
-    migrationWarranted(state.durable) ||
-    state.durable.writerEpoch === null ||
-    state.durable.schemaGeneration === null ||
-    state.durable.schemaRefusal !== null
-  );
+  return state.durable.blockedClock || migrationWarranted(state.durable) || state.durable.writerEpoch === null;
 }
 
 /**
  * SPEC §3.6. Whether this handshake should acquire mutation authority.
- *
- * Control-path checks come first: §7.6 refuses what a client may execute,
- * not who it is, and a schema-refused build still needs §3.13's scan and
- * §3.7's retirement to learn the fate of intent it already authored. Putting
- * the schema test above them reintroduces that lock-out.
- *
- * Genesis is safe to acquire even while refused: a brand-new writer has no
- * other copy to revoke.
  */
 export function handshakeNeedsFence(state: ClientState): boolean {
   const { durable, ephemeral } = state;
   if (ephemeral.statusScan !== null) return true; // §3.13 step 2
   if (migrationWarranted(durable)) return true; // §3.17 step 1 / §3.7
   if (durable.writerEpoch === null) return true; // §2.1 genesis
-  if (durable.schemaRefusal !== null) return false; // §7.6
-  // §7.5 genesis, tested separately from epoch: the two facts are granted on
-  // different handshake outcomes and can be missing independently.
-  //
-  // The final clause cannot cover this. `authoringPaused` is true exactly
-  // when an incarnation fact is missing, which is the state a handshake
-  // exists to leave, so using it here would be circular: a client that needs
-  // a fence in order to author would never ask for one.
-  if (durable.schemaGeneration === null) return true;
   return earliestTransmittableSlot(durable) !== null || !authoringPaused(state);
 }
 
@@ -334,8 +293,6 @@ function handshakeRequest(state: ClientState): HandshakeRequest {
     scopeId: durable.scopeId,
     // §2.1 diagnostic metadata only; no protocol decision may read it.
     installationId: durable.installationId,
-    schemaVersion: durable.schemaVersion,
-    schemaHash: durable.schemaHash,
     // Null only where the client holds nothing from any incarnation. A
     // bootstrap placeholder epoch would look unrecognized, get `epoch_changed`,
     // and `admitSnapshot` would reclassify pending work as §3.15
@@ -364,7 +321,6 @@ function pullRequest(durable: ClientDurableState): PullRequest {
   return {
     kind: "pull",
     epoch: durable.shadowEpoch,
-    schemaGeneration: durable.schemaGeneration,
     fromSeq: durable.lastRelaySeq,
   };
 }
@@ -372,10 +328,8 @@ function pullRequest(durable: ClientDurableState): PullRequest {
 function snapshotRequest(state: ClientState): SnapshotRequest {
   return {
     kind: "snapshot",
-    // §5.13 names the target epoch and generation so admission can reject a
-    // response built against a different one.
+    // Per §5.13, target epoch for rejecting responses from a different epoch.
     epoch: state.ephemeral.serverEpoch ?? state.durable.shadowEpoch,
-    schemaGeneration: state.durable.schemaGeneration,
   };
 }
 
@@ -635,7 +589,6 @@ export function planNextRequest(
         ...base,
         kind: "snapshot",
         targetEpoch: request.epoch,
-        targetSchemaGeneration: request.schemaGeneration,
       },
       envelope: session(request),
     };
@@ -877,17 +830,11 @@ export function closeAllCarriers(state: ClientState): ClientState {
 }
 
 /**
- * Drop the session so §5.6 restarts at HANDSHAKE.
+ * Resets the session to trigger restart at HANDSHAKE per §5.6.
  *
- * The only recovery from a response that no longer matches what the session
- * was negotiated against, which is a different epoch (§3.5, §5.16) or schema
- * generation (§7.6). Nothing else in the protocol re-establishes either;
- * retrying the stale view would never move the snapshot target or discharge
- * §5.7's resync.
- *
- * Adopting the epoch or generation the response happens to report is not an
- * option, because §7.6 forbids proceeding on a generation the build has not
- * negotiated, and taking one from a payload would bypass §7.5's registry check.
+ * Recovery from epoch mismatch (§3.5, §5.16). No other protocol mechanism
+ * re-establishes epoch. Retrying a stale view leaves the snapshot unchanged
+ * and does not discharge §5.7's resync.
  */
 export function restartSession(state: ClientState): ClientState {
   return {

@@ -53,8 +53,6 @@ function projectStatus<T>(runtime: ClientRuntime<T>, schema: SchemaDescriptor): 
     quarantinedCount: Object.keys(durable.quarantine).length,
     cursor: durable.lastRelaySeq,
     epoch: durable.writerEpoch,
-    schemaGeneration: durable.schemaGeneration,
-    schemaRefusal: durable.schemaRefusal,
     writerId: durable.writerId,
   };
 }
@@ -121,7 +119,7 @@ export function localHost<DomainTx>(
     intentStatus: async (handle) => projectIntent(runtime, handle, schema),
     observeChanges: (listener) => {
       const subscription = runtime.observe((notice) => {
-        listener(diffChanges(notice));
+        listener(diffChanges(notice, schema));
       });
       return () => subscription.unsubscribe();
     },

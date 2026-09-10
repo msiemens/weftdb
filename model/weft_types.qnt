@@ -45,6 +45,11 @@ module weft_types {
 
   pure def rowIsLive(r: RowRec): bool = r.live
 
+  // §7.11 Field visibility rules.
+  type FieldSchema = { nullable: bool, hasDefault: bool }
+
+  type ClientSchema = { fields: str -> FieldSchema }
+
   type Base =
     | BLww
     | BAbsent
@@ -110,14 +115,13 @@ module weft_types {
     txnId: int,
     attemptNo: int,
     authoredEpoch: int,
-    authoredSchemaGen: int,
     ops: List[Op],
     isAbort: bool,
   }
 
   pure val NO_BODY: Body = {
     protocolVersion: 1, writerId: -1, dseq: -1, txnId: -1, attemptNo: -1,
-    authoredEpoch: -1, authoredSchemaGen: -1,
+    authoredEpoch: -1,
     ops: List(), isAbort: false,
   }
 
@@ -220,14 +224,6 @@ module weft_types {
 
     notifyPending: bool,
 
-    schemaHash: int,
-    schemaVersion: int,
-    schemaGen: int,
-
-    schemaRegistry: int -> { hash: int, firstGen: int },
-
-    schemaPinned: bool,
-    pinnedVersion: int,
     safeTime: int,
     gcPaused: bool,
     fields: FieldKey -> FieldRec,
@@ -556,7 +552,6 @@ module weft_types {
     known: bool,
     w: WriterRec,
     epoch: int,
-    schemaGen: int,
   }
 
   pure def authOf(rl: RelayState, wid: int): Auth = {
@@ -564,7 +559,6 @@ module weft_types {
     w: if (rl.writers.keys().contains(wid)) rl.writers.get(wid)
        else newWriter("", -1),
     epoch: rl.epoch,
-    schemaGen: rl.schemaGen,
   }
 
   pure def relayPush(rl: RelayState, p: PushReq, rcap: int, wmax: int,
@@ -611,8 +605,6 @@ module weft_types {
         (rl, perr(p, "epoch_mismatch"))
       else if (p.fence != w.fence)
         (rl, perr(p, "stale_fence"))
-      else if (b.authoredSchemaGen != auth.schemaGen)
-        (rl, perr(p, "schema_mismatch"))
       else if (b.dseq <= w.processedSeq)
         (rl, perr(p, "slot_already_terminal"))
       else if (b.dseq > w.processedSeq + 1)
@@ -644,7 +636,6 @@ module weft_types {
     requestId: int,
     from: str,
     epoch: int,
-    schemaGen: int,
     fromSeq: int,
   }
 
@@ -655,7 +646,6 @@ module weft_types {
     ok: bool,
     err: str,
     epoch: int,
-    schemaGen: int,
     fromSeq: int,
     throughSeq: int,
     floor: int,
@@ -669,12 +659,11 @@ module weft_types {
     val floor = rl.tombFloor
     val base: PullResp = {
       sessionId: q.sessionId, requestId: q.requestId, to: q.from,
-      ok: false, err: "", epoch: rl.epoch, schemaGen: rl.schemaGen,
+      ok: false, err: "", epoch: rl.epoch,
       fromSeq: q.fromSeq, throughSeq: through, floor: floor,
       fields: Map(), rows: Map(),
     }
     if (q.epoch != rl.epoch) { ...base, err: "epoch_mismatch" }
-    else if (q.schemaGen != rl.schemaGen) { ...base, err: "schema_mismatch" }
     else if (q.fromSeq > through) { ...base, err: "cursor_ahead" }
 
     else if (q.fromSeq < floor) { ...base, err: "cursor_below_tombstone_floor" }
@@ -686,49 +675,14 @@ module weft_types {
         fields: fk.mapBy(k => rl.fields.get(k)),
         rows: rk.mapBy(k => rl.rows.get(k)) }
 
-  type SchemaVerdict = {
-    ok: bool,
-    err: str,
-    adopt: bool,
-    register: bool,
-    bumpGen: bool,
-  }
-
-  pure val SCHEMA_OK: SchemaVerdict =
-    { ok: true, err: "", adopt: false, register: false, bumpGen: false }
-
-  pure def schemaErr(e: str): SchemaVerdict =
-    { ok: false, err: e, adopt: false, register: false, bumpGen: false }
-
-  pure def schemaHandshake(rl: RelayState, ver: int, hash: int): SchemaVerdict =
-    val bound = rl.schemaRegistry.keys().contains(ver)
-    if (bound and rl.schemaRegistry.get(ver).hash != hash)
-
-      schemaErr("schema_hash_mismatch")
-    else if (rl.schemaVersion == 0)
-
-      { ...SCHEMA_OK, adopt: true, register: not(bound) }
-    else if (ver == rl.schemaVersion)
-
-      SCHEMA_OK
-    else if (ver < rl.schemaVersion)
-
-      schemaErr("schema_mismatch")
-    else if (rl.schemaPinned)
-
-      schemaErr("schema_upgrade_blocked")
-    else
-
-      { ...SCHEMA_OK, adopt: true, register: not(bound), bumpGen: true }
-
   type SnapReq = {
     sessionId: int, requestId: int, from: str,
-    targetEpoch: int, targetGen: int,
+    targetEpoch: int,
   }
 
   type SnapResp = {
     sessionId: int, requestId: int, to: str,
-    epoch: int, schemaGen: int, schemaHash: int,
+    epoch: int,
     throughSeq: int, floor: int,
     fields: FieldKey -> FieldRec,
     rows: RowRef -> RowRec,
@@ -736,8 +690,8 @@ module weft_types {
 
   pure def relaySnapshot(rl: RelayState, q: SnapReq): SnapResp = {
     sessionId: q.sessionId, requestId: q.requestId,
-    to: q.from, epoch: rl.epoch, schemaGen: rl.schemaGen,
-    schemaHash: rl.schemaHash, throughSeq: rl.serverSeq, floor: rl.tombFloor,
+    to: q.from, epoch: rl.epoch,
+    throughSeq: rl.serverSeq, floor: rl.tombFloor,
     fields: rl.fields, rows: rl.rows,
   }
 
@@ -855,14 +809,8 @@ module weft_types {
     activeSnap: int,
 
     snapTargetEpoch: int,
-    snapTargetGen: int,
 
     mustResync: bool,
-
-    schemaGen: int,
-    schemaVersion: int,
-    schemaHash: int,
-    lastSchemaErr: str,
 
     openCt: OpenCt,
   }
@@ -964,14 +912,13 @@ module weft_types {
 
     knownServerSeq: max(c.knownServerSeq, r.throughSeq),
     floor: r.floor,
-    schemaGen: r.schemaGen,
     observedFloorHlc:
       if (r.epoch != c.shadowEpoch)
 
         r.fields.keys().fold(NO_HLC, (h, k) => hlcMax(h, r.fields.get(k).hlc))
       else
         r.fields.keys().fold(c.observedFloorHlc, (h, k) => hlcMax(h, r.fields.get(k).hlc)),
-    activeSnap: 0, snapTargetEpoch: -1, snapTargetGen: -1,
+    activeSnap: 0, snapTargetEpoch: -1,
 
     mustResync: false,
   }

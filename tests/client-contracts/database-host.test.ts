@@ -15,7 +15,8 @@ import {
   type ClientSyncConfig,
   type ClientTransition,
 } from "../../packages/weftdb/src/core/client/index.ts";
-import type { RelayEnvelope, SchemaHash, TimerId } from "../../packages/weftdb/src/core/protocol/index.ts";
+import type { RelayEnvelope, TimerId } from "../../packages/weftdb/src/core/protocol/index.ts";
+import type { SchemaArtifactHash } from "../../packages/weftdb/src/client/schema.ts";
 import { CLIENT_IDS, SCOPE_ID, initialDurableState } from "../world/world.fixtures.ts";
 import { ClientRuntime, type TimerScheduler } from "../../packages/weftdb/src/client/runtime.ts";
 import { localHost } from "../../packages/weftdb/src/client/status.ts";
@@ -91,7 +92,7 @@ async function buildWorkerMirrorHost(): Promise<DatabaseHost> {
       Promise.resolve({
         host: new FakeDatabaseHost(),
         rows: new FakeRowSource(),
-        schemaHash: "hash-1" as SchemaHash,
+        artifactHash: "hash-1" as SchemaArtifactHash,
         close: () => Promise.resolve(),
       }),
   });
@@ -101,7 +102,7 @@ async function buildWorkerMirrorHost(): Promise<DatabaseHost> {
     endpoint: port2,
     namespace: "weft",
     scopeId: "scope-1",
-    schemaHash: "hash-1" as SchemaHash,
+    artifactHash: "hash-1" as SchemaArtifactHash,
   });
   await mirror.hydrate();
   return mirror;

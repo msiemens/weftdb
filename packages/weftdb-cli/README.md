@@ -7,7 +7,7 @@ Command-line tools for WeftDB.
 ```sh
 weft generate --schema src/schema.ts --out src/generated
 weft doctor --schema src/schema.ts
-weft hash --schema src/schema.ts
+weft doctor --schema src/schema.ts --against main:src/schema.ts
 weft client-ddl --schema src/schema.ts
 weft server-ddl
 weft serve --db relay.sqlite --tokens dev-token:user-1:user-1
@@ -38,34 +38,36 @@ the flag but does not need it, looking in the working directory for `weft.schema
 
 ## Generated Files
 
-`weft generate` writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts`, `client.sql` and
-`weft.lock.json` into `--out`, which defaults to `weft-generated`, plus `relationships.ts` when a
-collection declares a relationship. Every file written prints a line to stdout.
+`weft generate` writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts` and `client.sql` into
+`--out`, which defaults to `weft-generated`, plus `relationships.ts` when a collection declares a
+relationship. Every file written prints a line to stdout.
 
-`weft.lock.json` records the schema those artifacts were last generated from. `generate` lints the
-change from it to the schema in hand before writing anything, and a non-additive change is refused
-with nothing written.
-
-## Hash and Client DDL
+## Client DDL
 
 ```sh
-weft hash --schema src/schema.ts
 weft client-ddl --schema src/schema.ts
 ```
 
-`hash` prints the schema hash. `client-ddl` prints the device's DDL, the same statements `generate`
-puts in `client.sql` under a `-- weft schema <version> <hash>` line.
+`client-ddl` prints the device's DDL, the same statements `generate` puts in `client.sql`.
 
 ## Doctor
 
 ```sh
 weft doctor --schema src/schema.ts
+weft doctor --schema src/schema.ts --against ../baseline/schema.ts
+weft doctor --schema src/schema.ts --against main:src/schema.ts
 ```
 
-Reports the schema's path, version, hash and collection count. It checks field types, merge modes,
-enum values, `jsonType`, and the reserved `_weft_` prefix, warns where a relationship names a table
-or field the schema does not declare, and runs the same evolution lint `generate` runs against
-`weft.lock.json` in `--out`. A warning leaves the exit code at 0; a non-additive change does not.
+Reports the schema's path and collection count. It checks field types, merge modes, enum values,
+`jsonType`, and the reserved `_weft_` prefix, and warns where a relationship names a table or field
+the schema does not declare.
+
+`--against <schema module | git ref:path>` lints the schema against a baseline: a field renamed
+without `wire`, a codec change, a merge or collection-kind change, an enum value change, a removal
+not named by `retired`, and a new non-nullable field with no default on a collection the baseline
+already had. Findings print as `evolution:` lines and never change the exit code. A `git ref:path`
+baseline is loaded with `git show` into a file beside `--schema` and removed again; it is never
+written back to the working tree.
 
 ## Relay
 

@@ -12,16 +12,27 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { ChangeSet, ChangedRow } from "../api.ts";
-import type { FieldName, Revision, RowUid, ScopeId, TableName } from "../../core/protocol/index.ts";
+import type {
+  FieldName,
+  FieldRecord,
+  RelaySeq,
+  Revision,
+  RowUid,
+  ScopeId,
+  TableName,
+} from "../../core/protocol/index.ts";
+import type { ClientDurableState } from "../../core/client/index.ts";
 import { asyncSqlExecutor, type AsyncSqlExecutor, type SqlStatement } from "../../shared/sql/executor.ts";
 import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
 import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
-import { defineSchema, S } from "../../codegen/dsl.ts";
-import { installClientSchema } from "../persistence/sqlite.ts";
+import { defineSchema, identityOf, S } from "../../codegen/dsl.ts";
+import { installFrameworkSchema, reconcileClientSchema } from "../persistence/sqlite.ts";
+import { initialDurableState } from "../bootstrap.ts";
 import { reactiveSqlQuery, type ReactiveSqlQuery } from "../query/index.ts";
 import { LIVENESS_STATE_COLUMN } from "../query/index.ts";
-import { RowCache, sqlite } from "./sqlite.ts";
+import { RowCache, reportDevModeSchemaDrift, sqlite } from "./sqlite.ts";
 import { configureClient } from "../open.ts";
+import { setWeftLogger, type WeftLogEvent } from "../log.ts";
 import type { RelayTransport } from "../transport/relay.ts";
 import type { MessageTransport } from "../../shared/transport.ts";
 import type { DatabaseIdentity } from "../storage/database-key.ts";
@@ -68,8 +79,15 @@ function memoryExecutor() {
   return asyncSqlExecutor(openSqliteExecutor(":memory:"));
 }
 
-/** Records every `all()` statement's SQL text, so a full-table scan is detectable. */
-function recordingExecutor(inner: AsyncSqlExecutor): { readonly executor: AsyncSqlExecutor; readonly sqls: string[] } {
+/**
+ * Records every `all()`/`get()` statement's SQL at the raw executor level.
+ * `asyncSqlExecutor` wraps this executor. Internal transactions' `tx.get`/`tx.all`
+ * do not route through an `AsyncSqlExecutor` wrapper, so they appear here too.
+ */
+function recordingExecutor(inner: ReturnType<typeof openSqliteExecutor>): {
+  readonly executor: ReturnType<typeof openSqliteExecutor>;
+  readonly sqls: string[];
+} {
   const sqls: string[] = [];
   return {
     executor: {
@@ -77,6 +95,10 @@ function recordingExecutor(inner: AsyncSqlExecutor): { readonly executor: AsyncS
       all: <Decoded>(statement: SqlStatement<Decoded>) => {
         sqls.push(statement.sql);
         return inner.all(statement);
+      },
+      get: <Decoded>(statement: SqlStatement<Decoded>) => {
+        sqls.push(statement.sql);
+        return inner.get(statement);
       },
     },
     sqls,
@@ -110,24 +132,6 @@ function taggedNotes(): ReactiveSqlQuery {
   });
 }
 
-/** Counts executions by SQL string so re-runs are observable. */
-function countingExecutor(inner: AsyncSqlExecutor): {
-  readonly executor: AsyncSqlExecutor;
-  readonly runs: (sql: string) => number;
-} {
-  const counts = new Map<string, number>();
-  return {
-    executor: {
-      ...inner,
-      all: <Decoded>(statement: SqlStatement<Decoded>) => {
-        counts.set(statement.sql, (counts.get(statement.sql) ?? 0) + 1);
-        return inner.all(statement);
-      },
-    },
-    runs: (sql) => counts.get(sql) ?? 0,
-  };
-}
-
 /** Fails the `failAt`-th `all()` call after `arm`, once, then falls through. */
 function armableExecutor(inner: AsyncSqlExecutor): {
   readonly executor: AsyncSqlExecutor;
@@ -155,12 +159,14 @@ function armableExecutor(inner: AsyncSqlExecutor): {
 }
 
 async function setUp() {
-  const raw = asyncSqlExecutor(openSqliteExecutor(":memory:"));
-  await installClientSchema(raw, definition);
-  const counting = countingExecutor(raw);
-  const cache = new RowCache(counting.executor, schema);
+  const record = recordingExecutor(openSqliteExecutor(":memory:"));
+  const raw = asyncSqlExecutor(record.executor);
+  await installFrameworkSchema(raw);
+  await reconcileClientSchema(raw, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+  const cache = new RowCache(raw, schema);
   await cache.prime();
-  return { executor: raw, cache, context: cache.context(), runs: counting.runs };
+  const runs = (sql: string): number => record.sqls.filter((recorded) => recorded === sql).length;
+  return { executor: raw, cache, context: cache.context(), runs };
 }
 
 /** Every inserted column is PRESENT (§2.10): sets its `_weft_present_<column>` flag too. */
@@ -367,7 +373,8 @@ describe("RowCache watch registration", () => {
 describe("RowCache.apply failure isolation", () => {
   it("still lands a second apply after the first one's apply rejects", async () => {
     const raw = asyncSqlExecutor(openSqliteExecutor(":memory:"));
-    await installClientSchema(raw, definition);
+    await installFrameworkSchema(raw);
+    await reconcileClientSchema(raw, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
     const armable = armableExecutor(raw);
     const cache = new RowCache(armable.executor, schema);
     await cache.prime();
@@ -390,8 +397,8 @@ describe("RowCache.apply failure isolation", () => {
 describe("sqlite() connector: lazy `query`", () => {
   it("never scans a table when only `host`/`rows` are used", async () => {
     const id = freshIdentity();
-    const record = recordingExecutor(memoryExecutor());
-    const connector = sqlite({ executor: record.executor, definition, relay: silentRelay() });
+    const record = recordingExecutor(openSqliteExecutor(":memory:"));
+    const connector = sqlite({ executor: asyncSqlExecutor(record.executor), definition, relay: silentRelay() });
     const opened = await connector(id, schemaFor(id), {});
     await opened.host.start();
 
@@ -412,12 +419,18 @@ describe("sqlite() connector: lazy `query`", () => {
 
   it("scans on first `watch` and reads correctly primed rows", async () => {
     const id = freshIdentity();
-    const executor = memoryExecutor();
-    await installClientSchema(executor, definition);
+    const record = recordingExecutor(openSqliteExecutor(":memory:"));
+    const executor = asyncSqlExecutor(record.executor);
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(
+      executor,
+      definition,
+      schemaFor(id),
+      initialDurableState({ scopeId: id.scopeId as ScopeId }),
+    );
     await insertRow(executor, NOTES, "note-1", { title: "first", pinned: 0 });
 
-    const record = recordingExecutor(executor);
-    const connector = sqlite({ executor: record.executor, definition, relay: silentRelay() });
+    const connector = sqlite({ executor, definition, relay: silentRelay() });
     const opened = await connector(id, schemaFor(id), {});
     expect(record.sqls.some((sql) => sql.includes('FROM "notes"'))).toBe(false);
 
@@ -426,6 +439,20 @@ describe("sqlite() connector: lazy `query`", () => {
 
     expect(record.sqls.some((sql) => sql.includes('FROM "notes"'))).toBe(true);
     expect(rendered(opened.query, query)).toEqual(["note-1"]);
+
+    await opened.dispose();
+  });
+});
+
+describe("sqlite() connector: one load per open", () => {
+  it("reads _weft_client_doc exactly once across open and start", async () => {
+    const id = freshIdentity();
+    const record = recordingExecutor(openSqliteExecutor(":memory:"));
+    const connector = sqlite({ executor: asyncSqlExecutor(record.executor), definition, relay: silentRelay() });
+    const opened = await connector(id, schemaFor(id), {});
+    await opened.host.start();
+
+    expect(record.sqls.filter((sql) => sql.includes("doc_json")).length).toBe(1);
 
     await opened.dispose();
   });
@@ -457,5 +484,133 @@ describe("sqlite() connector: `query` touched by an in-process caller", () => {
     });
 
     await db.close();
+  });
+});
+
+describe("reportDevModeSchemaDrift (§7.3 dev-mode signal)", () => {
+  function captureSchemaMessages(): { readonly messages: string[]; readonly restore: () => void } {
+    const messages: string[] = [];
+    setWeftLogger((event: WeftLogEvent) => {
+      if (event.topic === "schema") messages.push(event.message);
+    });
+    return { messages, restore: () => setWeftLogger(null) };
+  }
+
+  it("reports the row count and field a table's required-column predicate hides", async () => {
+    const executor = memoryExecutor();
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(executor, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+    await insertRow(executor, NOTES, "note-1", { title: "kept", pinned: 1 });
+    // Absent `title` fails the required predicate `title IS NOT NULL AND _weft_present_title = 1`.
+    await executor.run({
+      sql: `INSERT INTO "notes" (_weft_row_uid, _weft_rev, ${LIVENESS_STATE_COLUMN}, pinned, _weft_present_pinned) VALUES (?, 1, 'live', 1, 1)`,
+      parameters: ["note-2"],
+    });
+
+    const capture = captureSchemaMessages();
+    try {
+      await reportDevModeSchemaDrift(executor, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+    } finally {
+      capture.restore();
+    }
+
+    expect(
+      capture.messages.some((m) => m.startsWith("notes:") && m.includes("1 row(s) hidden") && m.includes("title")),
+    ).toBe(true);
+  });
+
+  it("prints nothing for a scope with no drift and no hidden rows", async () => {
+    const executor = memoryExecutor();
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(executor, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+    await insertRow(executor, NOTES, "note-1", { title: "kept", pinned: 1 });
+
+    const capture = captureSchemaMessages();
+    try {
+      await reportDevModeSchemaDrift(executor, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+    } finally {
+      capture.restore();
+    }
+
+    expect(capture.messages).toEqual([]);
+  });
+
+  it("reports a row held under an identity no field declares, and nothing once retired names it", async () => {
+    const executor = memoryExecutor();
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(executor, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+
+    const oldIdentity = identityOf("status", { type: "string", merge: "lww", nullable: false }) as FieldName;
+    const base = initialDurableState({ scopeId: "scope-1" as ScopeId });
+    const record: FieldRecord = {
+      table: NOTES,
+      rowUid: "note-1" as RowUid,
+      field: oldIdentity,
+      scopeId: "scope-1" as ScopeId,
+      value: new TextEncoder().encode(JSON.stringify("archived")),
+      hlc: { wallMs: 1, logicalCounter: 0, writerId: base.writerId },
+      relaySeq: 0 as RelaySeq,
+    };
+    const withDrift: ClientDurableState = { ...base, shadow: { ...base.shadow, fields: { k1: record } } };
+
+    const capture = captureSchemaMessages();
+    try {
+      await reportDevModeSchemaDrift(executor, schema, withDrift);
+    } finally {
+      capture.restore();
+    }
+    expect(capture.messages.some((m) => m.includes('"status~string"') && m.includes("1 row(s) hold"))).toBe(true);
+
+    const retiredDefinition = defineSchema({
+      notes: S.collection({ title: S.string(), pinned: S.boolean() }, {}, { retired: ["status~string"] }),
+      tags: S.collection({ label: S.string() }),
+    });
+    const retiredSchema = buildSchemaDescriptor(retiredDefinition, { scopeId: "scope-1" as ScopeId });
+    const secondCapture = captureSchemaMessages();
+    try {
+      await reportDevModeSchemaDrift(executor, retiredSchema, withDrift);
+    } finally {
+      secondCapture.restore();
+    }
+    expect(secondCapture.messages.some((m) => m.includes("status~string"))).toBe(false);
+  });
+
+  it("reports a shadow value under an undeclared table as a removed collection, and nothing once retired names it", async () => {
+    const executor = memoryExecutor();
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(executor, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+
+    const base = initialDurableState({ scopeId: "scope-1" as ScopeId });
+    const record: FieldRecord = {
+      table: "archive" as TableName,
+      rowUid: "row-1" as RowUid,
+      field: "title~string" as FieldName,
+      scopeId: "scope-1" as ScopeId,
+      value: new TextEncoder().encode(JSON.stringify("gone")),
+      hlc: { wallMs: 1, logicalCounter: 0, writerId: base.writerId },
+      relaySeq: 0 as RelaySeq,
+    };
+    const withDrift: ClientDurableState = { ...base, shadow: { ...base.shadow, fields: { k1: record } } };
+
+    const capture = captureSchemaMessages();
+    try {
+      await reportDevModeSchemaDrift(executor, schema, withDrift);
+    } finally {
+      capture.restore();
+    }
+    expect(
+      capture.messages.some(
+        (m) => m.startsWith("archive:") && m.includes("collection removed") && m.includes("1 row(s)"),
+      ),
+    ).toBe(true);
+
+    const retiredSchema = { ...schema, retired: ["archive"] };
+    const secondCapture = captureSchemaMessages();
+    try {
+      await reportDevModeSchemaDrift(executor, retiredSchema, withDrift);
+    } finally {
+      secondCapture.restore();
+    }
+    expect(secondCapture.messages.some((m) => m.includes("archive"))).toBe(false);
   });
 });

@@ -33,6 +33,7 @@
 
 import {
   fieldStorage,
+  identityOf,
   ROW_UID_LINK,
   type CollectionDefinition,
   type FieldDefinition,
@@ -40,6 +41,7 @@ import {
   type RelationshipDefinition,
   type SchemaDefinition,
 } from "./dsl.ts";
+import { stableStringify, type WireValue } from "../shared/codec/json-value.ts";
 import {
   assertDistinctGeneratedNames,
   decodedTsType,
@@ -50,100 +52,10 @@ import {
   tsType,
   typeName,
   usesTemporalInstant,
+  writeTsType,
 } from "./shared.ts";
 
 export { assertDistinctGeneratedNames, quoteIdent };
-
-// ===========================================================================
-// Additive-evolution lint
-// ===========================================================================
-
-export interface SchemaEvolutionIssue {
-  readonly code:
-    | "removed_collection"
-    | "removed_field"
-    | "changed_field_type"
-    | "changed_field_merge"
-    | "field_became_required"
-    | "required_field_without_default"
-    | "changed_enum_values";
-  readonly path: string;
-  readonly message: string;
-}
-
-/** Flags non-additive changes between two schema versions of the same app. */
-export function lintAdditiveEvolution(from: SchemaDefinition, to: SchemaDefinition): readonly SchemaEvolutionIssue[] {
-  const issues: SchemaEvolutionIssue[] = [];
-  for (const [tableName, previousCollection] of Object.entries(from.collections)) {
-    const nextCollection = to.collections[tableName];
-    if (nextCollection === undefined) {
-      issues.push({ code: "removed_collection", path: tableName, message: `${tableName} was removed` });
-      continue;
-    }
-    // A field this version adds is ABSENT (§2.10) for every existing row: the
-    // backfilled `_weft_present_<field>` is 0 wherever the column itself is
-    // new. A non-nullable field needs a read-time default or its declared
-    // type is a lie for those rows. A nullable field needs none; ABSENT reads
-    // as undefined, which its decoded type admits.
-    for (const [fieldName, addedField] of Object.entries(nextCollection.fields)) {
-      if (Object.hasOwn(previousCollection.fields, fieldName)) continue;
-      if (addedField.nullable || addedField.default !== undefined) continue;
-      issues.push({
-        code: "required_field_without_default",
-        path: `${tableName}.${fieldName}`,
-        message:
-          `${tableName}.${fieldName} was added as non-nullable with no default; ` +
-          "rows created before it exist without it, so it needs a default to read or must be nullable",
-      });
-    }
-
-    for (const [fieldName, previousField] of Object.entries(previousCollection.fields)) {
-      const nextField = nextCollection.fields[fieldName];
-      if (nextField === undefined) {
-        issues.push({
-          code: "removed_field",
-          path: `${tableName}.${fieldName}`,
-          message: `${tableName}.${fieldName} was removed`,
-        });
-        continue;
-      }
-      if (nextField.type !== previousField.type) {
-        issues.push({
-          code: "changed_field_type",
-          path: `${tableName}.${fieldName}`,
-          message: `${tableName}.${fieldName} changed type from ${previousField.type} to ${nextField.type}`,
-        });
-      }
-      if (nextField.merge !== previousField.merge) {
-        issues.push({
-          code: "changed_field_merge",
-          path: `${tableName}.${fieldName}`,
-          message: `${tableName}.${fieldName} changed merge from ${previousField.merge} to ${nextField.merge}`,
-        });
-      }
-      if (previousField.nullable && !nextField.nullable) {
-        issues.push({
-          code: "field_became_required",
-          path: `${tableName}.${fieldName}`,
-          message: `${tableName}.${fieldName} changed from nullable to required`,
-        });
-      }
-      const previousValues = previousField.values ?? [];
-      const nextValues = nextField.values ?? [];
-      if (
-        previousValues.length !== nextValues.length ||
-        previousValues.some((value, index) => value !== nextValues[index])
-      ) {
-        issues.push({
-          code: "changed_enum_values",
-          path: `${tableName}.${fieldName}`,
-          message: `${tableName}.${fieldName} changed allowed values from [${previousValues.join(", ")}] to [${nextValues.join(", ")}]`,
-        });
-      }
-    }
-  }
-  return issues;
-}
 
 // ===========================================================================
 // Client DDL
@@ -295,20 +207,17 @@ export function generateClientAddMissingColumnDdl(
   return statements;
 }
 
-function enumCheck(name: string, field: FieldDefinition): string {
-  if (field.values === undefined) return "";
-  const allowed = field.values.map((value) => `'${value.replaceAll("'", "''")}'`).join(", ");
-  return ` CHECK (${quoteIdent(name)} IN (${allowed})${field.nullable ? ` OR ${quoteIdent(name)} IS NULL` : ""})`;
-}
-
 /**
  * Domain columns are always nullable. §2.10: omitted create fields are
  * ABSENT (§4.6 first-present). `NOT NULL` would reject a protocol-legal row.
  * `nullable` governs the decoded present value. SQL cannot express "absent,
  * or present and non-null" in one column.
+ *
+ * No enum CHECK, per §7.3. Identity excludes enum values, so the DDL admits a
+ * value outside the declared set.
  */
 function domainColumnDdl(name: string, field: FieldDefinition): string {
-  return `${quoteIdent(name)} ${sqliteType(field)}${enumCheck(name, field)}`;
+  return `${quoteIdent(name)} ${sqliteType(field)}`;
 }
 
 function sqliteType(field: FieldDefinition): string {
@@ -408,7 +317,11 @@ export function generateClientBinding(schema: SchemaDefinition, options: ClientB
       const fields = Object.entries(collection.fields)
         .map(([name, field]) => `      ${propertyName(name)}: ${decodedTsType(field)};`)
         .join("\n");
-      return `  ${propertyName(tableName)}: {\n    row: {\n${fields}\n    };\n  };`;
+      // §7.3 closes `write` for an enum field.
+      const writeFields = Object.entries(collection.fields)
+        .map(([name, field]) => `      ${propertyName(name)}: ${writeTsType(field)};`)
+        .join("\n");
+      return `  ${propertyName(tableName)}: {\n    row: {\n${fields}\n    };\n    write: {\n${writeFields}\n    };\n  };`;
     })
     .join("\n");
 
@@ -556,4 +469,105 @@ function generateOneRelationshipHelper(
     `  return (source) => index.get(String(source[${local}])) ?? weftNoRows;`,
     "}",
   ].join("\n");
+}
+
+// ===========================================================================
+// Additive-evolution lint
+// ===========================================================================
+
+/**
+ * §7.3 compares fields by identity. A `wire` rename preserves the field; a
+ * codec change creates a new identity (enum <-> string excepted, both using
+ * `string` token). Gates nothing. The lint is stateless.
+ */
+export function lintAdditiveEvolution(baseline: SchemaDefinition, current: SchemaDefinition): readonly string[] {
+  const findings: string[] = [];
+  const tableNames = new Set([...Object.keys(baseline.collections), ...Object.keys(current.collections)]);
+  for (const tableName of [...tableNames].sort()) {
+    const before = baseline.collections[tableName];
+    const after = current.collections[tableName];
+    if (after === undefined) {
+      if (before !== undefined && !current.retired.includes(tableName)) {
+        findings.push(`${tableName}: table removed; add it to the schema's retired if the drop was deliberate`);
+      }
+      continue;
+    }
+    if (before === undefined) continue;
+    findings.push(...lintTableEvolution(tableName, before, after));
+  }
+  return findings;
+}
+
+function lintTableEvolution(tableName: string, before: CollectionDefinition, after: CollectionDefinition): string[] {
+  const findings: string[] = [];
+  if (before.kind !== after.kind) {
+    findings.push(
+      `${tableName}: kind changed from ${before.kind} to ${after.kind}; undetectable to a device still authoring under the old mode`,
+    );
+  }
+  const beforeByIdentity = identityMap(before);
+  const afterByIdentity = identityMap(after);
+  const retired = new Set(after.retired);
+
+  for (const [identity, beforeField] of beforeByIdentity) {
+    const afterField = afterByIdentity.get(identity);
+    if (afterField === undefined) {
+      if (!retired.has(identity)) {
+        findings.push(`${tableName}.${identity}: removed; add it to ${tableName}'s retired if the drop was deliberate`);
+      }
+      continue;
+    }
+    if (beforeField.merge !== afterField.merge) {
+      findings.push(
+        `${tableName}.${identity}: merge changed from ${beforeField.merge} to ${afterField.merge}; undetectable ` +
+          "to a device still authoring under the old mode",
+      );
+    }
+    if (beforeField.nullable !== afterField.nullable) {
+      findings.push(
+        `${tableName}.${identity}: nullable changed from ${String(beforeField.nullable)} to ${String(afterField.nullable)}`,
+      );
+    }
+    if (!sameDefault(beforeField.default, afterField.default)) {
+      findings.push(
+        `${tableName}.${identity}: default changed from ${describeDefault(beforeField.default)} to ${describeDefault(afterField.default)}`,
+      );
+    }
+    if (beforeField.type !== afterField.type) {
+      if (beforeField.type === "enum") findings.push(`${tableName}.${identity}: enum widened to string`);
+      else findings.push(`${tableName}.${identity}: string narrowed to enum; older builds keep writing any string`);
+    } else {
+      const beforeValues = beforeField.values ?? [];
+      const afterValues = afterField.values ?? [];
+      const removedValues = beforeValues.filter((value) => !afterValues.includes(value));
+      const addedValues = afterValues.filter((value) => !beforeValues.includes(value));
+      if (removedValues.length > 0)
+        findings.push(`${tableName}.${identity}: enum values removed: ${removedValues.join(", ")}`);
+      if (addedValues.length > 0)
+        findings.push(`${tableName}.${identity}: enum values added: ${addedValues.join(", ")}`);
+    }
+  }
+
+  for (const [identity, afterField] of afterByIdentity) {
+    if (beforeByIdentity.has(identity)) continue;
+    if (afterField.nullable || afterField.default !== undefined) continue;
+    findings.push(
+      `${tableName}.${identity}: new field is non-nullable with no default; an existing row will be hidden until backfilled (§7.11)`,
+    );
+  }
+  return findings;
+}
+
+function identityMap(collection: CollectionDefinition): Map<string, FieldDefinition> {
+  const map = new Map<string, FieldDefinition>();
+  for (const [fieldName, field] of Object.entries(collection.fields)) map.set(identityOf(fieldName, field), field);
+  return map;
+}
+
+function describeDefault(value: WireValue | undefined): string {
+  return value === undefined ? "none" : stableStringify(value);
+}
+
+function sameDefault(before: WireValue | undefined, after: WireValue | undefined): boolean {
+  return describeDefault(before) === describeDefault(after);
 }

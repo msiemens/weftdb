@@ -313,8 +313,6 @@ function jsonEnvelopeOfLength(byteLength: number): Buffer {
       kind: "handshake",
       scopeId: "scope-a",
       installationId: "install-1",
-      schemaVersion: 1,
-      schemaHash: "hash-1",
       cursorEpoch: null,
       lastRelaySeq: null,
       acquireWriterFence: false,

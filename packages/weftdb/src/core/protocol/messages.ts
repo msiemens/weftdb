@@ -16,9 +16,6 @@ import type {
   RequestId,
   RowAddress,
   RowRecord,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   RelaySeq,
   SessionId,
@@ -41,8 +38,6 @@ export interface HandshakeRequest {
    * sequence, receipt identity, and epoch.
    */
   readonly installationId: InstallationId;
-  readonly schemaVersion: SchemaVersion;
-  readonly schemaHash: SchemaHash;
   readonly cursorEpoch: Epoch | null;
   readonly lastRelaySeq: RelaySeq | null;
   /**
@@ -87,31 +82,13 @@ export interface HandshakeRequest {
   };
 }
 
-type HandshakeDisposition =
-  "normal" | "schema_mismatch" | "resync_required" | "epoch_changed" | "writer_state_diverged";
-
-/**
- * §7.5's three distinct refusals of a client's schema identity.
- *
- * `disposition` flattens all three to `schema_mismatch`, which is the one
- * condition for what the client may execute. They are not one condition for
- * a human. `schema_upgrade_blocked` is an operator unpinning a §7.7 rollback;
- * the other two are an application upgrade. §2.12 requires a client held
- * because generation is unnegotiated to record which refusal applies, so
- * `schemaRefusal` is a separate field.
- */
-export type SchemaRefusal = "schema_hash_mismatch" | "schema_mismatch" | "schema_upgrade_blocked";
+type HandshakeDisposition = "normal" | "resync_required" | "epoch_changed" | "writer_state_diverged";
 
 export interface HandshakeResponse {
   readonly kind: "handshake";
   readonly disposition: HandshakeDisposition;
-  /** Diagnostic only; null unless `disposition` is `schema_mismatch`. */
-  readonly schemaRefusal: SchemaRefusal | null;
   readonly sessionId: SessionId;
   readonly epoch: Epoch;
-  readonly schemaVersion: SchemaVersion;
-  readonly schemaHash: SchemaHash;
-  readonly schemaGeneration: SchemaGeneration;
   readonly relaySeq: RelaySeq;
   readonly tombstoneFloorSeq: TombstoneSeq;
   readonly writer: null | {
@@ -176,7 +153,6 @@ interface SemanticAttemptHeader {
   readonly txnId: TxnId;
   readonly attemptNo: AttemptNo;
   readonly authoredEpoch: Epoch;
-  readonly authoredSchemaGeneration: SchemaGeneration;
 }
 
 export type SemanticAttemptBody = SemanticAttemptHeader &
@@ -320,7 +296,6 @@ export type PushResponse =
       readonly disposition:
         | "stale_writer_fence"
         | "epoch_changed"
-        | "schema_generation_changed"
         | "missing_predecessor"
         | "writer_retired"
         | "authentication_required"
@@ -380,13 +355,6 @@ export type TxnStatusResponse =
 export interface PullRequest {
   readonly kind: "pull";
   readonly epoch: Epoch;
-  /**
-   * §7.5: null when the relay has never accepted this build’s schema identity.
-   * Compared against the relay's current generation; absent is refused like
-   * stale, because a client whose schema the relay rejects must not read records it
-   * cannot interpret.
-   */
-  readonly schemaGeneration: SchemaGeneration | null;
   readonly fromSeq: RelaySeq;
 }
 
@@ -395,15 +363,13 @@ export interface PullRequest {
  * `cursor_below_tombstone_floor` means that cursor missed a hard purge, so
  * only a snapshot is correct.
  */
-export type PullRefusalCode =
-  "epoch_mismatch" | "schema_generation_changed" | "cursor_ahead" | "cursor_below_tombstone_floor";
+export type PullRefusalCode = "epoch_mismatch" | "cursor_ahead" | "cursor_below_tombstone_floor";
 
 export interface PullResponse {
   readonly kind: "pull";
   /** Null when admitted. A refusal has empty record lists. */
   readonly disposition: PullRefusalCode | null;
   readonly epoch: Epoch;
-  readonly schemaGeneration: SchemaGeneration;
   readonly fromSeq: RelaySeq;
   readonly throughSeq: RelaySeq;
   readonly tombstoneFloorSeq: TombstoneSeq;
@@ -418,15 +384,11 @@ export interface PullResponse {
 export interface SnapshotRequest {
   readonly kind: "snapshot";
   readonly epoch: Epoch;
-  /** §7.5, as `PullRequest`. */
-  readonly schemaGeneration: SchemaGeneration | null;
 }
 
 export interface SnapshotResponse {
   readonly kind: "snapshot";
   readonly epoch: Epoch;
-  readonly schemaGeneration: SchemaGeneration;
-  readonly schemaHash: SchemaHash;
   readonly throughSeq: RelaySeq;
   readonly tombstoneFloorSeq: TombstoneSeq;
   readonly fields: readonly FieldRecord[];

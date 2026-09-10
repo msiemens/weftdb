@@ -158,7 +158,7 @@ export function replayQuintTrace(trace: QuintItfTrace, options: ReplayOptions): 
         } else {
           registry.set(outcome.registerRowAfter, created);
         }
-      } else if (classification.family === "handshake" || classification.family === "schema_handshake") {
+      } else if (classification.family === "handshake") {
         const cid = pickedCid(cur);
         if (cid === null) {
           status = "unrecognized";

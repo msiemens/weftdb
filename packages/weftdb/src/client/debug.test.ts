@@ -4,10 +4,22 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { ClientEnvelope, RelayEnvelope } from "../core/protocol/index.ts";
+import type {
+  ClientEnvelope,
+  FieldRecord,
+  RelayEnvelope,
+  RelaySeq,
+  RowUid,
+  ScopeId,
+  TableName,
+} from "../core/protocol/index.ts";
+import type { ClientDurableState } from "../core/client/index.ts";
 import type { ConnectionSupervisor, MessageTransport } from "../shared/transport.ts";
 import type { SchemaDescriptor } from "./schema.ts";
-import { summarizeEnvelope, tapTransport, WireLog } from "./debug.ts";
+import { summarizeEnvelope, tapTransport, undeclaredShadowValues, WireLog } from "./debug.ts";
+import { buildSchemaDescriptor } from "../codegen/runtime.ts";
+import { defineSchema, S } from "../codegen/dsl.ts";
+import { initialDurableState } from "./bootstrap.ts";
 
 describe("WireLog", () => {
   it("keeps the newest events when the ring is full", () => {
@@ -47,7 +59,6 @@ describe("summarizeEnvelope", () => {
     expect(summarized.summary).toMatchObject({
       disposition: "normal",
       epoch: "E1",
-      schemaGeneration: 1,
       fenceAcquired: true,
       writerFence: 3,
     });
@@ -172,6 +183,43 @@ describe("tapTransport", () => {
   });
 });
 
+describe("undeclaredShadowValues (§7.3)", () => {
+  it("decodes what it can, reports byte length for what it cannot, and excludes a retired identity", () => {
+    const definition = defineSchema({
+      items: S.collection({ title: S.string() }, {}, { retired: ["oldStatus~string"] }),
+    });
+    const schema = buildSchemaDescriptor(definition, { scopeId: "scope-1" as ScopeId });
+    const base = initialDurableState({ scopeId: "scope-1" as ScopeId });
+
+    const record = (field: string, value: Uint8Array): FieldRecord => ({
+      table: "items" as TableName,
+      rowUid: "row-1" as RowUid,
+      field: field as FieldRecord["field"],
+      scopeId: "scope-1" as ScopeId,
+      value,
+      hlc: { wallMs: 1, logicalCounter: 0, writerId: base.writerId },
+      relaySeq: 0 as RelaySeq,
+    });
+    const encoder = new TextEncoder();
+    const durable: ClientDurableState = {
+      ...base,
+      shadow: {
+        ...base.shadow,
+        fields: {
+          decodable: record("count~number", encoder.encode("5")),
+          garbled: record("broken~number", encoder.encode("not json")),
+          onRetired: record("oldStatus~string", encoder.encode(JSON.stringify("gone"))),
+        },
+      },
+    };
+
+    expect(undeclaredShadowValues(schema, durable)).toEqual([
+      { table: "items", rowUid: "row-1", identity: "count~number", kind: "decoded", value: 5 },
+      { table: "items", rowUid: "row-1", identity: "broken~number", kind: "opaque", byteLength: 8 },
+    ]);
+  });
+});
+
 function event(bodyKind: string) {
   return {
     atMs: 0,
@@ -193,8 +241,6 @@ function handshakeOut(): ClientEnvelope {
       kind: "handshake",
       scopeId: "scope",
       installationId: "inst",
-      schemaVersion: 1,
-      schemaHash: "hash",
       cursorEpoch: null,
       lastRelaySeq: null,
       acquireWriterFence: true,
@@ -210,12 +256,8 @@ function handshakeIn(): RelayEnvelope {
     body: {
       kind: "handshake",
       disposition: "normal",
-      schemaRefusal: null,
       sessionId: "s1",
       epoch: "E1",
-      schemaVersion: 1,
-      schemaHash: "hash",
-      schemaGeneration: 1,
       relaySeq: 0,
       tombstoneFloorSeq: 0,
       writer: {
@@ -302,7 +344,6 @@ function pullIn(): RelayEnvelope {
       kind: "pull",
       disposition: null,
       epoch: "E1",
-      schemaGeneration: 1,
       fromSeq: 7,
       throughSeq: 12,
       tombstoneFloorSeq: 0,

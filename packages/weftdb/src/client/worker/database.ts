@@ -7,7 +7,8 @@
  * delta broadcast.
  */
 import type { DatabaseHost } from "../host.ts";
-import type { RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
+import type { RowUid, TableName } from "../../core/protocol/index.ts";
+import type { SchemaArtifactHash } from "../schema.ts";
 import { joinKey } from "../../core/shared/index.ts";
 import { reactiveSqlQuery, type LocalRow, type ReactiveSqlQuery } from "../query/index.ts";
 import type { RowSource } from "../query/index.ts";
@@ -15,7 +16,7 @@ import type { CompiledQuery } from "../query/index.ts";
 import { MutationError, type ChangeSet } from "../api.ts";
 import { createSerialQueue, type SerialQueue } from "../shared/serial-queue.ts";
 import {
-  SCHEMA_MISMATCH_ERROR_NAME,
+  ARTIFACT_MISMATCH_ERROR_NAME,
   type Endpoint,
   type WireCause,
   type WorkerDeltaPush,
@@ -29,13 +30,12 @@ export interface SharedDatabaseOptions {
   readonly host: DatabaseHost;
   readonly rows: RowSource;
   /** The schema this database was opened under; checked against every tab's `hydrate`. */
-  readonly schemaHash: SchemaHash;
+  readonly artifactHash: SchemaArtifactHash;
   /** After the last connected tab disconnects. */
   readonly onIdle?: () => void;
   /**
-   * Applies an `auth` token to this database's transport credential (§7.5).
-   * Owned by `startWeftWorker`, not `DatabaseHost`. Absent, `auth` is refused
-   * rather than silently ignored.
+   * Applies an `auth` token to this database's transport credential.
+   * Owned by `startWeftWorker`. When absent, `auth` is refused outright.
    */
   readonly setCredential?: (token: string | null) => Promise<void>;
 }
@@ -61,7 +61,7 @@ const NO_IDS: readonly RowUid[] = [];
 export class SharedDatabase {
   readonly #host: DatabaseHost;
   readonly #rows: RowSource;
-  readonly #schemaHash: SchemaHash;
+  readonly #artifactHash: SchemaArtifactHash;
   readonly #onIdle: (() => void) | undefined;
   readonly #setCredential: ((token: string | null) => Promise<void>) | undefined;
   readonly #connections = new Set<HostConnection>();
@@ -92,7 +92,7 @@ export class SharedDatabase {
   constructor(options: SharedDatabaseOptions) {
     this.#host = options.host;
     this.#rows = options.rows;
-    this.#schemaHash = options.schemaHash;
+    this.#artifactHash = options.artifactHash;
     this.#onIdle = options.onIdle;
     this.#setCredential = options.setCredential;
     // Seed so the first post-request check after a no-op does not broadcast.
@@ -177,7 +177,7 @@ export class SharedDatabase {
   #handle(connection: HostConnection, request: WorkerRequest): Promise<WorkerResponseValue> | WorkerResponseValue {
     switch (request.type) {
       case "hydrate":
-        this.#requireMatchingSchema(request.schemaHash);
+        this.#requireMatchingSchema(request.artifactHash);
         return {
           status: this.#host.status(),
           debug: this.#host.debug !== undefined,
@@ -230,6 +230,8 @@ export class SharedDatabase {
         return this.#requireDebug().inspect();
       case "wireLog":
         return this.#requireDebug().wireLog();
+      case "undeclared":
+        return this.#requireDebug().undeclared();
     }
   }
 
@@ -239,12 +241,12 @@ export class SharedDatabase {
     return debug;
   }
 
-  #requireMatchingSchema(presented: SchemaHash): void {
-    if (presented === this.#schemaHash) return;
+  #requireMatchingSchema(presented: SchemaArtifactHash): void {
+    if (presented === this.#artifactHash) return;
     const mismatch = new Error(
-      `this tab's schema (${presented}) does not match the schema this worker was started with (${this.#schemaHash})`,
+      `this tab and its worker were built from different schema artifacts (${presented} vs ${this.#artifactHash})`,
     );
-    mismatch.name = SCHEMA_MISMATCH_ERROR_NAME;
+    mismatch.name = ARTIFACT_MISMATCH_ERROR_NAME;
     throw mismatch;
   }
 

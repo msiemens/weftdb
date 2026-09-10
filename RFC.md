@@ -16,7 +16,7 @@ Application reads and writes target the client database. A mutation is durable o
 
 The protocol replicates current state. It does not store an application event log (§1.6). Transaction-attempt receipts establish historical outcome only and do not populate current authority (§1.5, §8.10). Clients install current authority only from incremental pull or snapshot (§5.3).
 
-The convergence theorem applies to schema-conformant clients (§1.3, §8.33). The relay independently enforces universal protocol rules: writer fencing (§2.2, §8.4), writer sequencing (§2.3, §8.3), exact-attempt identity (§2.4, §8.2), row liveness (§4.5, §8.23), tombstone floors (§6.9, §8.27), and opaque schema generations (§7.5, §8.30).
+The convergence theorem applies to schema-conformant clients (§1.3, §8.33). The relay independently enforces universal protocol rules: writer fencing (§2.2, §8.4), writer sequencing (§2.3, §8.3), exact-attempt identity (§2.4, §8.2), row liveness (§4.5, §8.23), and tombstone floors (§6.9, §8.27).
 
 ---
 
@@ -74,7 +74,6 @@ The protocol addresses that failure model (§1.4) with current-state registers (
 │  Relay SQLite  (schema-blind)            │
 │  fields, rows, scope_state               │
 │  writers, bounded attempt receipts       │
-│  opaque schema registry + selection      │
 └─────────────────────────────────────────┘
 ```
 
@@ -82,7 +81,7 @@ The databases are not replicas and do not share an application schema (§1.1).
 
 **Client.** Owns typed application tables. Visible state is materialized from relay shadow, still-pending intent, and quarantine presentation (§2.12, §5.9). All normal application reads are served from this database (§7.11).
 
-**Relay.** Stores current field registers, current row/liveness records, scope sequencing, writer fencing, and bounded receipts (§2.14). It implements `create`, `append`, `set`, `delete`, `restore`, HLC comparison, exact-base versions, row liveness, writer ordering, `server_seq`, tombstones, epoch, and opaque schema identity (§1.2, §4). It does not interpret application merge declarations or application immutability (§7.1, §7.2).
+**Relay.** Stores current field registers, current row/liveness records, scope sequencing, writer fencing, and bounded receipts (§2.14). It implements `create`, `append`, `set`, `delete`, `restore`, HLC comparison, exact-base versions, row liveness, writer ordering, `server_seq`, tombstones, and epoch (§1.2, §4). It does not interpret application merge declarations or application immutability (§7.1, §7.2).
 
 **Correctness boundary.** The convergence theorem applies to clients that use the generated mutation layer and follow their local schema (§1.3, §8.33). The relay enforces every universal protocol safety rule against all authenticated clients, including non-conformant ones (§1.2, §1.3).
 
@@ -116,7 +115,7 @@ Relay restoration from backup is visible to the protocol. It creates a new autho
 
 ### 5.5 Attempt identity
 
-A logical transaction has a `txn_id`. One writer slot may require several semantic attempts (`attempt_no`). The canonical semantic body — `writer_id`, `device_txn_seq`, `txn_id`, `attempt_no`, `authored_epoch`, `authored_schema_generation`, and ops — is hashed. `attempt_hash` is the attempt's identity (§2.4).
+A logical transaction has a `txn_id`. One writer slot may require several semantic attempts (`attempt_no`). The canonical semantic body — `writer_id`, `device_txn_seq`, `txn_id`, `attempt_no`, `authored_epoch`, and ops — is hashed. `attempt_hash` is the attempt's identity (§2.4).
 
 ```text
 (writer_id, device_txn_seq, attempt_no)  binds to at most one hash
@@ -154,8 +153,7 @@ Relay relations are defined in §2.14.
 |---|---|
 | `fields` | Current field register: value, HLC, `server_seq` |
 | `rows` | Current row record: class, liveness, tombstone, `server_seq` |
-| `scope_state` | Epoch, `server_seq`, tombstone floor, current schema selection |
-| `schema_versions` | Append-only registry: `schema_version` → `schema_hash`. Not rewritten. Not garbage-collected while the scope exists (§7.5). |
+| `scope_state` | Epoch, `server_seq`, tombstone floor |
 | `writers` | Fence, sequence, open-slot binding, creator-row watermark |
 | `txn_attempt_receipts` | Bounded historical attempt outcomes |
 
@@ -175,9 +173,9 @@ at most W × (R + 1) + R  detailed receipts per writer
 
 ## 7. Linearization and transaction slots
 
-Every relay operation that can change synchronized field or row state, receipt state, `processed_txn_seq`, fence or writer status, schema generation, epoch, or the tombstone floor serializes through one write-linearization boundary (§3.1, §8.1). The normative SQLite implementation is equivalent to `BEGIN IMMEDIATE`. Authorization checks are re-read after write serialization has been obtained (§3.1).
+Every relay operation that can change synchronized field or row state, receipt state, `processed_txn_seq`, fence or writer status, epoch, or the tombstone floor serializes through one write-linearization boundary (§3.1, §8.1). The normative SQLite implementation is equivalent to `BEGIN IMMEDIATE`. Authorization checks are re-read after write serialization has been obtained (§3.1).
 
-A state-changing push authenticates, re-reads scope and writer state, looks up the exact attempt receipt, checks fence, epoch, schema generation, writer sequence, slot identity, attempt progression, and the retryable-receipt ceiling, simulates every op transaction-locally, allocates `server_seq` only if an authoritative register changes, and commits (§3.2).
+A state-changing push authenticates, re-reads scope and writer state, looks up the exact attempt receipt, checks fence, epoch, writer sequence, slot identity, attempt progression, and the retryable-receipt ceiling, simulates every op transaction-locally, allocates `server_seq` only if an authoritative register changes, and commits (§3.2).
 
 Exact duplicate requests have one linearization point. The request that obtains serialization second repeats the receipt lookup, finds the stored matching receipt, and returns it. It does not re-execute domain mutation (§3.3, §8.2).
 
@@ -202,7 +200,7 @@ An outcome is retryable only when another semantic attempt in the same writer sl
 
 Terminal outcomes: committed, permanently rejected (`liveness_conflict` (§4.5), `hlc_reuse` (§2.8), universal protocol-rule rejections, `protocol_retry_cap_exceeded` (§3.11)), or explicitly aborted (§3.19).
 
-The following are not outcomes. They create no receipt, do not advance `processed_txn_seq`, and do not change the open-slot binding: stale fence, schema or epoch mismatch, `missing_predecessor`, `attempt_identity_conflict`, `slot_identity_conflict`, `invalid_attempt_progression`, `receipt_window_full`, and authentication failure (§3.10).
+The following are not outcomes. They create no receipt, do not advance `processed_txn_seq`, and do not change the open-slot binding: stale fence, epoch mismatch, `missing_predecessor`, `attempt_identity_conflict`, `slot_identity_conflict`, `invalid_attempt_progression`, `receipt_window_full`, and authentication failure (§3.10).
 
 A liveness conflict is a deterministic adjudication against authoritative state. Re-sending the same attempt cannot satisfy `expected_register_hlc`. The relay stores a terminal rejection and advances `processed_txn_seq`. The client reconciles the complete logical transaction at transaction granularity (§3.10, §5.19).
 
@@ -257,7 +255,7 @@ pull / snapshot    establish current authority only
 
 This separation is absolute (§1.5, §5.3, §8.10).
 
-If a realtime socket is used, it may carry hints (`latest_server_seq_hint`, epoch, schema generation). Those hints cause a pull. They do not install authoritative row or field state (§5.3).
+If a realtime socket is used, it may carry hints (`latest_server_seq_hint`, epoch). Those hints cause a pull. They do not install authoritative row or field state (§5.3).
 
 A client's relay shadow is complete for its cursor: if it has installed authoritative current state through sequence `C`, then for every current record whose latest `server_seq ≤ C` the shadow holds that record's authoritative state, subject to tombstone-floor and snapshot-replacement rules (§5.4, §8.21). Incremental pull therefore names no keys, and the protocol defines no current-state point read. A storage model with partial subscriptions, lazy field materialization, or shadow eviction requires explicit point reads and a restated completeness invariant (§5.4).
 
@@ -288,9 +286,9 @@ Advance notification is level-triggered, carries no payload, and is best-effort.
 
 ### 9.4 Pull and snapshot
 
-A pull request names `session_id`, `request_id`, epoch, schema generation, and `from_seq`. The relay opens one SQLite read transaction and captures `through_seq`, `tombstone_floor_seq`, epoch, and schema generation from that snapshot (§5.7, §8.14). If `from_seq < tombstone_floor_seq`, the relay returns `cursor_below_tombstone_floor` and no records; the client must resync by snapshot (§5.7, §5.13). Otherwise the response contains current field and row records with `from_seq < server_seq ≤ through_seq`.
+A pull request names `session_id`, `request_id`, epoch, and `from_seq`. The relay opens one SQLite read transaction and captures `through_seq`, `tombstone_floor_seq`, and epoch from that snapshot (§5.7, §8.14). If `from_seq < tombstone_floor_seq`, the relay returns `cursor_below_tombstone_floor` and no records; the client must resync by snapshot (§5.7, §5.13). Otherwise the response contains current field and row records with `from_seq < server_seq ≤ through_seq`.
 
-The client admits a pull only when session, request, epoch, generation, and `from_seq == last_server_seq` all match (§5.8). An admitted pull is applied in one client SQLite transaction: incoming field records, then incoming row records, then tombstone-floor processing against the post-pull shadow, then transaction-granular reconciliation, then `last_server_seq = through_seq` (§5.9, §8.15). No observer sees an intermediate state. Floor processing occurs after row and field application so that a restore in the same cut is installed before the old tombstone generation is evaluated against the floor (§5.10, §6.10, §8.16). Same-epoch field records are applied by HLC (§5.11); same-epoch row records are applied as one metadata bundle versioned by `row.server_seq` (§5.12).
+The client admits a pull only when session, request, epoch, and `from_seq == last_server_seq` all match (§5.8). An admitted pull is applied in one client SQLite transaction: incoming field records, then incoming row records, then tombstone-floor processing against the post-pull shadow, then transaction-granular reconciliation, then `last_server_seq = through_seq` (§5.9, §8.15). No observer sees an intermediate state. Floor processing occurs after row and field application so that a restore in the same cut is installed before the old tombstone generation is evaluated against the floor (§5.10, §6.10, §8.16). Same-epoch field records are applied by HLC (§5.11); same-epoch row records are applied as one metadata bundle versioned by `row.server_seq` (§5.12).
 
 A snapshot is authoritative set replacement. The client constructs the next shadow as the exact authoritative set represented by the snapshot and reconciles local intent against that set (§5.13, §5.14, §8.17). Snapshot absence is authoritative, except that a never-processed pending local create remains visible over an absent relay shadow (§5.15, §8.18).
 
@@ -313,7 +311,7 @@ A later user or application repair may construct a new transaction containing a 
 
 ### 10.1 Accepted-but-unauthored intent
 
-Four conditions pause authoring without refusing the local write: clock-skew suffix repair (§6.2), writer migration (§3.17), blocked clock (§6.3), and the genesis condition (the client has never been told the epoch or the schema generation) (§2.1, §7.5). The domain change and the intent commit in the same client transaction (§7.13). The semantic attempt is authored when authoring resumes (§2.12).
+Authoring pauses without refusing the local write under three recurring conditions — clock-skew suffix repair (§6.2), writer migration (§3.17), blocked clock (§6.3) — and one non-recurring condition, genesis: the client has never been told the epoch (§2.1). The domain change and the intent commit in the same client transaction (§7.13). The semantic attempt is authored when authoring resumes (§2.12).
 
 Being offline is not one of these conditions. Once a client knows an epoch, an offline client authors normally and retains attempts in the outbox (§2.12).
 
@@ -347,18 +345,9 @@ A delayed pre-purge carrier cannot recreate a hard-purged row: old carriers are 
 
 The client schema determines tables, fields, value types, relations, merge declarations (`lww`, `diff3`, `immutable`), application immutability, indexes, and generated mutators. The relay stores no interpreted copy (§7.1, §7.2).
 
-Once released, an existing synchronized field's wire contract is immutable. Rename, wire-codec change, merge-strategy change, or incompatible semantic reinterpretation requires a new field identity (§7.3).
+A synchronized field's wire identity is `name~codec`: `name` is the field's declared `wire` name, or its local name when none is declared; `codec` is one of `string`, `number`, `boolean`, `json`, `date`. An enum field's codec token is `string`, so an enum and a `string` field of the same name share one identity — narrowing to an enum or widening to `string` is not a wire change. Declaring `wire` keeps identity across a local rename (§7.3).
 
-The relay stores opaque schema fencing in two structures (§2.14, §7.5):
-
-1. **Registry** (`schema_versions`): append-only `schema_version → schema_hash`. A released version is never rebound, including after operator rollback and after relay restoration from backup (§7.5, §7.7).
-2. **Current selection** (`scope_state`): `schema_hash`, `schema_version`, `schema_generation`, `schema_selection_pinned`.
-
-Handshake adopts a higher unpinned version, registers the pair if new, and increments `schema_generation`. A lower version is a schema mismatch. A presented `(version, hash)` that contradicts the registry is a hard mismatch regardless of the current selection (§7.5). Operator rollback changes only the current selection, increments `schema_generation`, and sets `schema_selection_pinned`. While pinned, a handshake presenting a higher version receives `schema_upgrade_blocked`. `schema_generation` never decreases (§7.7).
-
-`authored_schema_generation` is fixed into the attempt at authoring time (§2.4). An attempt naming a generation the relay never issued is refused for the life of that attempt. A new attempt may execute only when that generation is still current inside the serialized relay mutation transaction (§7.6, §8.30). Local mutations by a client that has never been told a generation are held as accepted-but-unauthored intent (§2.12, §7.5).
-
-Schema-identity acceptance and writer-fence acquisition are independent handshake outcomes. A client whose schema identity is refused may still acquire a fence for status classification (§3.13) and writer retirement (§3.7, §7.6).
+A collection's `retired`, and the schema's own top-level `retired`, name identities and collections a schema once declared and no longer does; bytes an older device still holds may name one of these without anything currently declared claiming them. Nullable, default, enum values, merge mode, index, `jsonType`, rank scope, relationships, and collection kind are not identity. A rename that does not declare `wire`, or a change of codec token, is a new identity: the relay and an unrelated client see it as an unrelated field (§7.3).
 
 ---
 
@@ -368,7 +357,7 @@ Schema-identity acceptance and writer-fence acquisition are independent handshak
 
 Safety properties:
 
-1. **Mutation linearization (§8.1).** Fence, generation, epoch, slot identity, attempt progression, and receipt-window admission are re-read after write serialization (§3.1, §3.2).
+1. **Mutation linearization (§8.1).** Fence, epoch, slot identity, attempt progression, and receipt-window admission are re-read after write serialization (§3.1, §3.2).
 2. **Duplicate-attempt identity (§8.2).** The first evaluation of `(writer, seq, attempt_no)` with hash H stores one outcome. An exact duplicate returns that outcome. A different hash is an identity conflict and creates no state transition (§3.3, §3.8).
 3. **Writer causal order (§8.3).** For a fixed `(scope, epoch, writer_id)`, `processed_txn_seq` advances one contiguous terminal slot at a time. A later writer transaction cannot execute first (§2.3, §3.10).
 4. **Writer fence (§8.4).** After fence F+1 commits, a request carrying fence ≤ F cannot create a new relay transaction outcome. Existing receipts remain queryable (§2.2, §3.4).
@@ -379,7 +368,7 @@ Safety properties:
 9. **Epoch isolation (§8.19).** After epoch E2 shadow is installed, E1 HLC, E1 `row.server_seq`, and E1 receipt payload cannot modify E2 relay shadow (§2.9, §5.16).
 10. **Shadow completeness (§8.21).** Incremental pull is defined by cursor, not by an explicit key set (§5.4).
 11. **Transaction-granular reconciliation (§8.24).** A local transaction is not automatically partitioned into a mix of pending, quarantined, and discarded operations (§5.19).
-12. **Quiescent convergence (§8.33).** Within one current epoch and schema generation, once all retryable writer slots have terminalized, all explicitly recoverable conflicts have been resolved or remain intentionally quarantined, no new mutations occur, and every clean schema-conformant client has refreshed through the same relay sequence, all clean clients expose identical synchronized state. Historically ambiguous and quarantined material is outside that equality.
+12. **Quiescent convergence (§8.33).** Within one current epoch, once all retryable writer slots have terminalized, all explicitly recoverable conflicts have been resolved or remain intentionally quarantined, no new mutations occur, and every clean schema-conformant client has refreshed through the same relay sequence, all clean clients expose identical synchronized state. Historically ambiguous and quarantined material is outside that equality.
 
 §8.40 is a liveness property. A fence is granted only to a connection that can, at the instant of the grant, exercise the authority it revokes, or that is performing the bounded status scan of §3.13. The number of times a client holding a writer's current fence can be revoked by a client that never transmits is bounded by that client's already-authored unresolved intent.
 

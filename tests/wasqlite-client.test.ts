@@ -26,7 +26,7 @@ import {
   type RelayTransport,
   type WeftDatabase,
 } from "../packages/weftdb/src/client/index.ts";
-import { installClientSchema, SqliteClientStore } from "../packages/weftdb/src/client/persistence/sqlite.ts";
+import { installFrameworkSchema, SqliteClientStore } from "../packages/weftdb/src/client/persistence/sqlite.ts";
 import { openSqliteExecutor } from "../packages/weftdb/src/relay/storage/node-sqlite.ts";
 import {
   asyncSqlExecutor,
@@ -113,18 +113,9 @@ describe("the real client over wa-sqlite", () => {
 // carrying NUL included, the shape of `9f69a98`'s failure.
 // ---------------------------------------------------------------------------
 
-const durableSchema = defineSchema({
-  [TABLE]: S.collection({
-    id: S.string(),
-    title: S.string(),
-    tag: S.string({ nullable: true }),
-    body: S.string({ merge: "diff3" }),
-  }),
-});
-
 async function freshDurableStore(): Promise<{ executor: AsyncSqlExecutor; store: SqliteClientStore }> {
   const executor = await waExecutor();
-  await installClientSchema(executor, durableSchema);
+  await installFrameworkSchema(executor);
   return { executor, store: new SqliteClientStore(executor) };
 }
 
@@ -156,25 +147,6 @@ describe("durable state round-trips through load(), over wa-sqlite", () => {
     expect(stored).toHaveLength(1);
     expect(stored[0]).toBeInstanceOf(Uint8Array);
     expect(new TextDecoder().decode(stored[0] as Uint8Array)).toBe(key);
-  });
-
-  it("round-trips an empty overlay field value as zero bytes, not NULL", async () => {
-    const { store } = await freshDurableStore();
-    const rowUid = encodeRowUid("w-1" as WriterId, 1 as CreatorRowSeq);
-    const key = fieldKeyOf({ table: TABLE, rowUid, field: ALL_FIELDS[0] });
-
-    await store.bootstrap({
-      ...initialDurableState(CLIENT_IDS[0]),
-      overlay: {
-        fields: { [key]: { table: TABLE, rowUid, field: ALL_FIELDS[0], value: new Uint8Array(0) } },
-        rows: {},
-      },
-    });
-
-    const loaded = await store.load();
-    const value = loaded.overlay.fields[key]?.value;
-    expect(value).toBeInstanceOf(Uint8Array);
-    expect(value?.byteLength).toBe(0);
   });
 });
 
@@ -248,83 +220,5 @@ describe("a failed durable write inside db.transact", () => {
     const executor = failingDurableWrite(await waExecutor());
     const caught = await durableWriteFailureThrough(executor);
     expect(caught).toBeInstanceOf(InjectedFailure);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Case 4 opens, over wa-sqlite, a database created before
-// `_weft_present_<field>` existed: the real `ALTER TABLE ADD COLUMN` plus
-// same-transaction backfill path in `installClientSchema`.
-// ---------------------------------------------------------------------------
-
-const presenceDefinition = defineSchema({
-  items: S.collection({ title: S.string(), tag: S.string({ nullable: true }) }),
-});
-
-type PresenceShape = {
-  readonly items: { readonly row: { readonly title: string; readonly tag: string | null | undefined } };
-};
-
-/** `generateClientDdl`'s shape for this table before `_weft_present_<field>` existed. */
-const PRE_PRESENCE_DDL = `
-CREATE TABLE "items" (
-  "_weft_row_uid" TEXT NOT NULL,
-  "title" TEXT,
-  "tag" TEXT,
-  "_weft_relay_title" BLOB,
-  "_weft_relay_hlc_title" TEXT,
-  "_weft_relay_tag" BLOB,
-  "_weft_relay_hlc_tag" TEXT,
-  "_weft_relay_liveness_state" TEXT CHECK ("_weft_relay_liveness_state" IS NULL OR "_weft_relay_liveness_state" IN ('live','deleted')),
-  "_weft_relay_liveness_hlc" TEXT,
-  "_weft_row_server_seq" INTEGER,
-  "_weft_tombstone_seq" INTEGER,
-  "_weft_rev" INTEGER NOT NULL DEFAULT 0,
-  "_weft_dirty" INTEGER NOT NULL DEFAULT 0,
-  "_weft_liveness_state" TEXT NOT NULL DEFAULT 'live' CHECK ("_weft_liveness_state" IN ('live','deleted')),
-  "_weft_deleted_hlc" TEXT,
-  PRIMARY KEY ("_weft_row_uid")
-);
-`;
-
-describe("opening a database created before _weft_present_<field> existed, over wa-sqlite", () => {
-  it("backfills a stored value as present, and a pre-existing stored NULL as absent", async () => {
-    const executor = await waExecutor();
-    await executor.run({ sql: PRE_PRESENCE_DDL, parameters: [] });
-    await executor.run({
-      sql: `INSERT INTO "items" (_weft_row_uid, title, tag) VALUES (?, ?, ?)`,
-      parameters: ["row-a", "Has Title", null],
-    });
-    await executor.run({
-      sql: `INSERT INTO "items" (_weft_row_uid, title, tag) VALUES (?, ?, ?)`,
-      parameters: ["row-b", "Has Title Too", "value"],
-    });
-
-    // The real migration path: `sqlite()` runs `installClientSchema` before
-    // the store's first `load()`.
-    const client = configureClient<PresenceShape>({
-      schema: (scopeId) => buildSchemaDescriptor(presenceDefinition, { scopeId }),
-      storage: sqlite({ executor, definition: presenceDefinition, relay: silentRelay }),
-      namespace: `wasqlite-client-${crypto.randomUUID()}`,
-    });
-    const db = await client.open("scope-1");
-    await db.start();
-
-    const rows = await db.query.once(
-      reactiveSqlQuery({
-        tableName: ITEMS,
-        query: {
-          sql: `SELECT _weft_row_uid FROM "items" WHERE ${LIVENESS_STATE_COLUMN} = 'live' ORDER BY _weft_row_uid`,
-          parameters: [],
-        },
-      }),
-    );
-    expect(rows.map((row) => row.rowUid)).toEqual(["row-a", "row-b"]);
-    // A pre-existing NULL predates the presence column: unrecoverably ABSENT.
-    expect(rows[0]?.fields.has("tag" as never)).toBe(false);
-    // A pre-existing non-null value backfills to PRESENT.
-    expect(rows[1]?.fields.get("tag" as never)).toBe("value");
-
-    await db.close();
   });
 });

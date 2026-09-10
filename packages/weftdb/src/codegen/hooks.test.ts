@@ -58,9 +58,9 @@ describe("generateHooks", () => {
    * `ReadonlyMap<FieldName, unknown>` entries asserts that instead of checking.
    */
   it("validates decoded fields against the declared type, not by casting", () => {
-    expect(output).toContain('weftField(row, "todos", "title", "string", false, null, undefined)');
+    expect(output).toContain('weftField(row, "todos", "title", "string", undefined)');
     expect(output).not.toMatch(/row\.fields\.get\([^)]*\) as /u);
-    expect(output).toContain('weftField(row, "items", "label", "string", false, null, undefined)');
+    expect(output).toContain('weftField(row, "items", "label", "string", undefined)');
     // The decoder is imported, not emitted; `hooks-runtime.test.ts` runs it.
     expect(output).toContain("weftField");
     expect(output).not.toContain("function weftField(");
@@ -79,7 +79,9 @@ describe("generateHooks", () => {
    * in-process `RowCache`.
    */
   it("builds the statement with the query builder, not SQL text", () => {
-    expect(output).toContain("compileOnlyKyselyWithDefaults<Database>(todosQueryDefaults)");
+    expect(output).toContain(
+      'compileOnlyKyselyWithDefaults<Database>(todosQueryDefaults, "todos", [{ column: "id", hasDefault: false }, { column: "title", hasDefault: false }])',
+    );
     expect(output).toContain('.selectFrom("todos")');
     expect(output).toContain('.select("_weft_row_uid")');
     expect(output).toContain("mapExternalStore(useWeftQuerySnapshot(context, statement), decodeTodosRow)");

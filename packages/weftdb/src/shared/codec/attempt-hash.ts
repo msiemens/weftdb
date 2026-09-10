@@ -61,7 +61,6 @@ function renderAttemptBody(body: SemanticAttemptBody): string {
     part(String(body.txnId)),
     part(String(body.attemptNo)),
     part(String(body.authoredEpoch)),
-    part(String(body.authoredSchemaGeneration)),
   ].join("|");
   const payload =
     body.kind === "abort" ? `abort|${part(body.reason)}` : `mutation|ops|${body.ops.map(renderOp).join(";")}`;

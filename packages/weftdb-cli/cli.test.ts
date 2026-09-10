@@ -6,15 +6,16 @@
  * them, so the exit code and the two streams are part of what is asserted.
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { test, type TestContext } from "vitest";
 import { encodeSnapshotNdjson, loadSchema, rehydrateSnapshotNdjson, validateSchema } from "weftdb-cli";
 import { generate } from "weftdb/codegen/generate";
-import type { SchemaDefinition } from "weftdb/codegen/dsl";
 import {
   relayHandshake,
   relayPush,
@@ -42,9 +43,6 @@ import {
   canonical,
   DEFAULT_WORLD_CONFIG,
   encodeRowUid,
-  INITIAL_SCHEMA_GENERATION,
-  INITIAL_SCHEMA_HASH,
-  INITIAL_SCHEMA_VERSION,
   LWW_FIELDS,
   relayConfigFrom,
   TABLE,
@@ -52,6 +50,7 @@ import {
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const CLI = join(ROOT, "packages", "weftdb-cli", "src", "index.ts");
+const execFileAsync = promisify(execFile);
 const TODO_SCHEMA = join(ROOT, "demos", "todo-list", "src", "schema.ts");
 
 const BASE_FIELDS = {
@@ -60,9 +59,8 @@ const BASE_FIELDS = {
   created: { type: "date", merge: "immutable", nullable: false },
 };
 
-test("a JSON schema loads with its collections and its version", async (t) => {
+test("a JSON schema loads with its collections", async (t) => {
   const path = await schemaFile(t, {
-    schemaVersion: 3,
     collections: {
       tasks: {
         kind: "collection",
@@ -75,7 +73,22 @@ test("a JSON schema loads with its collections and its version", async (t) => {
   const loaded = await loadSchema(path);
   assert.equal(loaded.ok, true, loaded.ok ? "" : loaded.errors.join());
   assert.deepEqual(loaded.ok ? Object.keys(loaded.schema.collections) : [], ["tasks"]);
-  assert.equal(loaded.ok ? loaded.schema.schemaVersion : 0, 3);
+});
+
+test("a JSON schema with no retired array loads with one anyway, empty", async (t) => {
+  const path = await schemaFile(t, {
+    collections: {
+      tasks: {
+        kind: "collection",
+        relationships: {},
+        fields: { ...BASE_FIELDS, title: { type: "string", merge: "lww", nullable: false } },
+      },
+    },
+  });
+
+  const loaded = await loadSchema(path);
+  assert.equal(loaded.ok, true, loaded.ok ? "" : loaded.errors.join());
+  assert.deepEqual(loaded.ok ? loaded.schema.retired : undefined, []);
 });
 
 test("loading reports a missing schema instead of throwing", async () => {
@@ -86,7 +99,6 @@ test("loading reports a missing schema instead of throwing", async () => {
 
 test("a JSON schema is checked field by field, because it never went through the DSL", async (t) => {
   const path = await schemaFile(t, {
-    schemaVersion: 0,
     collections: {
       tasks: {
         kind: "collection",
@@ -105,8 +117,7 @@ test("a JSON schema is checked field by field, because it never went through the
 
   const loaded = await loadSchema(path);
   const errors = loaded.ok ? [] : loaded.errors;
-  assert.equal(loaded.ok, false, "a schema with five distinct faults was accepted");
-  assert.match(errors.join("\n"), /schemaVersion must be a positive integer/u);
+  assert.equal(loaded.ok, false, "a schema with four distinct faults was accepted");
   assert.match(errors.join("\n"), /tasks\.title\.type must be one of/u);
   assert.match(errors.join("\n"), /tasks\.notes\.merge must be one of/u);
   assert.match(errors.join("\n"), /tasks\._weft_row_uid uses the reserved _weft_ prefix/u);
@@ -116,7 +127,6 @@ test("a JSON schema is checked field by field, because it never went through the
 
 test("a JSON schema missing kind or relationships is rejected instead of crashing codegen", () => {
   const loaded = validateSchema({
-    schemaVersion: 1,
     collections: {
       tasks: { fields: BASE_FIELDS },
     },
@@ -130,7 +140,6 @@ test("a JSON schema missing kind or relationships is rejected instead of crashin
 
 test("a JSON schema with a malformed relationship is rejected", () => {
   const loaded = validateSchema({
-    schemaVersion: 1,
     collections: {
       tasks: {
         kind: "widget",
@@ -151,7 +160,6 @@ test("a JSON schema with a malformed relationship is rejected", () => {
 
 test("an enum field keeps the values it declares", () => {
   const loaded = validateSchema({
-    schemaVersion: 1,
     collections: {
       tasks: {
         kind: "collection",
@@ -168,18 +176,34 @@ test("an enum field keeps the values it declares", () => {
   assert.deepEqual(loaded.ok ? loaded.schema.collections["tasks"]?.fields["status"]?.values : [], ["open", "done"]);
 });
 
+test("a JSON schema with a wire override containing the identity separator is refused", () => {
+  const loaded = validateSchema({
+    collections: {
+      tasks: {
+        kind: "collection",
+        relationships: {},
+        fields: { ...BASE_FIELDS, title: { type: "string", merge: "lww", nullable: false, wire: "head~ing" } },
+      },
+    },
+  });
+
+  assert.equal(loaded.ok, false, "a wire override with a reserved separator was accepted");
+  const errors = loaded.ok ? [] : loaded.errors;
+  assert.match(errors.join("\n"), /tasks\.title\.wire contains "~"/u);
+});
+
 test("generate writes the files the codegen names and claims each one", async (t) => {
   const outDir = join(await workDirectory(t), "generated");
 
   const run = await weft(["generate", "--schema", TODO_SCHEMA, "--out", outDir]);
   assert.equal(run.code, 0, run.stderr);
 
-  // The lock records the schema generate ran from, so the expected set comes
-  // from that same schema.
-  const lock = JSON.parse(await readFile(join(outDir, "weft.lock.json"), "utf8")) as SchemaDefinition;
+  const loaded = await loadSchema(TODO_SCHEMA);
+  assert.equal(loaded.ok, true, loaded.ok ? "" : loaded.errors.join());
+  if (!loaded.ok) throw new Error("unreachable");
   const expected = [
     ...Object.keys(
-      generate(lock, {
+      generate(loaded.schema, {
         clientModule: "weftdb/client",
         queryModule: "weftdb/client/query",
         runtimeModule: "weftdb/schema",
@@ -187,14 +211,12 @@ test("generate writes the files the codegen names and claims each one", async (t
       }),
     ),
     "client.sql",
-    "weft.lock.json",
   ].sort();
 
   assert.deepEqual((await readdir(outDir)).sort(), expected);
   assert.deepEqual(claimed(run.stdout, outDir).sort(), expected, "generate wrote a file it did not report");
   assert.match(await readFile(join(outDir, "client.sql"), "utf8"), /CREATE TABLE IF NOT EXISTS "todos"/u);
   assert.match(await readFile(join(outDir, "mutators.ts"), "utf8"), /export function createTodos/u);
-  assert.equal(validateSchema(lock).ok, true, "the lock generate wrote is not a schema it could read back");
 });
 
 test("generate runs when the CLI is entered through a symlink, as a linked node_modules gives it", async (t) => {
@@ -210,47 +232,12 @@ test("generate runs when the CLI is entered through a symlink, as a linked node_
   assert.ok((await readdir(outDir)).length > 0);
 });
 
-test("generate refuses a non-additive change and leaves the output directory alone", async (t) => {
-  const directory = await workDirectory(t);
-  const outDir = join(directory, "generated");
-  await mkdir(outDir, { recursive: true });
-  await writeFile(
-    join(outDir, "weft.lock.json"),
-    JSON.stringify(
-      collectionSchema({
-        ...BASE_FIELDS,
-        title: { type: "string", merge: "lww", nullable: false },
-      }),
-    ),
-  );
-
-  const schemaPath = join(directory, "schema.json");
-  await writeFile(
-    schemaPath,
-    JSON.stringify(
-      collectionSchema({
-        ...BASE_FIELDS,
-        label: { type: "string", merge: "lww", nullable: false },
-      }),
-    ),
-  );
-
-  const run = await weft(["generate", "--schema", schemaPath, "--out", outDir]);
-
-  assert.equal(run.code, 1, run.stdout);
-  assert.match(run.stderr, /schema evolution is not additive; nothing written/u);
-  assert.match(run.stderr, /tasks\.title.*\[removed_field\]/u);
-  assert.match(run.stderr, /tasks\.label.*\[required_field_without_default\]/u);
-  assert.deepEqual(await readdir(outDir), ["weft.lock.json"], "artifacts were written before the check refused");
-});
-
 test("doctor reports a join a JSON schema declares against a field or table that is absent", async (t) => {
   const directory = await workDirectory(t);
   const schemaPath = join(directory, "schema.json");
   await writeFile(
     schemaPath,
     JSON.stringify({
-      schemaVersion: 1,
       collections: {
         projects: {
           kind: "collection",
@@ -271,7 +258,7 @@ test("doctor reports a join a JSON schema declares against a field or table that
     }),
   );
 
-  const run = await weft(["doctor", "--schema", schemaPath, "--out", join(directory, "generated")]);
+  const run = await weft(["doctor", "--schema", schemaPath]);
 
   assert.equal(run.code, 0, run.stderr);
   assert.deepEqual(
@@ -284,26 +271,186 @@ test("doctor reports a join a JSON schema declares against a field or table that
   );
 });
 
+test("doctor --against <schema module> lints the two schemas for additive evolution", async (t) => {
+  const directory = await workDirectory(t);
+  const baselinePath = join(directory, "baseline.json");
+  await writeFile(
+    baselinePath,
+    JSON.stringify({
+      collections: {
+        tasks: {
+          kind: "collection",
+          fields: { title: { type: "string", merge: "lww", nullable: false } },
+          relationships: {},
+        },
+      },
+    }),
+  );
+  const currentPath = await schemaFile(t, {
+    collections: {
+      tasks: {
+        kind: "collection",
+        fields: { title: { type: "string", merge: "diff3", nullable: false } },
+        relationships: {},
+      },
+    },
+  });
+
+  const run = await weft(["doctor", "--schema", currentPath, "--against", baselinePath]);
+
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(
+    run.stdout.split("\n").filter((line) => line.includes("evolution:")),
+    [
+      "weft doctor: evolution: tasks.title~string: merge changed from lww to diff3; undetectable to a device still authoring under the old mode",
+    ],
+  );
+});
+
+test("doctor --against <git ref>:<path> loads the baseline from git history", async (t) => {
+  const directory = await workDirectory(t);
+  const run = async (...args: readonly string[]): Promise<void> => {
+    await execFileAsync("git", args, { cwd: directory });
+  };
+  await run("init", "-q");
+  await run("config", "user.email", "test@example.com");
+  await run("config", "user.name", "Test");
+  const schemaPath = join(directory, "schema.json");
+  await writeFile(
+    schemaPath,
+    JSON.stringify({
+      collections: {
+        tasks: {
+          kind: "collection",
+          fields: { title: { type: "string", merge: "lww", nullable: false } },
+          relationships: {},
+        },
+      },
+    }),
+  );
+  await run("add", "schema.json");
+  await run("-c", "commit.gpgsign=false", "commit", "-q", "-m", "baseline");
+
+  // Evolve drop `title` without retiring it, add required `body` with no default.
+  await writeFile(
+    schemaPath,
+    JSON.stringify({
+      collections: {
+        tasks: {
+          kind: "collection",
+          fields: { body: { type: "string", merge: "lww", nullable: false } },
+          relationships: {},
+        },
+      },
+    }),
+  );
+
+  const doctorRun = await weftAt(CLI, ["doctor", "--schema", schemaPath, "--against", "HEAD:schema.json"], directory);
+
+  assert.equal(doctorRun.code, 0, doctorRun.stderr);
+  assert.deepEqual(
+    doctorRun.stdout.split("\n").filter((line) => line.includes("evolution:")),
+    [
+      "weft doctor: evolution: tasks.title~string: removed; add it to tasks's retired if the drop was deliberate",
+      "weft doctor: evolution: tasks.body~string: new field is non-nullable with no default; an existing row will be hidden until backfilled (§7.11)",
+    ],
+  );
+});
+
+test("doctor --against <git ref>:<path> resolves a .ts baseline's imports from beside the current schema", async (t) => {
+  const directory = await projectScratchDirectory(t);
+  const run = async (...args: readonly string[]): Promise<void> => {
+    await execFileAsync("git", args, { cwd: directory });
+  };
+  await run("init", "-q");
+  await run("config", "user.email", "test@example.com");
+  await run("config", "user.name", "Test");
+  const schemaPath = join(directory, "schema.ts");
+  await writeFile(
+    schemaPath,
+    [
+      'import { S, defineSchema } from "weftdb/schema";',
+      "export const schema = defineSchema({",
+      "  tasks: S.collection({ title: S.string() }),",
+      "});",
+    ].join("\n"),
+  );
+  await run("add", "schema.ts");
+  await run("-c", "commit.gpgsign=false", "commit", "-q", "-m", "baseline");
+
+  // Evolve lww to diff3, reported undetectable by lintAdditiveEvolution.
+  await writeFile(
+    schemaPath,
+    [
+      'import { S, defineSchema } from "weftdb/schema";',
+      "export const schema = defineSchema({",
+      '  tasks: S.collection({ title: S.string({ merge: "diff3" }) }),',
+      "});",
+    ].join("\n"),
+  );
+
+  const doctorRun = await weftAt(CLI, ["doctor", "--schema", schemaPath, "--against", "HEAD:schema.ts"], directory);
+
+  assert.equal(doctorRun.code, 0, doctorRun.stderr);
+  assert.deepEqual(
+    doctorRun.stdout.split("\n").filter((line) => line.includes("evolution:")),
+    [
+      "weft doctor: evolution: tasks.title~string: merge changed from lww to diff3; undetectable to a device still authoring under the old mode",
+    ],
+  );
+});
+
 test("rehydrate materializes snapshot fields into one insert per row", () => {
   const sql = rehydrateSnapshotNdjson(
     [
-      JSON.stringify({ type: "header", serverSeq: 1, tombstoneFloorSeq: 0, schemaHash: "hash" }),
-      JSON.stringify({ type: "field", table: "tasks", rowUid: "task-1", field: "title", value: "it's" }),
-      JSON.stringify({ type: "field", table: "tasks", rowUid: "task-1", field: "done", value: "false" }),
+      JSON.stringify({ type: "header", serverSeq: 1, tombstoneFloorSeq: 0 }),
+      JSON.stringify({
+        type: "field",
+        table: "tasks",
+        rowUid: "task-1",
+        field: "title~string",
+        value: JSON.stringify("it's"),
+      }),
+      JSON.stringify({
+        type: "field",
+        table: "tasks",
+        rowUid: "task-1",
+        field: "done~boolean",
+        value: JSON.stringify(false),
+      }),
+      JSON.stringify({
+        type: "field",
+        table: "tasks",
+        rowUid: "task-1",
+        field: "created~date",
+        value: "2024-01-01T00:00:00Z",
+      }),
     ].join("\n"),
   );
 
   assert.deepEqual(statements(sql), [
-    `INSERT INTO "tasks" ("_weft_liveness_state", "_weft_row_uid", "done", "title") ` +
-      `VALUES ('live', 'task-1', 'false', 'it''s');`,
+    `INSERT INTO "tasks" ("_weft_liveness_state", "_weft_row_uid", "created", "done", "title") ` +
+      `VALUES ('live', 'task-1', '2024-01-01T00:00:00Z', 0, 'it''s');`,
   ]);
 });
 
 test("rehydrate keeps a deleted row and says the liveness register buried it", () => {
   const sql = rehydrateSnapshotNdjson(
     [
-      JSON.stringify({ type: "field", table: "tasks", rowUid: "live-1", field: "title", value: "kept" }),
-      JSON.stringify({ type: "field", table: "tasks", rowUid: "gone-1", field: "title", value: "buried" }),
+      JSON.stringify({
+        type: "field",
+        table: "tasks",
+        rowUid: "live-1",
+        field: "title~string",
+        value: JSON.stringify("kept"),
+      }),
+      JSON.stringify({
+        type: "field",
+        table: "tasks",
+        rowUid: "gone-1",
+        field: "title~string",
+        value: JSON.stringify("buried"),
+      }),
       JSON.stringify({ type: "row", table: "tasks", rowUid: "live-1", liveness: "live" }),
       JSON.stringify({ type: "row", table: "tasks", rowUid: "gone-1", liveness: "deleted" }),
     ].join("\n"),
@@ -328,14 +475,6 @@ test("export -> rehydrate round-trips a scope built through the normal relay pat
     epoch: EPOCH,
     relaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: INITIAL_SCHEMA_VERSION,
-    schemaHash: INITIAL_SCHEMA_HASH,
-    schemaGeneration: INITIAL_SCHEMA_GENERATION,
-    schemaRegistry: {
-      [String(INITIAL_SCHEMA_VERSION)]: { hash: INITIAL_SCHEMA_HASH, firstGeneration: INITIAL_SCHEMA_GENERATION },
-    },
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs: 1_000,
     gcClockStatus: "ok",
     fields: {},
@@ -351,8 +490,6 @@ test("export -> rehydrate round-trips a scope built through the normal relay pat
     kind: "handshake",
     scopeId: scope.scopeId,
     installationId: "inst-w1" as InstallationId,
-    schemaVersion: scope.schemaVersion,
-    schemaHash: scope.schemaHash,
     cursorEpoch: null,
     lastRelaySeq: null,
     acquireWriterFence: true,
@@ -393,7 +530,6 @@ test("export -> rehydrate round-trips a scope built through the normal relay pat
     txnId: "txn:w1:1" as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {
@@ -423,7 +559,6 @@ test("export -> rehydrate round-trips a scope built through the normal relay pat
     txnId: "txn:w1:2" as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {
@@ -451,7 +586,6 @@ test("export -> rehydrate round-trips a scope built through the normal relay pat
     txnId: "txn:w1:3" as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {
@@ -491,10 +625,10 @@ function weft(args: readonly string[]): Promise<CliRun> {
   return weftAt(CLI, args);
 }
 
-/** The same, entered through `entry`, which may be a link to the CLI. */
-function weftAt(entry: string, args: readonly string[]): Promise<CliRun> {
+/** Like `weft`, entered through `entry` (a link to CLI). `cwd` defaults to repository root. */
+function weftAt(entry: string, args: readonly string[], cwd: string = ROOT): Promise<CliRun> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [entry, ...args], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [entry, ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
@@ -517,12 +651,19 @@ function statements(sql: string): readonly string[] {
   return sql.split("\n").filter((line) => line.startsWith("INSERT"));
 }
 
-function collectionSchema(fields: Readonly<Record<string, unknown>>): unknown {
-  return { schemaVersion: 1, collections: { tasks: { kind: "collection", relationships: {}, fields } } };
-}
-
 async function workDirectory(t: TestContext): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "weftdb-cli-"));
+  t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+/**
+ * Scratch directory under repository root, letting `.ts` schemas inside resolve
+ * `weftdb/schema` as in real projects. `.gitignore`'s `.weftdb-cli-test-*` covers it.
+ */
+async function projectScratchDirectory(t: TestContext): Promise<string> {
+  const directory = join(ROOT, `.weftdb-cli-test-${randomUUID()}`);
+  await mkdir(directory, { recursive: true });
   t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
   return directory;
 }

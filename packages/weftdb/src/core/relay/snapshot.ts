@@ -8,8 +8,6 @@ export function relaySnapshot(state: RelayState, scope: ScopeState): SnapshotRes
   return {
     kind: "snapshot",
     epoch: scope.epoch,
-    schemaGeneration: scope.schemaGeneration,
-    schemaHash: scope.schemaHash,
     throughSeq: scope.relaySeq,
     tombstoneFloorSeq: scope.tombstoneFloorSeq,
     fields: Object.values(scope.fields),

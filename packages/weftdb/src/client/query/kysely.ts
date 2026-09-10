@@ -8,6 +8,8 @@ import {
   Kysely,
   OperationNodeTransformer,
   OperatorNode,
+  OrNode,
+  ParensNode,
   QueryNode,
   ReferenceNode,
   SqliteAdapter,
@@ -19,6 +21,7 @@ import {
 } from "kysely";
 import type { KyselyPlugin, OperationNode, PluginTransformQueryArgs, PluginTransformResultArgs } from "kysely";
 import type { SelectQueryBuilder } from "kysely";
+import type { RequiredColumn } from "../schema.ts";
 
 /**
  * Select builder that includes `_weft_row_uid`: physical identity (§2.6),
@@ -71,6 +74,53 @@ const livenessPlugin: KyselyPlugin = {
   transformResult: (args: PluginTransformResultArgs) => Promise.resolve(args.result),
 };
 
+/**
+ * §7.11 generates required column predicates per table. Without a default,
+ * `<table>._weft_present_<column> = 1 AND <table>.<column> IS NOT NULL`.
+ * With a default, `(<table>._weft_present_<column> = 0 OR <table>.<column> IS NOT NULL)`.
+ * Absence hides the row without a default; only stored null hides with a default.
+ * Table-qualified only for `table`. Joined tables' required columns are not covered
+ * (a `narrow` callback's join or hand-written `reactiveSqlQuery` SQL never reach this transformer).
+ */
+class RequiredFieldsTransformer extends OperationNodeTransformer {
+  constructor(
+    private readonly table: string,
+    private readonly required: readonly RequiredColumn[],
+  ) {
+    super();
+  }
+
+  protected override transformSelectQuery(node: Parameters<OperationNodeTransformer["transformSelectQuery"]>[0]) {
+    const transformed = super.transformSelectQuery(node);
+    if (!readTables(transformed).includes(this.table)) return transformed;
+    return this.required.reduce((query, column) => {
+      const notNull = BinaryOperationNode.create(
+        ReferenceNode.create(ColumnNode.create(column.column), TableNode.create(this.table)),
+        OperatorNode.create("is not"),
+        ValueNode.createImmediate(null),
+      );
+      const presentColumn = ReferenceNode.create(
+        ColumnNode.create(`_weft_present_${column.column}`),
+        TableNode.create(this.table),
+      );
+      if (column.hasDefault) {
+        const presentIsZero = BinaryOperationNode.create(
+          presentColumn,
+          OperatorNode.create("="),
+          ValueNode.createImmediate(0),
+        );
+        return QueryNode.cloneWithWhere(query, ParensNode.create(OrNode.create(presentIsZero, notNull)));
+      }
+      const presentIsOne = BinaryOperationNode.create(
+        presentColumn,
+        OperatorNode.create("="),
+        ValueNode.createImmediate(1),
+      );
+      return QueryNode.cloneWithWhere(QueryNode.cloneWithWhere(query, notNull), presentIsOne);
+    }, transformed);
+  }
+}
+
 /** `table.column` → declared read-time default for an absent value. */
 type FieldDefaults = ReadonlyMap<string, unknown>;
 
@@ -121,16 +171,25 @@ class DefaultsTransformer extends OperationNodeTransformer {
 }
 
 /**
- * `compileOnlyKysely` plus declared read-time defaults. A separate entry so
- * a caller without a schema cannot silently compile predicates that disagree
- * with decoded rows.
+ * `compileOnlyKysely` plus declared read-time defaults and, for `table`, the
+ * §7.11 row-hiding predicate. A separate entry from `compileOnlyKysely`
+ * requires a schema to compile matching predicates per §7.11.
  */
-export function compileOnlyKyselyWithDefaults<DB>(defaults: FieldDefaults): Kysely<DB> {
-  const plugin: KyselyPlugin = {
+export function compileOnlyKyselyWithDefaults<DB>(
+  defaults: FieldDefaults,
+  table: string,
+  required: readonly RequiredColumn[],
+): Kysely<DB> {
+  const defaultsPlugin: KyselyPlugin = {
     transformQuery: (args: PluginTransformQueryArgs) => new DefaultsTransformer(defaults).transformNode(args.node),
     transformResult: (args: PluginTransformResultArgs) => Promise.resolve(args.result),
   };
-  return compileOnlyKysely<DB>().withPlugin(plugin);
+  const requiredPlugin: KyselyPlugin = {
+    transformQuery: (args: PluginTransformQueryArgs) =>
+      new RequiredFieldsTransformer(table, required).transformNode(args.node),
+    transformResult: (args: PluginTransformResultArgs) => Promise.resolve(args.result),
+  };
+  return compileOnlyKysely<DB>().withPlugin(defaultsPlugin).withPlugin(requiredPlugin);
 }
 
 /**

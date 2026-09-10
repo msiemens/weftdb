@@ -19,7 +19,6 @@ import { describe, test } from "vitest";
 
 import {
   applyAckWatermark,
-  applySchemaVerdict,
   fieldKey,
   receiptKey,
   relayGc,
@@ -29,7 +28,6 @@ import {
   relaySnapshot,
   relayTxnStatus,
   rowKey,
-  schemaHandshake,
   type RelayState,
   type ScopeState,
 } from "../packages/weftdb/src/core/relay/index.ts";
@@ -57,12 +55,7 @@ import {
   attemptHashOf,
   canonical,
   DEFAULT_WORLD_CONFIG,
-  INITIAL_SCHEMA_GENERATION,
-  INITIAL_SCHEMA_HASH,
-  INITIAL_SCHEMA_VERSION,
   LWW_FIELDS,
-  UPGRADE_SCHEMA_HASH,
-  UPGRADE_SCHEMA_VERSION,
   encodeRowUid,
   relayConfigFrom,
   TABLE,
@@ -102,14 +95,6 @@ function freshScope(scopeId: ScopeId, nowMs: number): ScopeState {
     epoch: EPOCH,
     relaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: INITIAL_SCHEMA_VERSION,
-    schemaHash: INITIAL_SCHEMA_HASH,
-    schemaGeneration: INITIAL_SCHEMA_GENERATION,
-    schemaRegistry: {
-      [String(INITIAL_SCHEMA_VERSION)]: { hash: INITIAL_SCHEMA_HASH, firstGeneration: INITIAL_SCHEMA_GENERATION },
-    },
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs: nowMs,
     gcClockStatus: "ok",
     fields: {},
@@ -141,8 +126,6 @@ function register(h: Handle, writerId: WriterId): Handle & { readonly fence: Wri
     kind: "handshake",
     scopeId: h.scope.scopeId,
     installationId: `inst-${String(writerId)}` as InstallationId,
-    schemaVersion: h.scope.schemaVersion,
-    schemaHash: h.scope.schemaHash,
     cursorEpoch: null,
     lastRelaySeq: null,
     acquireWriterFence: true,
@@ -190,7 +173,6 @@ function createAndSet(h: Handle, writerId: WriterId, fence: WriterFence, deviceT
     txnId: `txn:${String(writerId)}:${deviceTxnSeq}` as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {
@@ -222,7 +204,6 @@ function deleteRow(h: Handle, writerId: WriterId, fence: WriterFence, deviceTxnS
     txnId: `txn:${String(writerId)}:${deviceTxnSeq}` as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       { kind: "delete", table: row.table, rowUid: row.rowUid, hlc: { wallMs: tick(), logicalCounter: 0, writerId } },
@@ -406,23 +387,10 @@ function assertScopeNeverLeaks(active: ScopeId): void {
   );
   assertOtherUntouched("a GC sweep");
 
-  // 6. Schema rollout.
-  const verdict = schemaHandshake(h.scope, UPGRADE_SCHEMA_VERSION, UPGRADE_SCHEMA_HASH);
-  assert.ok(verdict.ok);
-  const rolledScope = applySchemaVerdict(h.scope, verdict, UPGRADE_SCHEMA_VERSION, UPGRADE_SCHEMA_HASH);
-  h = {
-    state: { ...h.state, scopes: { ...h.state.scopes, [String(active)]: rolledScope } },
-    scope: rolledScope,
-  };
-  assert.strictEqual(h.scope.schemaVersion, UPGRADE_SCHEMA_VERSION);
-  assertOtherUntouched("a schema rollout");
-
-  // 7. Incremental pull and full snapshot must report only this scope's
-  // records, whatever the other scope holds.
+  // 6. Incremental pull and full snapshot report only this scope's records.
   const pulled = relayPull(h.state, h.scope, {
     kind: "pull",
     epoch: h.scope.epoch,
-    schemaGeneration: h.scope.schemaGeneration,
     fromSeq: Number(h.scope.tombstoneFloorSeq) as RelaySeq,
   });
   assert.strictEqual(pulled.disposition, null);

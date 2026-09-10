@@ -14,11 +14,13 @@ import {
   lintAdditiveEvolution,
 } from "weftdb/codegen";
 import { generate } from "weftdb/codegen/generate";
-import { defineSchema, S, schemaHash, type SchemaDefinition } from "weftdb/schema";
+import { buildSchemaDescriptor, defineSchema, S, type SchemaDefinition } from "weftdb/schema";
 import { asyncSqlExecutor, type SqlExecutor } from "weftdb/shared/sql/executor";
 import { openSqliteExecutor } from "weftdb/relay/storage/node-sqlite";
 import { splitSql } from "#root/packages/weftdb/src/shared/sql/ddl.ts";
-import { installClientSchema } from "#root/packages/weftdb/src/client/persistence/sqlite.ts";
+import { installFrameworkSchema, reconcileClientSchema } from "#root/packages/weftdb/src/client/persistence/sqlite.ts";
+import { initialDurableState } from "#root/packages/weftdb/src/client/bootstrap.ts";
+import type { ScopeId } from "#root/packages/weftdb/src/core/protocol/index.ts";
 
 /** The specifiers an application generates against, so the output is compiled as it ships. */
 const MODULES = {
@@ -42,14 +44,6 @@ test("a field the schema marks indexed gets an index of its own, and no other fi
     'CREATE INDEX IF NOT EXISTS "todos__weft_liveness_state" ON "todos" ("_weft_liveness_state")',
     'CREATE INDEX IF NOT EXISTS "todos_done" ON "todos" ("done")',
   ]);
-});
-
-test("an index is invisible to the schema hash, so adding one syncs no differently", () => {
-  const plain = defineSchema({ todos: S.collection({ title: S.string(), done: S.boolean() }) });
-  const indexed = defineSchema({ todos: S.collection({ title: S.string(), done: S.boolean({ index: true }) }) });
-
-  expect(schemaHash(indexed)).toBe(schemaHash(plain));
-  expect(lintAdditiveEvolution(plain, indexed), "adding an index was reported as a schema change").toEqual([]);
 });
 
 test("the columns SQLite ends up with are the columns the Database type declares", () => {
@@ -84,7 +78,7 @@ test("a domain column takes no value at all, because a field omitted from create
   expect(() => database.exec(`INSERT INTO "todos" ("_weft_row_uid") VALUES ('row-1')`)).not.toThrow();
 });
 
-test("an enum column refuses a value the schema does not list", () => {
+test("an enum column admits a value the schema does not list, because reads are open", () => {
   const schema = defineSchema({
     todos: S.collection({
       status: S.enum(["open", "doing", "done"]),
@@ -103,8 +97,8 @@ test("an enum column refuses a value the schema does not list", () => {
 
   expect(() => insert("doing", "low")).not.toThrow();
   expect(() => insert("doing", null)).not.toThrow();
-  expect(() => insert("shipped", null)).toThrow(/CHECK constraint failed/u);
-  expect(() => insert("open", "urgent")).toThrow(/CHECK constraint failed/u);
+  expect(() => insert("shipped", null)).not.toThrow();
+  expect(() => insert("open", "urgent")).not.toThrow();
 });
 
 test("two column names SQLite tells apart stay two columns", () => {
@@ -121,74 +115,130 @@ test("two column names SQLite tells apart stay two columns", () => {
 // Schema evolution
 // ===========================================================================
 
-test("evolution lint names every non-additive change and nothing else", () => {
-  const from = defineSchema(
-    {
-      tasks: S.collection({
-        title: S.string(),
-        status: S.string({ nullable: true }),
-        notes: S.string({ merge: "diff3" }),
-        dropped: S.string(),
-      }),
-      archive: S.collection({ title: S.string() }),
-    },
-    1,
-  );
-  const to = defineSchema(
-    {
-      tasks: S.collection({
-        title: S.number(),
-        status: S.string(),
-        notes: S.string(),
-        added: S.string(),
-      }),
-    },
-    2,
-  );
-
-  expect(lintAdditiveEvolution(from, to).map((issue) => `${issue.code} ${issue.path}`)).toEqual([
-    "required_field_without_default tasks.added",
-    "changed_field_type tasks.title",
-    "field_became_required tasks.status",
-    "changed_field_merge tasks.notes",
-    "removed_field tasks.dropped",
-    "removed_collection archive",
-  ]);
-});
-
-test("a field a later version adds is additive when it is nullable or has a default", () => {
-  const from = defineSchema({ tasks: S.collection({ title: S.string() }) }, 1);
-  const to = defineSchema(
-    {
-      tasks: S.collection({
-        title: S.string(),
-        assignee: S.string({ nullable: true }),
-        points: S.number({ default: 0 }),
-      }),
-    },
-    2,
-  );
-
-  expect(lintAdditiveEvolution(from, to)).toEqual([]);
-});
-
 test("installing a later schema adds its new column and leaves an existing one as it was", async () => {
-  const before = defineSchema({ tasks: S.collection({ count: S.number() }) }, 1);
-  const after = defineSchema({ tasks: S.collection({ count: S.string(), label: S.string({ nullable: true }) }) }, 2);
+  const before = defineSchema({ tasks: S.collection({ count: S.number() }) });
+  const after = defineSchema({ tasks: S.collection({ count: S.string(), label: S.string({ nullable: true }) }) });
 
   using executor = openSqliteExecutor(":memory:");
   const async = asyncSqlExecutor(executor);
-  await installClientSchema(async, before);
+  const durable = initialDurableState({ scopeId: "scope-1" as ScopeId });
+  await installFrameworkSchema(async);
+  await reconcileClientSchema(async, before, buildSchemaDescriptor(before, { scopeId: "scope-1" as ScopeId }), durable);
   expect(declaredType(executor, "tasks", "count"), "the first install is already wrong").toBe("INTEGER");
 
-  await installClientSchema(async, after);
+  await reconcileClientSchema(async, after, buildSchemaDescriptor(after, { scopeId: "scope-1" as ScopeId }), durable);
 
   expect(
     declaredType(executor, "tasks", "count"),
     "reconciliation migrated the column, so the schema-changes guide now understates what is safe",
   ).toBe("INTEGER");
   expect(declaredType(executor, "tasks", "label"), "an added column never reached the installed table").toBe("TEXT");
-  expect(lintAdditiveEvolution(before, after).map((issue) => issue.code)).toEqual(["changed_field_type"]);
+});
+
+interface EvolutionCase {
+  readonly name: string;
+  readonly baseline: SchemaDefinition;
+  readonly current: SchemaDefinition;
+  readonly expected: readonly string[];
+}
+
+const EVOLUTION_CASES: readonly EvolutionCase[] = [
+  {
+    name: "a `wire` rename is the same field by identity, not a removal and an addition",
+    baseline: defineSchema({ items: S.collection({ oldName: S.string() }) }),
+    current: defineSchema({ items: S.collection({ newName: S.string({ wire: "oldName" }) }) }),
+    expected: [],
+  },
+  {
+    name: "a merge change is reported as undetectable",
+    baseline: defineSchema({ items: S.collection({ note: S.string({ merge: "lww" }) }) }),
+    current: defineSchema({ items: S.collection({ note: S.string({ merge: "diff3" }) }) }),
+    expected: [
+      "items.note~string: merge changed from lww to diff3; undetectable to a device still authoring under the old mode",
+    ],
+  },
+  {
+    name: "enum widened to string keeps the same identity (codec token `string` for both), no values listed",
+    baseline: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
+    current: defineSchema({ items: S.collection({ status: S.string() }) }),
+    expected: ["items.status~string: enum widened to string"],
+  },
+  {
+    name: "string narrowed to enum keeps the same identity, older builds keep writing any string",
+    baseline: defineSchema({ items: S.collection({ status: S.string() }) }),
+    current: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
+    expected: ["items.status~string: string narrowed to enum; older builds keep writing any string"],
+  },
+  {
+    name: "enum values changed while staying an enum are split into removed and added",
+    baseline: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
+    current: defineSchema({ items: S.collection({ status: S.enum(["b", "c"]) }) }),
+    expected: ["items.status~string: enum values removed: a", "items.status~string: enum values added: c"],
+  },
+  {
+    name: "a collection kind change is reported as undetectable, like a merge change",
+    baseline: defineSchema({ items: S.collection({ title: S.string() }) }),
+    current: defineSchema({ items: S.log({ title: S.string() }) }),
+    expected: [
+      "items: kind changed from collection to log; undetectable to a device still authoring under the old mode",
+    ],
+  },
+  {
+    name: "a codec change is a new identity: the old one needs retired, the new one is a fresh field",
+    baseline: defineSchema({ items: S.collection({ count: S.string() }) }),
+    current: defineSchema({ items: S.collection({ count: S.number() }) }),
+    expected: [
+      "items.count~string: removed; add it to items's retired if the drop was deliberate",
+      "items.count~number: new field is non-nullable with no default; an existing row will be hidden until backfilled (§7.11)",
+    ],
+  },
+  {
+    name: "a removal retired by name is free",
+    baseline: defineSchema({ items: S.collection({ keep: S.string(), old: S.string() }) }),
+    current: defineSchema({ items: S.collection({ keep: S.string() }, {}, { retired: ["old~string"] }) }),
+    expected: [],
+  },
+  {
+    name: "a removal not retired is reported",
+    baseline: defineSchema({ items: S.collection({ keep: S.string(), old: S.string() }) }),
+    current: defineSchema({ items: S.collection({ keep: S.string() }) }),
+    expected: ["items.old~string: removed; add it to items's retired if the drop was deliberate"],
+  },
+  {
+    name: "non-nullable without a default is legal on a collection the baseline lacks",
+    baseline: defineSchema({}),
+    current: defineSchema({ items: S.collection({ required: S.string() }) }),
+    expected: [],
+  },
+  {
+    name: "nullable and default changes are reported",
+    baseline: defineSchema({ items: S.collection({ flag: S.boolean(), count: S.number({ default: 1 }) }) }),
+    current: defineSchema({
+      items: S.collection({ flag: S.boolean({ nullable: true }), count: S.number({ default: 2 }) }),
+    }),
+    expected: [
+      "items.flag~boolean: nullable changed from false to true",
+      "items.count~number: default changed from 1 to 2",
+    ],
+  },
+  {
+    name: "a table removal retired by name is free",
+    baseline: defineSchema({ gone: S.collection({ x: S.string() }) }),
+    current: defineSchema({}, { retired: ["gone"] }),
+    expected: [],
+  },
+  {
+    name: "a table removal not retired is reported",
+    baseline: defineSchema({ gone: S.collection({ x: S.string() }) }),
+    current: defineSchema({}),
+    expected: ["gone: table removed; add it to the schema's retired if the drop was deliberate"],
+  },
+];
+
+test("lintAdditiveEvolution: what each edit does (§7.3)", () => {
+  for (const { name, baseline, current, expected } of EVOLUTION_CASES) {
+    expect(lintAdditiveEvolution(baseline, current), name).toEqual(expected);
+  }
 });
 
 // ===========================================================================
@@ -207,6 +257,51 @@ test("names SQLite folds together are refused where the schema declares them", (
   ).toThrow(/collections "todos" and "toDos" are one table to SQLite/u);
   expect(() => defineSchema({ _Weft_rows: S.collection({ title: S.string() }) })).toThrow(
     /collection "_Weft_rows" uses the reserved _weft_ table-name prefix/u,
+  );
+});
+
+// ===========================================================================
+// §7.3 wire identity
+// ===========================================================================
+
+test("~ is refused in a local name, and in a wire override", () => {
+  expect(() => defineSchema({ "todo~s": S.collection({ title: S.string() }) })).toThrow(/reserves.*wire-identity/u);
+  expect(() => defineSchema({ todos: S.collection({ "ti~tle": S.string() }) })).toThrow(/reserves.*wire-identity/u);
+  expect(() => defineSchema({ todos: S.collection({ title: S.string({ wire: "old~title" }) }) })).toThrow(
+    /wire.*reserves.*wire-identity/u,
+  );
+});
+
+test("wire keeps identity across a rename", () => {
+  const before = defineSchema({ todos: S.collection({ title: S.string() }) });
+  const renamed = defineSchema({ todos: S.collection({ heading: S.string({ wire: "title" }) }) });
+  const beforeIdentity = buildSchemaDescriptor(before, { scopeId: "scope-1" as ScopeId }).tables[0]?.fields[0]?.field;
+  const renamedIdentity = buildSchemaDescriptor(renamed, { scopeId: "scope-1" as ScopeId }).tables[0]?.fields[0]?.field;
+  expect(renamedIdentity).toBe(beforeIdentity);
+});
+
+test("two fields that resolve to the same identity are refused, wire collisions included", () => {
+  expect(() =>
+    defineSchema({ todos: S.collection({ title: S.string({ wire: "heading" }), heading: S.string() }) }),
+  ).toThrow(/todos\.title and todos\.heading both resolve to the identity "heading~string"/u);
+  expect(() =>
+    defineSchema({
+      todos: S.collection({ a: S.string({ wire: "shared" }), b: S.string({ wire: "shared" }) }),
+    }),
+  ).toThrow(/todos\.a and todos\.b both resolve to the identity "shared~string"/u);
+});
+
+test("a retired identity a collection still declares is refused", () => {
+  expect(() =>
+    defineSchema({
+      todos: S.collection({ title: S.string() }, {}, { retired: ["title~string"] }),
+    }),
+  ).toThrow(/todos\.retired names "title~string", which todos\.title still declares/u);
+});
+
+test("a top-level retired name still declared as a collection is refused", () => {
+  expect(() => defineSchema({ todos: S.collection({ title: S.string() }) }, { retired: ["todos"] })).toThrow(
+    /retired names "todos", which this schema still declares as a collection/u,
   );
 });
 
@@ -311,18 +406,6 @@ test("two json types cannot share a name unless they share a module", () => {
   expect(generateDatabaseTypes(shared).split("\n").filter(isImportLine)).toEqual([
     'import type { Label } from "./types.ts";',
   ]);
-});
-
-test("the wire schema is what the hash is taken over, and it has not moved", () => {
-  const schema = defineSchema({
-    projects: S.collection({ id: S.string() }, { issues: S.hasMany("issues", "id", "project_id") }),
-    issues: S.collection(
-      { project_id: S.string(), status: S.enum(["open", "closed"]) },
-      { project: S.hasOne("projects", "project_id", "id") },
-    ),
-  });
-
-  expect(schemaHash(schema)).toBe("96cef6947fc2277f1ff9ca12603c2d575fd94a9411496754080635400efa4a0b");
 });
 
 // ===========================================================================
@@ -453,7 +536,7 @@ test("a relationship naming a collection the schema does not define stays unknow
   // Not reachable through `defineSchema`, which refuses the unresolved name.
   // The emitter still has to hold, because the CLI loads a schema module.
   const schema: SchemaDefinition = {
-    schemaVersion: 1,
+    retired: [],
     collections: {
       tasks: S.collection({ owner_id: S.string() }, { owner: S.hasOne("users", "owner_id", "id") }),
     },
@@ -500,7 +583,7 @@ const LABEL_MODULE = [
 /** A stand-in for the module `client.ts` imports the definition from. */
 const SCHEMA_MODULE = [
   'import type { SchemaDefinition } from "weftdb/schema";',
-  "export const schema: SchemaDefinition = { schemaVersion: 1, collections: {} };",
+  "export const schema: SchemaDefinition = { collections: {}, retired: [] };",
 ].join("\n");
 
 function generatedFileSet(): Record<string, string> {
@@ -550,6 +633,7 @@ test("an application reads and writes the generated types without a cast", () =>
     "  const created = await createTodoItems(db, {",
     '    id: "1", title: "t", notes: "", done: false, status: "open", label, freeform: { any: 1 },',
     "  });",
+    "  if (created.rowUid === null) return;",
     '  await setTodoItems(db, created.rowUid, "title", "renamed");',
     '  await updateTodoItems(db, created.rowUid, { done: true, status: "done" });',
     '  await createTodoEvents(db, { item_id: "1", kind: "created" });',
@@ -597,13 +681,62 @@ test("the generated types refuse what the schema does not allow", () => {
 test("an enum is worth its values everywhere they can be enforced", () => {
   const files = generate(APPLICATION, MODULES);
 
-  expect(files["database.ts"]).toMatch(/status: "open" \| "doing" \| "done";/u);
-  expect(files["client.ts"]).toMatch(/status: "open" \| "doing" \| "done";/u);
-  expect(files["hooks.ts"]).toMatch(/readonly status: "open" \| "doing" \| "done";/u);
-  expect(generateClientDdl(APPLICATION)).toMatch(/CHECK \("status" IN \('open', 'doing', 'done'\)\)/u);
-  // The decoder is given the values, so it names a stored string outside them,
-  // because the row type it hands back excludes such a value.
-  expect(files["hooks.ts"]).toMatch(/"status", "enum", false, \["open","doing","done"\]/u);
+  // §7.3 allows a row to hold a value outside the declared set. The Kysely
+  // `Database` type and the decoded read type in client.ts and hooks.ts are
+  // open. The `write` shape in client.ts is closed.
+  expect(files["database.ts"]).toMatch(/status: "open" \| "doing" \| "done" \| \(string & \{\}\);/u);
+  expect(files["client.ts"]).toMatch(/row: \{[\s\S]*status: "open" \| "doing" \| "done" \| \(string & \{\}\);/u);
+  expect(files["client.ts"]).toMatch(/write: \{[\s\S]*status: "open" \| "doing" \| "done";/u);
+  expect(files["hooks.ts"]).toMatch(/readonly status: "open" \| "doing" \| "done" \| \(string & \{\}\);/u);
+  expect(generateClientDdl(APPLICATION)).not.toMatch(/CHECK \("status" IN/u);
+  // Without `allowed` argument, an unlisted stored value passes through open.
+  expect(files["hooks.ts"]).toMatch(/"status", "enum", undefined\)/u);
+  // The write side stays closed at compile time with a named guard and value type.
+  expect(files["mutators.ts"]).toMatch(/export type TodoItemsStatusValue = "open" \| "doing" \| "done";/u);
+  expect(files["mutators.ts"]).toMatch(
+    /export function isKnownTodoItemsStatus\(value: string\): value is TodoItemsStatusValue/u,
+  );
+});
+
+test("the open enum read type keeps its literals distinct and admits an unlisted value (§7.3, TS 5.9.3)", () => {
+  const application = [
+    'import type { TodoItemsRow } from "./hooks.ts";',
+    'type StatusExtractOpen = Extract<TodoItemsRow["status"], "open">;',
+    'const known: StatusExtractOpen = "open";',
+    'const anything: TodoItemsRow["status"] = "an unlisted value";',
+    "export { known, anything };",
+  ].join("\n");
+
+  expect(typeDiagnostics("application.ts", application, generatedFileSet())).toEqual([]);
+});
+
+test("db.set's own signature closes the write side against AppSchema, not only the generated mutator (§7.3)", () => {
+  const files = generatedFileSet();
+  const application = (body: string): string =>
+    [
+      'import type { WeftDatabase } from "weftdb/client";',
+      'import type { AppSchema } from "./client.ts";',
+      'import type { RowUid } from "weftdb/client";',
+      "export async function run(db: WeftDatabase<AppSchema>, rowUid: RowUid): Promise<void> {",
+      `  ${body}`,
+      "}",
+    ].join("\n");
+
+  const refusal = ownDiagnostics(
+    "application.ts",
+    application('await db.set("todo_items", rowUid, "status", "shipped");'),
+    files,
+  );
+  expect(refusal, "set refused a value outside the enum the schema declares").not.toEqual([]);
+  expect(
+    refusal.some((line) => line.includes('"open"') && line.includes('"doing"') && line.includes('"done"')),
+    "the refusal names the status argument's own declared value set",
+  ).toBe(true);
+
+  expect(
+    ownDiagnostics("application.ts", application('await db.set("todo_items", rowUid, "status", "done");'), files),
+    "a declared value is still accepted",
+  ).toEqual([]);
 });
 
 test("a json field is worth the type the schema declares for it", () => {
@@ -618,7 +751,7 @@ test("a json field is worth the type the schema declares for it", () => {
   expect(files["client.ts"]).toMatch(/label: Label;/u);
   expect(files["hooks.ts"]).toMatch(/readonly label: Label;/u);
   // Stored as text; a cast would hand the application the unparsed string.
-  expect(files["hooks.ts"]).toMatch(/"label", "json", false, null, undefined\) as Label/u);
+  expect(files["hooks.ts"]).toMatch(/"label", "json", undefined\) as Label/u);
 });
 
 test("a declared json type is checked against what JSON can carry", () => {
@@ -634,14 +767,6 @@ test("a declared json type is checked against what JSON can carry", () => {
     declare(LABEL_MODULE.replace("readonly text: string;", "readonly when: Date;")),
     "a Date reduces to methods and has no wire form, and was accepted anyway",
   ).not.toEqual([]);
-});
-
-test("a declared json type does not reach the schema hash", () => {
-  const bare = defineSchema({ cards: S.collection({ label: S.json() }) });
-  const declared = defineSchema({ cards: S.collection({ label: S.json({ as: "Label", from: "./types.ts" }) }) });
-
-  expect(schemaHash(declared)).toBe(schemaHash(bare));
-  expect(lintAdditiveEvolution(bare, declared)).toEqual([]);
 });
 
 test("a table's generated members are named for it, and no member keeps its snake_case name", () => {
@@ -770,11 +895,15 @@ function typeDiagnostics(
   host.readFile = (requested) => files.get(requested) ?? ts.sys.readFile(requested);
   host.fileExists = (requested) => files.has(requested) || ts.sys.fileExists(requested);
 
-  // Generated relative specifiers resolve against the in-memory output set.
+  // Generated relative specifiers resolve against the in-memory output set,
+  // scoped to imports from one of these files. The real package has its own
+  // same-named relative imports (`client/api.ts`'s `./schema.ts`), which must
+  // keep resolving to the real package.
+  const virtualFileNames = new Set([...files.keys()].map((key) => `${host.getCurrentDirectory()}/${key}`));
   host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) =>
     literals.map((literal) => {
       const sibling = literal.text.replace(/^\.\//u, "");
-      if (files.has(sibling)) {
+      if (virtualFileNames.has(containingFile) && files.has(sibling)) {
         return { resolvedModule: { resolvedFileName: sibling, extension: ts.Extension.Ts } };
       }
       return ts.resolveModuleName(literal.text, containingFile, compilerOptions, host, undefined, redirected);

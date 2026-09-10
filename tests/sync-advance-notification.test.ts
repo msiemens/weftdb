@@ -47,8 +47,6 @@ import {
   DEFAULT_WORLD_CONFIG,
   encodeRowUid,
   INITIAL_NOW_MS,
-  INITIAL_SCHEMA_HASH,
-  INITIAL_SCHEMA_VERSION,
   LWW_FIELDS,
   relayConfigFrom,
   SCOPE_ID,
@@ -115,8 +113,6 @@ function handshakeEnvelope(requestId: RequestId): {
       kind: "handshake",
       scopeId: SCOPE_ID,
       installationId: "inst-a" as InstallationId,
-      schemaVersion: INITIAL_SCHEMA_VERSION,
-      schemaHash: INITIAL_SCHEMA_HASH,
       cursorEpoch: null,
       lastRelaySeq: null,
       acquireWriterFence: true,
@@ -155,7 +151,6 @@ async function fencedHandshake(runtime: RelayRuntime): Promise<{
   readonly sessionId: SessionId;
   readonly fence: WriterFence;
   readonly epoch: Epoch;
-  readonly schemaGeneration: number;
 }> {
   const { sink: s, sent } = sink();
   await runtime.handle(
@@ -169,11 +164,10 @@ async function fencedHandshake(runtime: RelayRuntime): Promise<{
     sessionId: response.sessionId,
     fence: response.writer.writerFence,
     epoch: response.epoch,
-    schemaGeneration: Number(response.schemaGeneration),
   };
 }
 
-function createOp(seq: number, epoch: Epoch, schemaGeneration: number): PushRequest {
+function createOp(seq: number, epoch: Epoch): PushRequest {
   const rowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
   return {
     kind: "push",
@@ -188,7 +182,6 @@ function createOp(seq: number, epoch: Epoch, schemaGeneration: number): PushRequ
       txnId: `txn:${seq}` as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: epoch,
-      authoredSchemaGeneration: schemaGeneration as PushRequest["attempt"]["authoredSchemaGeneration"],
       kind: "mutation",
       ops: [
         {
@@ -233,11 +226,11 @@ describe("§5.22 relay runtime notification", () => {
 
   test("a committed push advances exactly once", async () => {
     const { runtime, calls } = makeRuntime();
-    const { sessionId, fence, epoch, schemaGeneration } = await fencedHandshake(runtime);
+    const { sessionId, fence, epoch } = await fencedHandshake(runtime);
     calls.length = 0;
 
     const { sink: s, sent } = sink();
-    const req = signed(createOp(1, epoch, schemaGeneration), fence);
+    const req = signed(createOp(1, epoch), fence);
     await runtime.handle(
       { clientId: CLIENT, credential: undefined, envelope: pushEnvelope("req:2" as RequestId, sessionId, req) },
       s,
@@ -252,7 +245,7 @@ describe("§5.22 relay runtime notification", () => {
 
   test("a rejected push advances nothing", async () => {
     const { runtime, calls } = makeRuntime();
-    const { sessionId, fence, epoch, schemaGeneration } = await fencedHandshake(runtime);
+    const { sessionId, fence, epoch } = await fencedHandshake(runtime);
     calls.length = 0;
 
     // A `set` against a row nobody created: §4.6 refuses it `missing_row`,
@@ -270,7 +263,6 @@ describe("§5.22 relay runtime notification", () => {
         txnId: "txn:reject" as TxnId,
         attemptNo: 0 as AttemptNo,
         authoredEpoch: epoch,
-        authoredSchemaGeneration: schemaGeneration as PushRequest["attempt"]["authoredSchemaGeneration"],
         kind: "mutation",
         ops: [
           {
@@ -299,11 +291,11 @@ describe("§5.22 relay runtime notification", () => {
 
   test("a GC sweep that purges advances exactly once, attributed to no mover", async () => {
     const { runtime, calls, setNow } = makeRuntime();
-    const { sessionId, fence, epoch, schemaGeneration } = await fencedHandshake(runtime);
+    const { sessionId, fence, epoch } = await fencedHandshake(runtime);
     calls.length = 0;
 
     const rowUid = encodeRowUid(WRITER, 1 as CreatorRowSeq);
-    const createReq = signed(createOp(1, epoch, schemaGeneration), fence);
+    const createReq = signed(createOp(1, epoch), fence);
     {
       const { sink: s, sent } = sink();
       await runtime.handle(
@@ -330,7 +322,6 @@ describe("§5.22 relay runtime notification", () => {
         txnId: "txn:del" as TxnId,
         attemptNo: 0 as AttemptNo,
         authoredEpoch: epoch,
-        authoredSchemaGeneration: schemaGeneration as PushRequest["attempt"]["authoredSchemaGeneration"],
         kind: "mutation",
         ops: [
           {

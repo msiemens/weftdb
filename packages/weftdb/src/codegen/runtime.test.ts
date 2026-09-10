@@ -13,7 +13,9 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
 import { buildSchemaDescriptor } from "./runtime.ts";
-import { defineSchema, S } from "./dsl.ts";
+import { defineSchema, identityOf, S } from "./dsl.ts";
+import { hasConflictMarkers } from "../client/diff3.ts";
+import { canonical, decodeCanonical } from "../../../../tests/world/world.fixtures.ts";
 import { WEFT_PROTOCOL_VERSION } from "../core/protocol/index.ts";
 import type {
   AttemptNo,
@@ -24,10 +26,10 @@ import type {
   Epoch,
   ExactFieldBase,
   FieldName,
+  FieldRecord,
   Hlc,
   MutationOp,
   RowUid,
-  SchemaGeneration,
   ScopeId,
   SemanticAttemptBody,
   TableName,
@@ -121,7 +123,6 @@ const headerArb = fc.record({
   txnId: fc.constantFrom(...NAMES).map((n) => `txn${n}` as TxnId),
   attemptNo: fc.constantFrom(0, 1).map((n) => n as AttemptNo),
   authoredEpoch: fc.constantFrom(...NAMES).map((n) => `E${n}` as Epoch),
-  authoredSchemaGeneration: fc.constantFrom(1, 2).map((n) => n as SchemaGeneration),
 });
 
 const bodyArb: fc.Arbitrary<SemanticAttemptBody> = headerArb.chain((header) =>
@@ -162,13 +163,6 @@ function mutationsOf(body: SemanticAttemptBody): { readonly label: string; reado
     { label: "txnId", body: { ...body, txnId: `${String(body.txnId)}!` as TxnId } },
     { label: "attemptNo", body: { ...body, attemptNo: ((body.attemptNo as number) + 1) as AttemptNo } },
     { label: "authoredEpoch", body: { ...body, authoredEpoch: `${String(body.authoredEpoch)}!` as Epoch } },
-    {
-      label: "authoredSchemaGeneration",
-      body: {
-        ...body,
-        authoredSchemaGeneration: ((body.authoredSchemaGeneration as number) + 1) as SchemaGeneration,
-      },
-    },
   ];
 
   if (body.kind === "abort") {
@@ -233,7 +227,6 @@ describe("attemptHash equal content", () => {
       txnId: "txn1" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: "E1" as Epoch,
-      authoredSchemaGeneration: 1 as SchemaGeneration,
       kind: "mutation",
       ops: [],
     };
@@ -266,7 +259,6 @@ describe("attemptHash different content", () => {
       txnId: "txn1" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: "E1" as Epoch,
-      authoredSchemaGeneration: 1 as SchemaGeneration,
       kind: "mutation" as const,
     };
     const stamp: Hlc = { wallMs: 1, logicalCounter: 0, writerId: "w1" as WriterId };
@@ -288,7 +280,6 @@ describe("attemptHash different content", () => {
       txnId: "txn1" as TxnId,
       attemptNo: 0 as AttemptNo,
       authoredEpoch: "E1" as Epoch,
-      authoredSchemaGeneration: 1 as SchemaGeneration,
       kind: "mutation" as const,
     };
     const stamp: Hlc = { wallMs: 1, logicalCounter: 0, writerId: "w1" as WriterId };
@@ -309,7 +300,6 @@ describe("attemptHash encoding separators", () => {
     txnId: "txn1" as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: "E1" as Epoch,
-    authoredSchemaGeneration: 1 as SchemaGeneration,
     kind: "mutation" as const,
   };
   const stamp: Hlc = { wallMs: 1_000, logicalCounter: 0, writerId: "w1" as WriterId };
@@ -363,16 +353,16 @@ describe("attemptHash §2.10 three states", () => {
     txnId: "txn1" as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: "E1" as Epoch,
-    authoredSchemaGeneration: 1 as SchemaGeneration,
     kind: "mutation" as const,
   };
   const stamp: Hlc = { wallMs: 1_000, logicalCounter: 0, writerId: "w1" as WriterId };
-  const address = { table: "notes" as TableName, rowUid: "r" as RowUid, field: "tag" as FieldName };
+  const tagIdentity = identityOf("tag", definition.collections["notes"].fields["tag"]);
+  const address = { table: "notes" as TableName, rowUid: "r" as RowUid, field: tagIdentity as FieldName };
 
   /** `tag` is a nullable non-diff3 field, so its declared codec is the JSON one. */
   const codec = generated.tables
     .find((t) => String(t.table) === "notes")!
-    .fields.find((f) => String(f.field) === "tag")!.codec;
+    .fields.find((f) => String(f.field) === tagIdentity)!.codec;
 
   const setting = (value: unknown): SemanticAttemptBody => ({
     ...header,
@@ -402,7 +392,6 @@ describe("attemptHash stability", () => {
       txnId: "txn-golden" as TxnId,
       attemptNo: 2 as AttemptNo,
       authoredEpoch: "E-golden" as Epoch,
-      authoredSchemaGeneration: 3 as SchemaGeneration,
       kind: "mutation",
       ops: [
         {
@@ -416,6 +405,114 @@ describe("attemptHash stability", () => {
         },
       ],
     };
-    expect(hash(body)).toBe("sha256:2bb2249a4482f955cc34b0d2b8242b392cb7fff9bc8a0561f8c84a7649257391");
+    expect(hash(body)).toBe("sha256:fa3efa8b0240638aaaa7b670baf4587c9a73ef1a462be449155684aae509f92d");
+  });
+});
+
+describe("artifactHash §7.3 full definition", () => {
+  const baseline = defineSchema({
+    notes: S.collection({
+      title: S.string(),
+      tag: S.string({ nullable: true }),
+    }),
+  });
+
+  it("changes when a field's wire override changes", () => {
+    const wired = defineSchema({
+      notes: S.collection({
+        title: S.string({ wire: "heading" }),
+        tag: S.string({ nullable: true }),
+      }),
+    });
+    expect(buildSchemaDescriptor(wired, { scopeId: "scope-hash" as ScopeId }).artifactHash).not.toBe(
+      buildSchemaDescriptor(baseline, { scopeId: "scope-hash" as ScopeId }).artifactHash,
+    );
+  });
+
+  it("changes when a collection's retired list changes", () => {
+    const retired = defineSchema({
+      notes: S.collection(
+        { title: S.string(), tag: S.string({ nullable: true }) },
+        {},
+        { retired: ["subtitle~string"] },
+      ),
+    });
+    expect(buildSchemaDescriptor(retired, { scopeId: "scope-hash" as ScopeId }).artifactHash).not.toBe(
+      buildSchemaDescriptor(baseline, { scopeId: "scope-hash" as ScopeId }).artifactHash,
+    );
+  });
+
+  it("changes when the schema's own retired list (dropped collections) changes", () => {
+    const retired = defineSchema(
+      {
+        notes: S.collection({ title: S.string(), tag: S.string({ nullable: true }) }),
+      },
+      { retired: ["archive"] },
+    );
+    expect(buildSchemaDescriptor(retired, { scopeId: "scope-hash" as ScopeId }).artifactHash).not.toBe(
+      buildSchemaDescriptor(baseline, { scopeId: "scope-hash" as ScopeId }).artifactHash,
+    );
+  });
+});
+
+describe("diff3JsonMergeResolver §7.3 production wrapping", () => {
+  const present = (text: string): { kind: "present"; record: FieldRecord } => ({
+    kind: "present",
+    record: { value: canonical(text) } as FieldRecord,
+  });
+
+  it("merges an absent base and an absent current as the local text", () => {
+    const merged = generated.resolveMerge({
+      local: canonical("mine"),
+      base: null,
+      current: { kind: "absent" } as never,
+    });
+    expect(decodeCanonical(merged)).toBe("mine");
+  });
+
+  it("takes the local edit when the current value never moved", () => {
+    const merged = generated.resolveMerge({
+      local: canonical("edited"),
+      base: canonical("original"),
+      current: present("original"),
+    });
+    expect(decodeCanonical(merged)).toBe("edited");
+  });
+
+  it("returns conflict-marker text for a diverged current", () => {
+    const merged = generated.resolveMerge({
+      local: canonical("mine"),
+      base: canonical("original"),
+      current: present("theirs"),
+    });
+    expect(hasConflictMarkers(decodeCanonical(merged))).toBe(true);
+  });
+
+  it("merges a current that does not decode as a JSON string against empty text", () => {
+    const merged = generated.resolveMerge({
+      local: canonical("mine"),
+      base: canonical("original"),
+      current: { kind: "present", record: { value: bytes("not json") } as FieldRecord },
+    });
+    const expected = generated.resolveMerge({
+      local: canonical("mine"),
+      base: canonical("original"),
+      current: present(""),
+    });
+    expect(merged).toEqual(expected);
+  });
+
+  it("always returns bytes that decode as a JSON string", () => {
+    fc.assert(
+      fc.property(fc.string(), fc.string(), fc.string(), (local, base, current) => {
+        const merged = generated.resolveMerge({
+          local: canonical(local),
+          base: canonical(base),
+          current: present(current),
+        });
+        expect(() => decodeCanonical(merged)).not.toThrow();
+      }),
+      { numRuns: 200 },
+    );
   });
 });

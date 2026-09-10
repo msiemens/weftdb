@@ -19,7 +19,7 @@ There is no bare `weftdb` specifier. Every import names a subpath, so a build pu
 and nothing else:
 
 ```ts
-import { defineSchema, S, buildSchemaDescriptor, schemaHash } from "weftdb/schema";
+import { defineSchema, S, buildSchemaDescriptor } from "weftdb/schema";
 import { configureClient, http, websocket, sharedWorker, startWeftWorker } from "weftdb/client";
 import { nodeSqlite } from "weftdb/client/storage/node";
 import { compileOnlyKysely, reactiveSqlQuery } from "weftdb/client/query";
@@ -50,9 +50,8 @@ export const schema = defineSchema({
 ```
 
 `weft generate --schema src/schema.ts --out src/generated` turns that into `database.ts`,
-`client.ts`, `mutators.ts`, `hooks.ts`, `client.sql` and `weft.lock.json`. `client.ts` holds
-`AppSchema` and a `configureClient` already bound to this schema, so an application never names its
-own schema type.
+`client.ts`, `mutators.ts`, `hooks.ts` and `client.sql`. `client.ts` holds `AppSchema` and a
+`configureClient` already bound to this schema, so an application never names its own schema type.
 
 ## Client
 
@@ -184,5 +183,5 @@ const files = generate(schema, {
 const ddl = generateClientDdl(schema);
 ```
 
-`generate` returns the TypeScript files keyed by filename. `client.sql` and `weft.lock.json` are the
-command's own work, so a script replacing `weft generate` writes those two itself.
+`generate` returns the TypeScript files keyed by filename. `client.sql` is the command's own work, so
+a script replacing `weft generate` writes it itself.

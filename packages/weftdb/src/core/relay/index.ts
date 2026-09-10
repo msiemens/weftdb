@@ -7,7 +7,6 @@ export * from "./push.ts";
 export * from "./pull.ts";
 export * from "./snapshot.ts";
 export * from "./gc.ts";
-export * from "./schema.ts";
 export * from "./handshake.ts";
 export * from "./retirement.ts";
 export * from "./status.ts";

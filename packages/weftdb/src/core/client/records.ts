@@ -13,7 +13,6 @@ import type {
   MutationOp,
   Revision,
   RowAddress,
-  SchemaGeneration,
   SemanticAttemptBody,
   TxnId,
   WriterId,
@@ -195,7 +194,6 @@ export function freshMutationBody(params: {
   readonly deviceTxnSeq: DeviceTxnSeq;
   readonly txnId: TxnId;
   readonly authoredEpoch: Epoch;
-  readonly authoredSchemaGeneration: SchemaGeneration;
   readonly ops: readonly MutationOp[];
 }): SemanticAttemptBody {
   return {

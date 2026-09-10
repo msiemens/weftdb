@@ -15,7 +15,6 @@ import type {
   LogicalIntentId,
   RelaySeq,
   RowUid,
-  SchemaGeneration,
   TableName,
   TombstoneSeq,
   TxnId,
@@ -44,10 +43,6 @@ function baseDurable(): ClientDurableState {
     shadowEpoch: "e1" as Epoch,
     lastRelaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaGeneration: 1 as SchemaGeneration,
-    schemaRefusal: null,
-    schemaVersion: 1 as ClientDurableState["schemaVersion"],
-    schemaHash: "hash1" as ClientDurableState["schemaHash"],
     observedHlcFloor: null,
     lastEmittedHlc: null,
     blockedClock: false,
@@ -123,7 +118,6 @@ describe("repairClockSkew corrected base", () => {
             txnId: "txn:skewed" as TxnId,
             attemptNo: 1 as AttemptReceipt["attemptNo"],
             authoredEpoch: "e1" as Epoch,
-            authoredSchemaGeneration: 1 as SchemaGeneration,
             kind: "mutation",
             ops: [
               {
@@ -217,7 +211,6 @@ describe("retryRestamp cascade", () => {
             txnId: "txn:low" as TxnId,
             attemptNo: 1 as AttemptReceipt["attemptNo"],
             authoredEpoch: "e1" as Epoch,
-            authoredSchemaGeneration: 1 as SchemaGeneration,
             kind: "mutation",
             ops: [
               {

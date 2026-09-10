@@ -181,7 +181,6 @@ describe("restart over the same storage", () => {
     expect(after.identity.writerId).toBe(before.identity.writerId);
     expect(after.identity.writerEpoch).toBe(before.identity.writerEpoch);
     expect(after.identity.writerFence).not.toBeNull();
-    expect(after.identity.schemaGeneration).toBe(before.identity.schemaGeneration);
 
     const rows = readDomainRows(file.path, "scope-a", "items");
     expect(rows).toHaveLength(1);

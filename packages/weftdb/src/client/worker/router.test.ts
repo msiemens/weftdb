@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { SchemaHash } from "../../core/protocol/index.ts";
+import type { SchemaArtifactHash } from "../schema.ts";
 import { DatabaseRouter, type OpenedDatabase } from "./router.ts";
 import type { WorkerRequest, WorkerResponse } from "./transport.ts";
 import { FakeDatabaseHost } from "../../../../../tests/client-contracts/database-host.ts";
@@ -22,7 +22,7 @@ class FakeRowSource implements RowSource {
   }
 }
 
-const SCHEMA_HASH = "hash-1" as SchemaHash;
+const SCHEMA_HASH = "hash-1" as SchemaArtifactHash;
 
 async function waitFor(condition: () => boolean, timeoutMs = 1_000): Promise<void> {
   const start = Date.now();
@@ -50,7 +50,7 @@ function connectRawTab(router: DatabaseRouter): {
         type: "hydrate",
         namespace: "weft",
         scopeId: "scope-1",
-        schemaHash: SCHEMA_HASH,
+        artifactHash: SCHEMA_HASH,
       } satisfies WorkerRequest);
     },
   };
@@ -66,7 +66,7 @@ describe("DatabaseRouter open failure", () => {
         return {
           host: new FakeDatabaseHost(),
           rows: new FakeRowSource(),
-          schemaHash: SCHEMA_HASH,
+          artifactHash: SCHEMA_HASH,
           close: () => Promise.resolve(),
         };
       },
@@ -104,7 +104,7 @@ describe("DatabaseRouter.stop() racing an in-flight open", () => {
     resolveOpen({
       host: new FakeDatabaseHost(),
       rows: new FakeRowSource(),
-      schemaHash: SCHEMA_HASH,
+      artifactHash: SCHEMA_HASH,
       close: () => Promise.resolve(),
     });
     await stopPromise;

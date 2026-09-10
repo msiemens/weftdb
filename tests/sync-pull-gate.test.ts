@@ -67,7 +67,6 @@ function repairedBody(): SemanticAttemptBody {
     // §6.4: the repair authored a fresh attempt on the slot the relay evaluated.
     attemptNo: 1 as AttemptNo,
     authoredEpoch: durable.writerEpoch as NonNullable<typeof durable.writerEpoch>,
-    authoredSchemaGeneration: durable.schemaGeneration as NonNullable<typeof durable.schemaGeneration>,
     kind: "mutation",
     ops: [
       {

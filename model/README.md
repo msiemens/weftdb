@@ -1,9 +1,9 @@
-# Weft Sync Protocol - Quint model of SPEC.md §2-§6 and §7.1-§7.7
+# Weft Sync Protocol - Quint model of SPEC.md §2-§6
 
 A formal model of the Weft synchronization protocol: protocol identities and
 clocks (§2), relay linearization and transaction recovery (§3), mutation
 semantics (§4), synchronization carriers and client reconciliation (§5),
-clock recovery and tombstones (§6), and the schema lifecycle (§7.1-§7.7).
+clock recovery and tombstones (§6).
 
 The spec gaps found while building this, and the decision taken at each one,
 have been folded into `SPEC.md` itself.
@@ -82,6 +82,13 @@ Some antecedents are not reached by random search at all - those theorems
 rest entirely on their scripted witnesses. Measure rather than assume; the
 numbers move whenever a guard, parameter or encoding changes.
 
+`w_ante_8_41` (§8.41's antecedent: two quiescent, same-schema clients with a
+non-empty visible projection) is not reached by random search at all -
+measured at 0% under both `stepBenign` and `step`, across seeds 5/13/29. Two
+clients simultaneously quiescent is itself a narrow condition random search
+rarely lands on exactly; this theorem rests entirely on its scripted witness,
+`visibleProjectionConvergesForSameSchemaClientsTest`.
+
 ### Focused step relations
 
 Some theorems need a long, specific causal chain that random search almost
@@ -150,7 +157,7 @@ is §3.1's single write-linearization boundary.
 `stepLinearize` splits it, because fusing the two phases makes §8.1
 unverifiable rather than verified: with no interleaving point, a stale
 authorization is unrepresentable and the theorem holds by construction. The
-authorizing reads §8.1 enumerates - fence, status, epoch, schema generation,
+authorizing reads §8.1 enumerates - fence, status, epoch,
 writer sequence, slot identity, predecessor relation, retry budget, receipt
 window - are gathered into an `Auth` value that the commit takes as a
 parameter. `relayPreparePush` captures it before the lock; `relayCommitPush`
@@ -211,26 +218,6 @@ both sets exhaustively.
 
 Only these three count toward a slot's `open_retryable_count`, and they count
 together, so alternating between them cannot evade the ceiling below.
-
-## Schema identity: registry vs selection
-
-`schema_version` is an identity, not an ordering hint, so the relay keeps two
-separate things (§2.14, §7.5, §7.7):
-
-| | Contents |
-|---|---|
-| **registry** | append-only, immutable `version -> hash` bindings. Never rewritten, never GC'd while the scope exists. |
-| **selection** | the current version/hash/generation, plus a pin. |
-
-Presenting a hash that disagrees with a version's registered binding is
-always a hard mismatch, whatever is currently selected. A §7.7 rollback
-changes only the selection, must reference an already registered pair, and
-**pins** it - so no reconnecting client can silently undo it. Explicit
-operator unpin restores automatic advancement, after which the registry
-still applies.
-
-Blindness is preserved: these are opaque identities, retained the way writer
-watermarks are, and the relay still has no idea what either schema contains.
 
 ## Two separate retry limits
 
@@ -327,13 +314,5 @@ logical counter, so most scenarios author everything at wall 1000.
 | `epochReplacementRevertsOverlayTest` | G26: HA quarantine on a new-epoch snapshot reverts overlay before a replacement writer is granted |
 | `receiptWindowFullTest` | §3.11 terminal receipt window |
 | `receiptGcTest` | §3.11 receipt GC without permitting re-execution |
-| `schemaHandshakeTableTest` | §7.5 all five handshake cases |
-| `schemaAdoptedOnFreshScopeTest` | §7.5 a scope with no established schema |
-| `schemaGenerationFencesInFlightTest` | §7.6 an attempt authored at generation N cannot execute once N+1 is current |
-| `schemaOldGenerationReceiptStillRetrievableTest` | §7.6 a generation-N receipt stays retrievable after N+1 |
-| `schemaRollbackTest` | §7.7 version goes back, generation does not |
-| `schemaVersionBindingSurvivesRollbackTest` | §7.5 a released version binds one hash forever (§7.5) |
-| `schemaPinBlocksUpgradeTest` | §7.7 a rollback is sticky - no client can silently undo it |
-| `schemaUnpinRestoresAdvancementTest` | §7.7 explicit unpin, after which the registry still applies |
-| `schemaRollbackRejectsWrongHashTest` | §7.7 rollback must reference an already registered pair |
 | `relayIsBlindToMergeDeclarationTest` | §7.1/§7.2 the relay applies the primitive, not the declaration |
+| `visibleProjectionConvergesForSameSchemaClientsTest` | §8.41 two same-schema clients converge on one shared field's visible value |

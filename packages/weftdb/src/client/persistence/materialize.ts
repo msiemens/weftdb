@@ -32,8 +32,9 @@ import type {
 } from "../../core/protocol/index.ts";
 import type { DomainColumnWrite, MaterializationBatch, ShadowColumnWrite, VisibleLivenessWrite } from "./index.ts";
 import type { AsyncSqlTransaction, SqlRow, SqlValue } from "../../shared/sql/executor.ts";
-import type { GeneratedFieldDescriptor, GeneratedSchema, GeneratedTableDescriptor } from "../../codegen/runtime.ts";
+import type { GeneratedFieldDescriptor, GeneratedSchema } from "../../codegen/runtime.ts";
 import type { MaterializationHook } from "../runtime.ts";
+import { fieldIndex, requiredColumns, requiredColumnsSql } from "../schema.ts";
 import { encodeHlc } from "./codec.ts";
 import { quoteIdent } from "../../codegen/index.ts";
 import { compiledRowUidStatement, type CompiledQuery } from "../query/index.ts";
@@ -103,23 +104,30 @@ function ownedDeleteHlc(durable: ClientDurableState, row: RowAddress): Hlc | nul
   return null;
 }
 
-function columnFor(tablesByName: ReadonlyMap<string, GeneratedTableDescriptor>, table: string, field: string): string {
-  return tablesByName.get(table)?.fields.find((descriptor) => String(descriptor.field) === field)?.column ?? field;
-}
-
 /**
  * Column writes for one `MaterializationHook` call. Pure; SQL is
  * `applyMaterializationBatch`.
+ *
+ * `identityFilter`, when given, restricts domain-column writes to those
+ * identities. Used by reconcile's re-materialization pass over the durable
+ * state to scope columns recently added or cleared.
  */
 export function buildMaterializationBatch(
   schema: GeneratedSchema,
   previous: ClientDurableState,
   next: ClientDurableState,
+  identityFilter?: ReadonlySet<string>,
 ): ClientMaterializationBatch {
   const ownership = openLocalKeys(next);
-  const tablesByName = new Map<string, GeneratedTableDescriptor>(
-    schema.tables.map((table) => [String(table.table), table]),
-  );
+  const findField = fieldIndex(schema.tables);
+  const declaredTables = new Set(schema.tables.map((table) => String(table.table)));
+
+  // Per §7.3, an identity skipped by the field loop cannot leave its row's
+  // dirty flag unset, independent of which identities are filtered.
+  const dirtyRows = new Set<string>(ownership.rows);
+  for (const key of ownership.fields) {
+    dirtyRows.add(rowKeyOf(fieldAddressOf(key, previous, next)));
+  }
 
   // ---- Fields: domain-column writes, and the per-row shadow field deltas. ----
   const touchedFieldKeys = unionKeys(
@@ -137,14 +145,14 @@ export function buildMaterializationBatch(
       readonly fields: Record<string, { readonly value: Uint8Array; readonly hlc: Hlc } | null>;
     }
   >();
-  const dirtyRows = new Set<string>(ownership.rows);
 
   for (const key of touchedFieldKeys) {
     const address = fieldAddressOf(key, previous, next);
-    const owned = ownership.fields.has(key);
-    if (owned) dirtyRows.add(rowKeyOf(address));
+    if (identityFilter !== undefined && !identityFilter.has(String(address.field))) continue;
+    const column = findField(address.table, address.field)?.column;
+    if (column === undefined) continue;
 
-    const column = columnFor(tablesByName, String(address.table), String(address.field));
+    const owned = ownership.fields.has(key);
     const value = owned ? (next.overlay.fields[key]?.value ?? null) : (next.shadow.fields[key]?.value ?? null);
     domain.push({ address, column, value, source: owned ? "local" : "authoritative" });
 
@@ -173,6 +181,7 @@ export function buildMaterializationBatch(
 
   for (const key of touchedRowKeys) {
     const address = rowAddressOf(key, previous, next, shadowFieldsByRow);
+    if (!declaredTables.has(String(address.table))) continue;
     const shadowRow = next.shadow.rows[key];
     const owned = ownership.rows.has(key);
 
@@ -258,12 +267,7 @@ export async function applyMaterializationBatch(
   schema: GeneratedSchema,
   batch: ClientMaterializationBatch,
 ): Promise<void> {
-  const tablesByName = new Map<string, GeneratedTableDescriptor>(
-    schema.tables.map((table) => [String(table.table), table]),
-  );
-  const fieldDescriptorFor = (table: string, field: string): GeneratedFieldDescriptor | undefined =>
-    tablesByName.get(table)?.fields.find((descriptor) => String(descriptor.field) === field);
-
+  const findField = fieldIndex(schema.tables);
   const deleteRowKeys = new Set(batch.deleteRows.map(rowKeyOf));
 
   const upserts = new Map<string, RowUpsert>();
@@ -299,15 +303,17 @@ export async function applyMaterializationBatch(
       entry.columns.set(presenceColumn, 0);
       continue;
     }
-    const descriptor = fieldDescriptorFor(String(write.address.table), String(write.address.field));
-    if (descriptor === undefined) {
-      throw new Error(
-        `materialization batch references ${String(write.address.table)}.${String(write.address.field)}, ` +
-          "which the generated schema does not declare",
-      );
+    const descriptor = findField(write.address.table, write.address.field);
+    if (descriptor === undefined) continue;
+    // Per §7.3, non-conformant bytes may not match this identity's codec.
+    // Treat as absent, like a declared absence.
+    try {
+      entry.columns.set(write.column, encodeForStorage(descriptor.codec.decode(write.value), descriptor.storage));
+      entry.columns.set(presenceColumn, 1);
+    } catch {
+      entry.columns.set(write.column, null);
+      entry.columns.set(presenceColumn, 0);
     }
-    entry.columns.set(write.column, encodeForStorage(descriptor.codec.decode(write.value), descriptor.storage));
-    entry.columns.set(presenceColumn, 1);
   }
 
   for (const write of batch.liveness) {
@@ -382,9 +388,12 @@ interface PresenceDecodedField {
 }
 
 /**
- * §2.10: `_weft_present_<column>` decides presence; `valueOf` shapes the
- * domain column only then. `fallbackOf`'s read-time default applies only on
- * absence, so persisting it would misattribute it to local intent (§8.21).
+ * Per §2.10, presence is decided by `_weft_present_<column>`. `valueOf` shapes
+ * the domain column only when present. `fallbackOf`'s read-time default applies
+ * on absence. Persisting it misattributes it to local intent (§8.21).
+ *
+ * Per §7.3, keyed by local column name as the application-facing surface
+ * (`LocalRow.fields`, a client-transaction preview).
  */
 export function decodeFieldsWithPresence<F extends PresenceDecodedField>(
   raw: Readonly<Record<string, unknown>>,
@@ -394,12 +403,13 @@ export function decodeFieldsWithPresence<F extends PresenceDecodedField>(
 ): Map<FieldName, unknown> {
   const decoded = new Map<FieldName, unknown>();
   for (const field of fields) {
+    const local = field.column as FieldName;
     if (Number(raw[`_weft_present_${field.column}`]) === 1) {
-      decoded.set(field.field, valueOf(field, raw));
+      decoded.set(local, valueOf(field, raw));
       continue;
     }
     const fallback = fallbackOf(field);
-    if (fallback !== undefined) decoded.set(field.field, fallback);
+    if (fallback !== undefined) decoded.set(local, fallback);
   }
   return decoded;
 }
@@ -501,8 +511,9 @@ export async function fetchDomainPreviewRow(
 ): Promise<DomainPreviewRow | null> {
   const descriptor = schema.tables.find((t) => t.table === table);
   if (descriptor === undefined) return null;
+  const conditions = [`${quoteIdent("_weft_row_uid")} = ?`, ...requiredColumnsSql(requiredColumns(descriptor))];
   const raw = await tx.get({
-    sql: `SELECT * FROM ${quoteIdent(String(table))} WHERE ${quoteIdent("_weft_row_uid")} = ?`,
+    sql: `SELECT * FROM ${quoteIdent(String(table))} WHERE ${conditions.join(" AND ")}`,
     parameters: [String(rowUid)],
     decode: (row: SqlRow) => row,
   });

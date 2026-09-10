@@ -50,8 +50,6 @@ import {
   initialDurableState,
   initialRelayState,
   INITIAL_EPOCH,
-  INITIAL_SCHEMA_GENERATION,
-  INITIAL_SCHEMA_HASH,
   LWW_FIELDS,
   encodeRowUid,
   SCOPE_ID,
@@ -84,8 +82,6 @@ function relayAfterEpochReplacement(): RelayState {
       kind: "handshake",
       scopeId: SCOPE_ID,
       installationId: "inst-c1" as never,
-      schemaVersion: scopeIn(initialRelayState(NOW_MS)).schemaVersion,
-      schemaHash: INITIAL_SCHEMA_HASH,
       cursorEpoch: null,
       lastRelaySeq: null,
       acquireWriterFence: true,
@@ -115,7 +111,6 @@ function bodyAtInitialEpoch(): SemanticAttemptBody {
     txnId: "txn:1" as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: INITIAL_EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {
@@ -210,8 +205,6 @@ function answerSnapshot(client: ClientState, sessionId: string, epoch: Epoch): C
     body: {
       kind: "snapshot",
       epoch,
-      schemaGeneration: INITIAL_SCHEMA_GENERATION,
-      schemaHash: INITIAL_SCHEMA_HASH,
       throughSeq: 12 as RelaySeq,
       tombstoneFloorSeq: 0 as TombstoneSeq,
       fields: [],
@@ -276,7 +269,7 @@ describe("§5.16 a handshake at cursor zero", () => {
       assert.notStrictEqual(
         body === undefined ? null : body.authoredEpoch,
         INITIAL_EPOCH,
-        `record ${key} was stamped in the abandoned epoch, which §7.6 and §3.5 refuse for its whole life`,
+        `record ${key} was stamped in the abandoned epoch, which §3.5 refuses for its whole life`,
       );
     }
   });

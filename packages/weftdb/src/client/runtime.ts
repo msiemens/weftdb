@@ -272,6 +272,9 @@ export interface ClientRuntimeDependencies<DomainTx = unknown> {
 
   nowMs(): number;
 
+  /** Per §7.3, runs after `start()`'s `store.load()` and before `core.hydrate`, with the same state. */
+  beforeStart?(durable: ClientDurableState): Promise<void>;
+
   /**
    * §7.13 / §8.15. Durable commit and domain-column materialization share one
    * transaction. `materialize` and `transaction` are supplied together;
@@ -467,6 +470,7 @@ export class ClientRuntime<DomainTx = unknown> {
   async start(): Promise<void> {
     if (this.running) return;
     const durable = await this.deps.store.load();
+    await this.deps.beforeStart?.(durable);
     this.current = this.deps.core.hydrate(durable);
     this.generation += 1;
     this.running = true;

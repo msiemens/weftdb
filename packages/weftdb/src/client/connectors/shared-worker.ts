@@ -80,7 +80,7 @@ export function workerEndpoint(options: WorkerEndpointConnectorOptions): Connect
       endpoint: options.endpoint,
       namespace: identity.namespace,
       scopeId: identity.scopeId,
-      schemaHash: schema.schemaHash,
+      artifactHash: schema.artifactHash,
       ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
       ...(openOptions.onError === undefined ? {} : { onError: openOptions.onError }),
     });

@@ -32,6 +32,12 @@ import type {
 } from "../../packages/weftdb/src/core/client/index.ts";
 import type { RelayState, ScopeState, WriterState } from "../../packages/weftdb/src/core/relay/index.ts";
 import {
+  requiredColumns,
+  type FieldDescriptor,
+  type SchemaDescriptor,
+  type TableDescriptor,
+} from "../../packages/weftdb/src/client/schema.ts";
+import {
   compareHlc,
   fieldKey,
   findWriter,
@@ -41,7 +47,18 @@ import {
   type WorldInvariantFailure,
   type WorldState,
 } from "./world.ts";
-import { bytesEqual, latestBody, parseRowUid, SCOPE_ID, valueDigest, type WorldConfig } from "./world.fixtures.ts";
+import {
+  bytesEqual,
+  decodeCanonical,
+  latestBody,
+  NARROW_SCHEMA_DEFINITION,
+  parseRowUid,
+  schemaDescriptorFor,
+  SCOPE_ID,
+  TABLE,
+  valueDigest,
+  type WorldConfig,
+} from "./world.fixtures.ts";
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -566,71 +583,6 @@ const inv_open_slot_binding = inv("inv_open_slot_binding [§3.8, §8.35]", (w, n
       return fail(
         name,
         `writer ${key} binding txnId ${String(slot.txnId)} != stored receipt txnId ${String(bound.txnId)}`,
-      );
-    }
-  }
-  return ok();
-});
-
-// ===========================================================================
-// Schema lifecycle (§7.5-§7.7, §8.30)
-// ===========================================================================
-
-/**
- * §7.5. The current selection is always a registered binding. The registry
- * is keyed by decimal schema version: the one key convention
- * `core/relay/types.ts` states.
- */
-const inv_schema_selection_is_registered = inv("inv_schema_selection_is_registered [§7.5]", (w, name) => {
-  for (const [key, scope] of entries(w.relay.scopes)) {
-    const versionKey = String(scope.schemaVersion);
-    if (!has(scope.schemaRegistry, versionKey)) {
-      return fail(name, `scope ${key} selects v${versionKey}, which is not in the registry`);
-    }
-    const binding = scope.schemaRegistry[versionKey];
-    if (String(binding.hash) !== String(scope.schemaHash)) {
-      return fail(
-        name,
-        `scope ${key} selects v${versionKey}/${String(scope.schemaHash)} but the registry binds it to ${String(binding.hash)}`,
-      );
-    }
-  }
-  return ok();
-});
-
-/**
- * §7.5. A registered binding was accepted at some past generation, so its
- * `firstGeneration` cannot be in the scope's future. The append-only claim
- * is `hist_schema_registry_append_only`.
- */
-const inv_schema_registry_wellformed = inv("inv_schema_registry_wellformed [§7.5]", (w, name) => {
-  for (const [key, scope] of entries(w.relay.scopes)) {
-    for (const [versionKey, binding] of entries(scope.schemaRegistry)) {
-      if (Number(binding.firstGeneration) > Number(scope.schemaGeneration)) {
-        return fail(
-          name,
-          `scope ${key} registry v${versionKey} claims firstGeneration ${String(binding.firstGeneration)} above current generation ${String(scope.schemaGeneration)}`,
-        );
-      }
-    }
-  }
-  return ok();
-});
-
-/**
- * §7.7. While pinned, the selection does not move. A rollback any newer
- * client could silently undo would not be a rollback.
- */
-const inv_pinned_selection_stable = inv("inv_pinned_selection_stable [§7.7]", (w, name) => {
-  for (const [key, scope] of entries(w.relay.scopes)) {
-    if (!scope.schemaPinned) continue;
-    if (scope.pinnedVersion === null) {
-      return fail(name, `scope ${key} is pinned but pinnedVersion is null`);
-    }
-    if (Number(scope.pinnedVersion) !== Number(scope.schemaVersion)) {
-      return fail(
-        name,
-        `scope ${key} is pinned to v${String(scope.pinnedVersion)} but currently selects v${String(scope.schemaVersion)}`,
       );
     }
   }
@@ -1501,17 +1453,15 @@ const inv_overlay_matches_shadow_per_key = inv(
 );
 
 /**
- * Quiescence, in the state form the harness already affords. Within one epoch
- * and schema generation, a client that shares the relay's epoch, generation
- * and floor, has pulled to the relay's own sequence, needs no resync, and
- * holds no open carrier.
+ * Quiescence, in the state form the harness already affords. Within one
+ * epoch, a client that shares the relay's epoch and floor, has pulled to the
+ * relay's own sequence, needs no resync, and holds no open carrier.
  *
  * §5.1 keys carriers by phase, so no carrier of any kind may be outstanding.
  */
 function quiescent(client: ClientState, scope: ScopeState): boolean {
   const d = client.durable;
   if (String(d.shadowEpoch) !== String(scope.epoch)) return false;
-  if (Number(d.schemaGeneration) !== Number(scope.schemaGeneration)) return false;
   if (Number(d.lastRelaySeq) !== Number(scope.relaySeq)) return false;
   if (Number(d.tombstoneFloorSeq) !== Number(scope.tombstoneFloorSeq)) return false;
   if (d.resyncRequired) return false;
@@ -1634,17 +1584,161 @@ const inv_converged = inv("inv_converged [§1.3, §2.3, §5.14, §8.33]", (w, na
 });
 
 // ===========================================================================
-// Genesis: authoring before anything has been negotiated (§2.1, §7.5)
+// §7.2 and §7.11 per-client schema projection over one shared schema-blind shadow.
+// ===========================================================================
+
+const DEFAULT_CLIENT_SCHEMA: SchemaDescriptor = schemaDescriptorFor(NARROW_SCHEMA_DEFINITION);
+
+function schemaForClient(config: WorldConfig, clientKey: string): SchemaDescriptor {
+  return config.clientSchemas?.get(clientKey) ?? DEFAULT_CLIENT_SCHEMA;
+}
+
+function tableFor(descriptor: SchemaDescriptor): TableDescriptor | undefined {
+  return descriptor.tables.find((t) => String(t.table) === String(TABLE));
+}
+
+/**
+ * §7.3 Column lookup against a descriptor's table.
+ * The world's own field names are its identity space directly (see `LWW_FIELDS`
+ * in `world.fixtures.ts`), bypassing identity translation.
+ */
+function fieldByColumn(table: TableDescriptor, column: string): FieldDescriptor | undefined {
+  return table.fields.find((f) => f.column === column);
+}
+
+export interface VisibleRow {
+  readonly address: string;
+  /** Bare column name to its decoded value per §7.11. */
+  readonly fields: ReadonlyMap<string, string>;
+}
+
+/**
+ * §7.11 row-hiding predicate and declared-field projection, evaluated
+ * against `client`'s raw shadow under `descriptor`. `requiredColumns` is the
+ * only hiding rule. `fieldByColumn` is a plain column lookup against the same
+ * descriptor, skipping identity resolution.
+ */
+export function visibleRows(client: ClientState, descriptor: SchemaDescriptor): ReadonlyMap<string, VisibleRow> {
+  const out = new Map<string, VisibleRow>();
+  const table = tableFor(descriptor);
+  if (table === undefined) return out;
+
+  const required = requiredColumns(table);
+  const fieldsByRow = new Map<string, FieldRecord[]>();
+  for (const record of values(client.durable.shadow.fields)) {
+    const key = rowKey(record);
+    const list = fieldsByRow.get(key);
+    if (list === undefined) fieldsByRow.set(key, [record]);
+    else list.push(record);
+  }
+
+  for (const row of values(client.durable.shadow.rows)) {
+    if (row.liveness.state !== "live") continue;
+    const addr = rowAddr(row);
+    const rowFields = fieldsByRow.get(addr) ?? [];
+    const byColumn = new Map(rowFields.map((r) => [String(r.field), r] as const));
+
+    let hidden = false;
+    for (const column of required) {
+      const record = byColumn.get(column.column);
+      if (record === undefined) {
+        if (!column.hasDefault) {
+          hidden = true;
+          break;
+        }
+        continue;
+      }
+      if (decodeCanonical(record.value) === "NULL") {
+        hidden = true;
+        break;
+      }
+    }
+    if (hidden) continue;
+
+    const fields = new Map<string, string>();
+    for (const record of rowFields) {
+      const column = String(record.field);
+      if (fieldByColumn(table, column) === undefined) continue;
+      fields.set(column, decodeCanonical(record.value));
+    }
+    out.set(addr, { address: addr, fields });
+  }
+  return out;
+}
+
+/**
+ * §7.11 quiescent convergence, narrowed to what a client's own schema shows
+ * it. Two quiescent clients sharing a schema must show the same rows with the
+ * same values. Two quiescent clients on different schemas make no claim here,
+ * as `inv_converged` already asserts they agree on the raw shadow underneath.
+ */
+function makeVisibleConverged(config: WorldConfig): WorldInvariant {
+  return inv("inv_visible_converged [§7.11, cites inv_converged for raw shadow agreement]", (w, name) => {
+    const scope = theScope(w.relay);
+    if (scope === null) return ok();
+
+    const keys = Object.keys(w.clients).sort();
+    for (let i = 0; i < keys.length; i += 1) {
+      for (let j = i + 1; j < keys.length; j += 1) {
+        const keyA = keys[i];
+        const keyB = keys[j];
+        const clientA = w.clients[keyA];
+        const clientB = w.clients[keyB];
+        if (!quiescent(clientA, scope) || !quiescent(clientB, scope)) continue;
+
+        const descA = schemaForClient(config, keyA);
+        const descB = schemaForClient(config, keyB);
+        if (String(descA.artifactHash) !== String(descB.artifactHash)) continue;
+
+        const rowsA = visibleRows(clientA, descA);
+        const rowsB = visibleRows(clientB, descB);
+        for (const [addr, rowA] of rowsA) {
+          const rowB = rowsB.get(addr);
+          if (rowB === undefined) {
+            return fail(
+              name,
+              `quiescent clients ${keyA}/${keyB} share a schema: ${keyA} shows row ${addr}, ${keyB} does not`,
+            );
+          }
+          for (const [column, value] of rowA.fields) {
+            if (rowB.fields.get(column) !== value) {
+              return fail(name, `quiescent clients ${keyA}/${keyB} disagree on visible field ${column} at row ${addr}`);
+            }
+          }
+          for (const column of rowB.fields.keys()) {
+            if (!rowA.fields.has(column)) {
+              return fail(
+                name,
+                `quiescent clients ${keyA}/${keyB} disagree: ${keyB} shows extra field ${column} at row ${addr}`,
+              );
+            }
+          }
+        }
+        for (const addr of rowsB.keys()) {
+          if (!rowsA.has(addr)) {
+            return fail(
+              name,
+              `quiescent clients ${keyA}/${keyB} share a schema: ${keyB} shows row ${addr}, ${keyA} does not`,
+            );
+          }
+        }
+      }
+    }
+    return ok();
+  });
+}
+
+// ===========================================================================
+// Genesis authoring before anything has been negotiated (§2.1)
 // ===========================================================================
 
 /**
- * §2.1's genesis condition.
+ * §2.1 genesis condition.
  *
- * §2.4/§3.8 fix an attempt's identity: `authoredEpoch` included: at
- * authoring time, and `relayPush` refuses forever any attempt whose
- * `authoredEpoch != auth.epoch`. An attempt authored before this client had
- * an epoch confirmed would be permanently unpushable. §2.12 holds the
- * mutation until a fenced handshake supplies one.
+ * §2.4 and §3.8 fix an attempt's identity with `authoredEpoch` at authoring time.
+ * `relayPush` refuses forever any attempt whose `authoredEpoch != auth.epoch`.
+ * An attempt authored before this client had an epoch confirmed would be permanently
+ * unpushable. §2.12 holds the mutation until a fenced handshake supplies one.
  *
  * Never-confirmed is `null`. A client with no confirmed epoch holds no
  * authored incarnation at all, only held intent and inbox leftovers of
@@ -1681,39 +1775,8 @@ const inv_no_ungrounded_epoch_stamp = inv(
 );
 
 /**
- * §7.5's genesis condition for schema generation: the epoch invariant
- * above, on the other incarnation fact §2.4 puts on an attempt.
- *
- * `relayPush` refuses `schema_generation_changed` on any mismatch, and §3.8
- * fixes identity at authoring, so an attempt stamped with a generation no
- * relay ever issued is refused for the life of the record: and §2.3 then
- * bricks every later transaction from that writer. Stated over the stamp:
- * a stale client field re-handshakes; an ungrounded stamp cannot be repaired.
- *
- * Equivalently, a client with no negotiated generation holds no authored
- * transaction (`authoringPaused` / §2.12). §7.5 adopts generation on the
- * schema verdict and `writerEpoch` on the writer fence, so this is
- * independent of the epoch invariant.
- */
-const inv_no_ungrounded_schema_generation_stamp = inv(
-  "inv_no_ungrounded_schema_generation_stamp [§2.3, §7.5, §7.6, §8.39]",
-  (w, name) => {
-    for (const [key, client] of entries(w.clients)) {
-      if (client.durable.schemaGeneration !== null) continue;
-      const authored = Object.keys(client.durable.pendingTransactions);
-      if (authored.length === 0) continue;
-      return fail(
-        name,
-        `client ${key} has never been granted a schema generation (§7.5), yet holds ${authored.length} authored transaction(s) [${authored.join(", ")}]; each is stamped with a generation no relay ever issued, is refused schema_generation_changed forever, and blocks every later slot in this writer's sequence (§2.3)`,
-      );
-    }
-    return ok();
-  },
-);
-
-/**
- * §2.12 accepted-but-unauthored intent, the visibility obligation, and
- * §1.4's "a client that never reaches a relay still works".
+ * §2.12 accepted-but-unauthored intent and the visibility obligation per §1.4,
+ * where a client that never reaches a relay still works.
  *
  * The overlay-matches-shadow check is a permission. The overlay may
  * differ where unsettled intent owns the key. It cannot catch a key the
@@ -1722,12 +1785,9 @@ const inv_no_ungrounded_schema_generation_stamp = inv(
  * `heldIntents` and the overlay directly.
  *
  *   - Every held `create` has a reservation unless a §3.17 migration is
- *     under way, or was under way when this create was accepted and has not
- *     yet been authored under the replacement writer. §2.12 marks genesis
- *     (no epoch, no schema generation) as the one pause that is not
- *     re-enterable, so it cannot be the second pause that outlives a
- *     migration; a blocked clock (§6.3) or a schema refusal (§7.5) can
- *     recur and are read here for that reason.
+ *     under way, or was under way when this create was accepted and not yet
+ *     authored under the replacement writer. Genesis pause is not re-enterable per §2.12,
+ *     so a blocked clock (§6.3) may outlive migration.
  *   - The reserved row is in the overlay, live, with the opening fields the
  *     intent gave it.
  *   - §2.7 converse: a reservation the writer has moved on from must not be
@@ -1740,18 +1800,10 @@ const inv_no_ungrounded_schema_generation_stamp = inv(
 const inv_held_intent_is_visible = inv("inv_held_intent_is_visible [§1.4, §2.6, §2.12, §7.13]", (w, name) => {
   for (const [clientKey, client] of entries(w.clients)) {
     const d = client.durable;
-    // §2.12. `holdLocalMutation` reserves a create's row exactly when the
-    // writer is stable, which for a create is exactly `!migrationWarranted`
-    // at accept time; a blocked clock or a schema refusal never withholds
-    // the reservation on their own. So an unreserved create now proves a
-    // §3.17 migration was warranted when it was accepted, and it stays
-    // unreserved for as long as authoring has not run since, which a
-    // recurring pause (§6.3, §7.5) can still be doing after that migration
-    // itself resolved. Genesis (no epoch, no schema generation) cannot be
-    // that second pause: §2.12 makes it the one non-re-enterable condition,
-    // so it cannot follow a migration, which requires an already-confirmed
-    // epoch to have been warranted in the first place.
-    const paused = migrationWarranted(d) || d.blockedClock || d.schemaRefusal !== null;
+    // §2.12 reserves a create's row when writer is stable (!migrationWarranted).
+    // Unreserved create proves a §3.17 migration was warranted at accept time.
+    // Per §2.12 and §6.3, blocked clock may outlive migration; genesis cannot.
+    const paused = migrationWarranted(d) || d.blockedClock;
 
     const overlayRows = new Map<string, OverlayRowValue>();
     for (const entry of values(d.overlay.rows)) overlayRows.set(rowKey(entry), entry);
@@ -1773,7 +1825,7 @@ const inv_held_intent_is_visible = inv("inv_held_intent_is_visible [§1.4, §2.6
           if (paused) continue;
           return fail(
             name,
-            `${where} op ${i} creates a row in ${String(op.table)} but reserved no uid, and no §3.17 migration is under way (nor a blocked clock or schema refusal that could still be delaying one): §2.12 allocates row identity at hold time wherever the writer is stable`,
+            `${where} op ${i} creates a row in ${String(op.table)} but reserved no uid, and no §3.17 migration is under way (nor a blocked clock that could still be delaying one): §2.12 allocates row identity at hold time wherever the writer is stable`,
           );
         }
         const address: RowAddress = { table: op.table, rowUid: reserved.rowUid };
@@ -1969,9 +2021,6 @@ export function relayInvariants(config: WorldConfig): readonly WorldInvariant[] 
     inv_retryable_set_is_narrow,
     inv_conflicts_are_terminal,
     inv_open_slot_binding,
-    inv_schema_selection_is_registered,
-    inv_schema_registry_wellformed,
-    inv_pinned_selection_stable,
     world_relay_scope_partition_consistent,
     world_network_wellformed,
     world_timers_wellformed,
@@ -1996,8 +2045,8 @@ export function clientInvariants(config: WorldConfig): readonly WorldInvariant[]
     inv_shadow_complete,
     inv_overlay_matches_shadow_per_key,
     inv_converged,
+    makeVisibleConverged(config),
     inv_no_ungrounded_epoch_stamp,
-    inv_no_ungrounded_schema_generation_stamp,
     inv_held_intent_is_visible,
     makeHeldIntentBound(config),
   ];
@@ -2026,10 +2075,6 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     inv_retryable_set_is_narrow,
     inv_conflicts_are_terminal,
     inv_open_slot_binding,
-    // schema
-    inv_schema_selection_is_registered,
-    inv_schema_registry_wellformed,
-    inv_pinned_selection_stable,
     // clocks
     inv_equal_version_agrees,
     // client storage
@@ -2048,9 +2093,9 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     inv_shadow_complete,
     inv_overlay_matches_shadow_per_key,
     inv_converged,
-    // genesis (§2.1, §7.5)
+    makeVisibleConverged(config),
+    // genesis (§2.1)
     inv_no_ungrounded_epoch_stamp,
-    inv_no_ungrounded_schema_generation_stamp,
     inv_held_intent_is_visible,
     makeHeldIntentBound(config),
     // harness hygiene
@@ -2072,8 +2117,6 @@ export const INVARIANTS_FOR_TESTING = {
   inv_retryable_set_is_narrow,
   inv_conflicts_are_terminal,
   inv_open_slot_binding,
-  inv_schema_selection_is_registered,
-  inv_pinned_selection_stable,
   inv_equal_version_agrees,
   inv_epoch_stamp_recoverable,
   inv_local_identity_independent,
@@ -2090,7 +2133,6 @@ export const INVARIANTS_FOR_TESTING = {
   inv_overlay_matches_shadow_per_key,
   inv_converged,
   inv_no_ungrounded_epoch_stamp,
-  inv_no_ungrounded_schema_generation_stamp,
   inv_held_intent_is_visible,
 } as const;
 
@@ -2101,4 +2143,5 @@ export const FACTORIES_FOR_TESTING = {
   makeRetryableReceiptsPerSlot,
   makeAckWindow,
   makeHeldIntentBound,
+  makeVisibleConverged,
 } as const;

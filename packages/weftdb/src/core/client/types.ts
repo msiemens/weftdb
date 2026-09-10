@@ -30,10 +30,6 @@ import type {
   RowAddress,
   RowRecord,
   RowUid,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaRefusal,
-  SchemaVersion,
   ScopeId,
   SemanticAttemptBody,
   SessionId,
@@ -342,25 +338,19 @@ export interface HeldRowIdentity {
  * §2.12 "Accepted but unauthored intent": a transaction record with no
  * semantic attempt yet.
  *
- * Local mutation while authoring is paused (§6.2 clock-skew repair, §3.17
- * writer migration, §6.3 blocked clock, §2.1 genesis, §7.5 refused schema
- * identity). Domain change and intent commit together (§7.13); the attempt is
- * authored when authoring resumes. The write is accepted, never refused. Four
- * of the five conditions the application cannot observe at all; §2.12 keeps
- * the same rule over the §7.5 refusal, which the application can observe, and
- * bounds the queue instead.
+ * Holds when local mutation arrives while authoring is paused per §6.2
+ * (clock-skew repair), §3.17 (writer migration), §6.3 (blocked clock), or
+ * §2.1 (genesis). Domain change and intent commit together per §7.13; the
+ * attempt is authored when authoring resumes. The write is accepted; the
+ * application cannot observe these conditions per §2.12.
  *
- * Separate from `pendingTransactions` because `PendingTransaction` assumes
- * an authored incarnation: `writerId`, `deviceTxnSeq`, `txnId`, and
- * `attempts` are non-null there, and those are exactly what may not be
- * allocated yet. §3.17 is the sharp case, because a `device_txn_seq` from a
- * writer about to be retired would be another old-writer record after the
- * inbox set is defined.
+ * Separate from `pendingTransactions` because `PendingTransaction` requires
+ * `writerId`, `deviceTxnSeq`, `txnId`, and `attempts` to be non-null, which
+ * may not be allocated yet. Under §3.17 the replacement writer is unminted,
+ * which leaves `reservedRows` empty.
  *
- * Row identity is not one of those: §2.12 allocates `row_uid` at hold time
- * wherever the writer is stable (both components are local). Only §3.17,
- * where the replacement writer has not been minted, leaves `reservedRows`
- * empty.
+ * Row identity per §2.12 allocates `row_uid` at hold time where the writer
+ * is stable.
  */
 export interface HeldIntent {
   readonly localTxnRecordId: LocalTxnRecordId;
@@ -430,32 +420,6 @@ export interface ClientDurableState {
   readonly shadowEpoch: Epoch;
   readonly lastRelaySeq: RelaySeq;
   readonly tombstoneFloorSeq: TombstoneSeq;
-  /**
-   * Null until a handshake accepts this build's schema identity. §7.5
-   * establishes this on the schema verdict, a different outcome of the same
-   * handshake than the one `writerEpoch` is adopted on, because a handshake
-   * may fence a writer while refusing its schema. Neither stands in for the
-   * other.
-   *
-   * `null` until a handshake grants one. `0` is a structurally valid
-   * `SchemaGeneration` and would reach the wire, so a sentinel would be
-   * indistinguishable from a real generation.
-   */
-  readonly schemaGeneration: SchemaGeneration | null;
-  /**
-   * Why §7.5 last refused this build's schema identity, or null if it did not.
-   * Durable: the fact stays true while offline, and §2.12 requires a client
-   * held because generation is unnegotiated to record what it is held behind.
-   * Every handshake overwrites it.
-   *
-   * Also holds authoring (`authoringPaused`). A refused build keeps the
-   * generation an earlier handshake granted, because §7.7 forbids a generation
-   * moving backward, yet the refusal says the relay's selection has moved past
-   * it, so §7.6 refuses every attempt still naming it.
-   */
-  readonly schemaRefusal: SchemaRefusal | null;
-  readonly schemaVersion: SchemaVersion;
-  readonly schemaHash: SchemaHash;
 
   readonly observedHlcFloor: Hlc | null;
   readonly lastEmittedHlc: Hlc | null;
@@ -528,8 +492,6 @@ export type ActiveCarrier =
       // §5.13: session + request id + expected phase identify it
       readonly kind: "snapshot";
       readonly targetEpoch: Epoch;
-      /** Null when the request named no generation (§7.5 never accepted one). */
-      readonly targetSchemaGeneration: SchemaGeneration | null;
     })
   | (CarrierBase & {
       readonly kind: "retire_writer";
@@ -888,11 +850,9 @@ export interface ClientAuthoringConfig {
    */
   readonly clientRetryLimit: number;
   /**
-   * §2.12's bound on accepted-but-unauthored intent, in the accounting bytes
-   * `heldIntentBytes` measures. Both routes into the held state are
-   * open-ended (§6.3 has no bounded duration, §7.5 lasts until an
-   * application upgrade or a §7.7 unpin), so without this a device keeps
-   * taking writes it can never send until storage gives out.
+   * Bound per §2.12 on accepted-but-unauthored intent in the accounting bytes
+   * `heldIntentBytes` measures. Prevents unbounded queue growth without
+   * §6.3 bounded duration.
    */
   readonly heldIntentLimitBytes: number;
   /**

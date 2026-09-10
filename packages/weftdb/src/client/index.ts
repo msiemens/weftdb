@@ -33,7 +33,7 @@ export { startWeftWorker, type StartWeftWorkerOptions, type WeftWorker, type Wef
 export { websocket, http, type RelayTransport } from "./transport/relay.ts";
 
 // §4.10 can leave conflict markers in application-visible text.
-export { hasConflictMarkers, diff3MergeResolver } from "./diff3.ts";
+export { hasConflictMarkers } from "./diff3.ts";
 
 // `S.rank()`'s key algorithm: the demos' `weftdb-demo-shared/rank` ported to
 // the library.

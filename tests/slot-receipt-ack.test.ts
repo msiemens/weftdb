@@ -34,9 +34,6 @@ import {
   DEFAULT_WORLD_CONFIG,
   initialRelayState,
   INITIAL_EPOCH,
-  INITIAL_SCHEMA_GENERATION,
-  INITIAL_SCHEMA_HASH,
-  INITIAL_SCHEMA_VERSION,
   LWW_FIELDS,
   encodeRowUid,
   relayConfigFrom,
@@ -61,8 +58,6 @@ function handshakeRequest(
     kind: "handshake",
     scopeId: SCOPE_ID,
     installationId: "inst-ack" as InstallationId,
-    schemaVersion: INITIAL_SCHEMA_VERSION,
-    schemaHash: INITIAL_SCHEMA_HASH,
     cursorEpoch: null,
     lastRelaySeq: null,
     acquireWriterFence: acquire,
@@ -111,7 +106,6 @@ function mutationBody(seq: number): SemanticAttemptBody {
     txnId: `txn:${seq}` as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: INITIAL_EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: [
       {

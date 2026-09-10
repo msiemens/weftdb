@@ -47,7 +47,6 @@ import {
   EXACT_FIELDS,
   initialDurableState,
   INITIAL_EPOCH,
-  INITIAL_SCHEMA_GENERATION,
   LWW_FIELDS,
   encodeRowUid,
   SCOPE_ID,
@@ -72,7 +71,6 @@ function bodyFor(seq: number, exactBase: boolean): SemanticAttemptBody {
     txnId: `txn:${seq}` as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: INITIAL_EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
     kind: "mutation",
     ops: exactBase
       ? [

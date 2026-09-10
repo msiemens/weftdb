@@ -22,8 +22,6 @@ function baseStatus(): SyncStatus {
     quarantinedCount: 0,
     cursor: 0 as never,
     epoch: "epoch-1" as never,
-    schemaGeneration: 0 as never,
-    schemaRefusal: null,
     writerId: "writer-1" as never,
   };
 }
@@ -47,8 +45,6 @@ const fieldOverrides: Record<keyof SyncStatus, Partial<SyncStatus>> = {
   quarantinedCount: { quarantinedCount: 1 },
   cursor: { cursor: 1 as never },
   epoch: { epoch: "epoch-2" as never },
-  schemaGeneration: { schemaGeneration: 1 as never },
-  schemaRefusal: { schemaRefusal: "schema_upgrade_blocked" },
   writerId: { writerId: "writer-2" as never },
 };
 

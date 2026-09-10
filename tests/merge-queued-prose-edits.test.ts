@@ -47,6 +47,7 @@ import {
   SCOPE_ID,
   TABLE,
   canonical,
+  decodeCanonical as text,
   demoAuthoringConfig,
   initialDurableState,
   initialRelayState,
@@ -56,9 +57,6 @@ import {
   scopeOf,
   valueDigest,
 } from "./world/world.fixtures.ts";
-
-const DECODER = new TextDecoder();
-const text = (value: Uint8Array): string => DECODER.decode(value);
 
 const REMOTE = "w-remote" as WriterId;
 const FIELD = EXACT_FIELDS[0];

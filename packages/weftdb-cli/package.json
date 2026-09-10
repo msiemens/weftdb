@@ -4,6 +4,7 @@
   "license": "MPL-2.0",
   "type": "module",
   "dependencies": {
+    "@js-temporal/polyfill": "^0.5.1",
     "weftdb": "workspace:*"
   },
   "bin": {

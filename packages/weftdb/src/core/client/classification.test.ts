@@ -10,7 +10,6 @@ import type {
   DeviceTxnSeq,
   Epoch,
   RelaySeq,
-  SchemaGeneration,
   TxnId,
   WriterId,
 } from "../protocol/index.ts";
@@ -44,7 +43,6 @@ function txnAt(authoredEpoch: Epoch, slotState: SlotState): PendingTransaction {
     deviceTxnSeq: 5 as DeviceTxnSeq,
     txnId: TXN,
     authoredEpoch,
-    authoredSchemaGeneration: 1 as SchemaGeneration,
     ops: [],
   });
   return {
@@ -124,10 +122,6 @@ function baseDurable(txn: PendingTransaction): ClientDurableState {
     shadowEpoch: E2,
     lastRelaySeq: 0 as RelaySeq,
     tombstoneFloorSeq: 0 as ClientDurableState["tombstoneFloorSeq"],
-    schemaGeneration: 1 as SchemaGeneration,
-    schemaRefusal: null,
-    schemaVersion: 1 as ClientDurableState["schemaVersion"],
-    schemaHash: "hash1" as ClientDurableState["schemaHash"],
     observedHlcFloor: { wallMs: 100, logicalCounter: 0, writerId: "relay" as WriterId },
     lastEmittedHlc: null,
     blockedClock: false,

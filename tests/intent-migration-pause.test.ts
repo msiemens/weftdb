@@ -1,17 +1,10 @@
 /**
- * §2.12 / §3.17 / §7.5. A held `create` accepted while a §3.17 migration is
- * warranted can stay unreserved past that migration's own completion when a
- * second, independent §2.12 pause (here, a §7.5 schema refusal) is already
- * active. Row identity for such a create is allocated only at authoring
- * time (§2.12's writer-migration exception), and authoring waits on every
- * pause clearing together (`authoringPaused`), a broader condition than
- * §3.17 alone.
- *
- * `world.search.ts`'s `w_quarantine_retry_exhausted` target and
- * `pnpm --filter weftdb fuzz --campaign broad` both reach this combination:
- * a client mid-§3.17-recovery also holding a schema refusal from an earlier
- * handshake. `DRAWS` below is the 74-draw trace `fuzz --campaign broad`
- * (seed 1) shrinks that reproduction to.
+ * Per §2.12, §3.17 and §6.3, a held `create` accepted while migration is
+ * warranted (§3.17) can stay unreserved past migration completion when a
+ * second, independent pause (§2.12) is already active (§6.3 blocked clock
+ * backed by a real clock-skew receipt). Row identity allocated only at
+ * authoring time per §2.12's writer-migration exception. Authoring waits on
+ * every pause clearing together per `authoringPaused`.
  */
 
 import assert from "node:assert/strict";
@@ -29,17 +22,16 @@ import {
   type PendingTransaction,
 } from "../packages/weftdb/src/core/client/index.ts";
 import type {
+  AttemptReceipt,
   DeviceTxnSeq,
   LocalTxnRecordId,
   LogicalIntentId,
+  RelaySeq,
+  RowUid,
   TxnId,
   WriterId,
 } from "../packages/weftdb/src/core/protocol/index.ts";
 
-import { committedInitialWorld, committedInvariants, committedModel } from "./world/world.harness.ts";
-import { runDraws } from "./world/world.run.ts";
-import { formatRun } from "./world/world.run.ts";
-import type { Draw } from "./world/world.arbitraries.ts";
 import { demoAuthoringConfig, initialDurableState, LWW_FIELDS, TABLE, canonical } from "./world/world.fixtures.ts";
 
 const NOW_MS = 5_000;
@@ -67,7 +59,6 @@ function withDivergedWriter(durable: ClientDurableState): ClientDurableState {
     deviceTxnSeq: durable.nextDeviceTxnSeq,
     txnId: "txn:old:1" as TxnId,
     authoredEpoch: durable.writerEpoch!,
-    authoredSchemaGeneration: durable.schemaGeneration!,
     ops: [],
   });
   const diverged: PendingTransaction = {
@@ -92,7 +83,7 @@ function withDivergedWriter(durable: ClientDurableState): ClientDurableState {
   };
 }
 
-describe("§2.12/§3.17/§7.5 a held create outlives its migration under a second pause", () => {
+describe("§2.12/§3.17/§6.3 a held create outlives its migration under a second pause", () => {
   test("the create is held with no reservation while §3.17 is warranted", () => {
     const durable = withDivergedWriter(initialDurableState(CLIENT));
     assert.ok(migrationWarranted(durable), "the fixture must actually warrant §3.17 recovery");
@@ -115,7 +106,7 @@ describe("§2.12/§3.17/§7.5 a held create outlives its migration under a secon
     );
   });
 
-  test("it stays unreserved once §3.17 resolves, if a §7.5 refusal is also active", () => {
+  test("it stays unreserved once §3.17 resolves, if a §6.3 blocked clock is also active", () => {
     const durable = withDivergedWriter(initialDurableState(CLIENT));
     const held = clientCore.step(clientCore.hydrate(durable), {
       kind: "local_mutation",
@@ -123,26 +114,90 @@ describe("§2.12/§3.17/§7.5 a held create outlives its migration under a secon
       nowMs: NOW_MS,
     }).state.durable;
 
-    // §3.17 steps 6/8, by hand. The old writer retires, its recoverable set
-    // leaves `pendingTransactions`, and a replacement writer starts at
-    // sequence 1, while a §7.5 refusal from an earlier handshake is still
-    // on record, independently of the migration this client also ran.
+    // §3.17 steps 6 and 8 by hand. The replacement writer holds a clock-skew
+    // receipt whose repair is blocked, so `blockedClock` survives a wake.
+    const REPLACEMENT = "w-c1-next" as WriterId;
+    const relayNowMs = 100;
+    const receipt: AttemptReceipt = {
+      scopeId: held.scopeId,
+      writerId: REPLACEMENT,
+      deviceTxnSeq: 1 as DeviceTxnSeq,
+      txnId: "txn:skewed:1" as TxnId,
+      attemptNo: 0 as AttemptReceipt["attemptNo"],
+      attemptHash: "hash:skewed" as AttemptReceipt["attemptHash"],
+      outcomeEpoch: held.writerEpoch!,
+      terminal: false,
+      outcome: {
+        kind: "clock_skew",
+        relayNowMs,
+        maximumAcceptedWallMs: relayNowMs,
+        offendingOpIndexes: [0],
+      },
+      outcomeRelaySeq: 1 as RelaySeq,
+    };
+    const skewedBody = freshMutationBody({
+      writerId: REPLACEMENT,
+      deviceTxnSeq: 1 as DeviceTxnSeq,
+      txnId: "txn:skewed:1" as TxnId,
+      authoredEpoch: held.writerEpoch!,
+      ops: [
+        {
+          kind: "set",
+          mode: "lww",
+          table: TABLE,
+          rowUid: `${REPLACEMENT}#1` as RowUid,
+          field: LWW_FIELDS[0],
+          value: canonical("z"),
+          hlc: { wallMs: 40, logicalCounter: 0, writerId: REPLACEMENT },
+        },
+      ],
+    });
+    const skewed: PendingTransaction = {
+      localTxnRecordId: "ltr:skewed:1" as LocalTxnRecordId,
+      logicalIntentId: "intent:skewed:1" as LogicalIntentId,
+      writerId: REPLACEMENT,
+      deviceTxnSeq: 1 as DeviceTxnSeq,
+      txnId: "txn:skewed:1" as TxnId,
+      attempts: freshAttempts(skewedBody, demoAuthoringConfig),
+      slotState: {
+        kind: "retryable",
+        currentAttemptNo: 0 as AttemptReceipt["attemptNo"],
+        latestEvaluatedAttemptNo: 0 as AttemptReceipt["attemptNo"],
+        receipt,
+      },
+      opMetadata: [{ opIndex: 0, baseValue: null, baseSource: null }],
+      rebaseAttempts: 0,
+      skewAttempts: 0,
+      recoveryClassification: null,
+      explicitlyRecovered: false,
+      withdrawnTo: null,
+    };
+
     const migrated: ClientDurableState = {
       ...held,
-      writerId: "w-c1-next" as WriterId,
-      nextDeviceTxnSeq: 1 as DeviceTxnSeq,
-      pendingTransactions: {},
-      schemaRefusal: "schema_mismatch",
+      writerId: REPLACEMENT,
+      nextDeviceTxnSeq: 2 as DeviceTxnSeq,
+      pendingTransactions: { [String(skewed.localTxnRecordId)]: skewed },
+      observedHlcFloor: { wallMs: relayNowMs + 60_000 + 1, logicalCounter: 0, writerId: "relay" as WriterId },
+      blockedClock: true,
     };
     assert.ok(!migrationWarranted(migrated), "the replacement writer carries no diverged record of its own");
 
     const migratedState = clientCore.hydrate(migrated);
-    assert.ok(authoringPaused(migratedState), "§7.5's refusal keeps authoring paused after §3.17 itself has finished");
+    assert.ok(
+      authoringPaused(migratedState),
+      "§6.3's blocked clock keeps authoring paused after §3.17 itself has finished",
+    );
 
     const woken = clientCore.step(migratedState, { kind: "wake_sync", nowMs: NOW_MS });
     assert.strictEqual(
-      Object.keys(woken.state.durable.pendingTransactions).length,
-      0,
+      woken.state.durable.blockedClock,
+      true,
+      "the backing clock-skew receipt is still unrepaired, so the flag survives the wake's reconciliation",
+    );
+    assert.deepEqual(
+      Object.keys(woken.state.durable.pendingTransactions),
+      ["ltr:skewed:1"],
       "authoring may not run while any §2.12 pause remains, migration included",
     );
     assert.strictEqual(
@@ -151,30 +206,37 @@ describe("§2.12/§3.17/§7.5 a held create outlives its migration under a secon
       "the create is still held, and still unreserved: it was never authored",
     );
 
-    // The refusal clears (a later handshake grants this build a generation
-    // again); nothing else about the migration needs to happen twice.
-    const cleared = clientCore.hydrate({ ...woken.state.durable, schemaRefusal: null });
-    assert.ok(!authoringPaused(cleared), "no pause remains once the refusal is gone");
+    // The clock unblocks (relay time moves forward, §6.6); nothing else
+    // about the migration needs to happen twice.
+    const cleared = clientCore.hydrate({
+      ...woken.state.durable,
+      observedHlcFloor: { wallMs: relayNowMs + 1, logicalCounter: 0, writerId: "relay" as WriterId },
+    });
+    assert.ok(
+      authoringPaused(cleared),
+      "the stored flag has not yet been re-derived, so authoring is still paused before this wake",
+    );
 
     const drained = clientCore.step(cleared, { kind: "wake_sync", nowMs: NOW_MS });
+    assert.strictEqual(drained.state.durable.blockedClock, false, "the repair clears the flag on this wake");
     assert.deepEqual(
       Object.keys(drained.state.durable.heldIntents),
       [],
       "§2.12 drains the queue once every pause clears",
     );
-    assert.strictEqual(
-      Object.keys(drained.state.durable.pendingTransactions).length,
-      1,
-      "the held create is now authored",
+    assert.deepEqual(
+      Object.keys(drained.state.durable.pendingTransactions).sort(),
+      ["ltr:c1:hold:0", "ltr:skewed:1"],
+      "the held create is now authored, beside the repaired skewed slot",
     );
-    const authored = Object.values(drained.state.durable.pendingTransactions)[0];
-    const authoredBody = authored.attempts[0].semanticBody;
+    const authored = drained.state.durable.pendingTransactions["ltr:c1:hold:0"];
+    const authoredBody = authored.attempts[authored.attempts.length - 1].semanticBody;
     assert.strictEqual(authoredBody.kind, "mutation");
     assert.ok(authoredBody.kind === "mutation");
     const createdOp = authoredBody.ops[0];
     assert.strictEqual(createdOp.kind, "create");
     assert.ok(
-      String(createdOp.kind === "create" ? createdOp.rowUid : "").startsWith("w-c1-next"),
+      String(createdOp.kind === "create" ? createdOp.rowUid : "").startsWith(REPLACEMENT),
       "§2.7: row identity comes from the replacement writer's namespace, minted only now",
     );
     assert.ok(
@@ -183,100 +245,5 @@ describe("§2.12/§3.17/§7.5 a held create outlives its migration under a secon
       ),
       "the row becomes visible exactly when it is authored (§2.12)",
     );
-  });
-});
-
-/**
- * Pinned regression. `pnpm --filter weftdb fuzz 5 --campaign broad` (seed 1)
- * found a client mid-§3.17-recovery that also held a §7.5 refusal; its
- * `retire_writer` admission rotated the writer while the refusal was still
- * on record. `inv_held_intent_is_visible`'s reservation check excused only
- * an in-progress §3.17 migration, so it failed on the resulting held,
- * unreserved create even though nothing was lost. Shrunk from 134 to 74
- * draws; replay verified against `runDraws`.
- */
-const DRAWS: readonly Draw[] = (
-  [
-    [964, 8, 4, 6],
-    [322, 42, 49, 46],
-    [70, 34, 43, 62],
-    [895, 50, 23, 36],
-    [185, 55, 43, 47],
-    [167, 47, 16, 39],
-    [879, 33, 9, 44],
-    [677, 16, 32, 61],
-    [962, 2, 55, 19],
-    [49, 49, 9, 11],
-    [122, 40, 39, 61],
-    [786, 8, 0, 22],
-    [981, 30, 38, 35],
-    [9, 8, 44, 38],
-    [731, 23, 40, 34],
-    [616, 21, 8, 36],
-    [39, 41, 29, 8],
-    [705, 26, 58, 25],
-    [525, 38, 49, 16],
-    [227, 53, 16, 28],
-    [309, 35, 39, 60],
-    [868, 50, 52, 44],
-    [64, 27, 5, 28],
-    [885, 28, 37, 42],
-    [118, 29, 27, 37],
-    [234, 19, 55, 3],
-    [322, 39, 7, 56],
-    [856, 13, 49, 50],
-    [259, 16, 15, 1],
-    [464, 45, 10, 4],
-    [713, 15, 20, 48],
-    [69, 13, 6, 16],
-    [730, 26, 12, 52],
-    [993, 16, 37, 37],
-    [856, 29, 2, 24],
-    [149, 58, 3, 58],
-    [583, 23, 3, 22],
-    [336, 17, 23, 13],
-    [797, 32, 22, 16],
-    [31, 46, 55, 32],
-    [91, 30, 3, 1],
-    [387, 43, 47, 5],
-    [74, 43, 56, 29],
-    [856, 58, 59, 36],
-    [882, 14, 7, 21],
-    [569, 61, 2, 2],
-    [219, 16, 18, 55],
-    [493, 15, 21, 33],
-    [498, 58, 7, 50],
-    [363, 49, 26, 31],
-    [200, 58, 15, 42],
-    [341, 3, 34, 23],
-    [630, 36, 41, 61],
-    [889, 37, 16, 24],
-    [687, 55, 25, 22],
-    [931, 32, 61, 49],
-    [354, 4, 59, 51],
-    [961, 38, 54, 13],
-    [348, 8, 15, 16],
-    [220, 44, 2, 46],
-    [868, 2, 60, 51],
-    [871, 11, 14, 11],
-    [206, 39, 35, 19],
-    [597, 39, 54, 55],
-    [590, 16, 62, 57],
-    [585, 50, 13, 13],
-    [327, 27, 30, 26],
-    [466, 53, 20, 62],
-    [802, 37, 18, 34],
-    [371, 54, 19, 37],
-    [632, 26, 31, 35],
-    [8, 32, 38, 20],
-    [507, 49, 43, 55],
-    [501, 38, 4, 8],
-  ] as const
-).map(([pick, a, b, c]) => ({ pick, a, b, c }));
-
-describe("§8 pinned regression: inv_held_intent_is_visible under migration + refusal", () => {
-  test("the 74-draw fuzz witness raises no invariant or trace-theorem failure", () => {
-    const result = runDraws(committedModel, committedInvariants, committedInitialWorld(), DRAWS);
-    assert.strictEqual(result.firstFailureAt, -1, `expected no failure, got:\n${formatRun(result)}`);
   });
 });

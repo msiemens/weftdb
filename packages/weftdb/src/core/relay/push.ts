@@ -18,7 +18,6 @@ export function authOf(state: RelayState, scope: ScopeState, writerId: WriterId)
     known: writer !== null,
     writer,
     epoch: scope.epoch,
-    schemaGeneration: scope.schemaGeneration,
   };
 }
 
@@ -125,9 +124,6 @@ export function relayPushWith(
   }
   if (req.writerFence !== authorityWriter.fence) {
     return pushError(state, "stale_writer_fence"); // §2.2, §3.4
-  }
-  if (body.authoredSchemaGeneration !== auth.schemaGeneration) {
-    return pushError(state, "schema_generation_changed"); // §3.5, §7.6
   }
   if (body.deviceTxnSeq <= authorityWriter.processedTxnSeq) {
     return pushError(state, "slot_already_terminal"); // §3.9 TERMINAL is absorbing

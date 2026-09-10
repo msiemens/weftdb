@@ -26,7 +26,6 @@ import type {
   MutationOp,
   RequestId,
   RowUid,
-  SchemaVersion,
   TxnId,
 } from "../../packages/weftdb/src/core/protocol/index.ts";
 import type { ClientEvent } from "../../packages/weftdb/src/core/client/index.ts";
@@ -48,8 +47,6 @@ import {
   scopeOf,
   SCOPE_ID,
   TABLE,
-  UPGRADE_SCHEMA_HASH,
-  UPGRADE_SCHEMA_VERSION,
   valueDigest,
   type DemoMutation,
   type DemoOp,
@@ -298,7 +295,6 @@ function adversaryEnvelopeFrom(world: WorldState, clientId: ClientId, draw: Draw
     writerFence: writer.fence,
     receiptAckSeq: writer.acknowledgedReceiptSeq,
     authoredEpoch: scope.epoch,
-    authoredSchemaGeneration: scope.schemaGeneration,
   };
 
   const mode = openSlot !== null ? (draw.d ?? 0) % 6 : (draw.d ?? 0) % 3;
@@ -524,47 +520,6 @@ export function enabledCommands(world: WorldState, draw: Draw): readonly Choice<
         kind: "restore_relay",
         backupId: chosen,
         newEpochByScope: freshEpochs(world, draw.b),
-      }),
-    });
-  }
-
-  const scope = Object.prototype.hasOwnProperty.call(world.relay.scopes, String(SCOPE_ID))
-    ? world.relay.scopes[String(SCOPE_ID)]
-    : null;
-  if (scope !== null) {
-    const registered = Object.keys(scope.schemaRegistry).sort();
-    if (registered.length > 0) {
-      const versionKey = pickFrom(registered, draw.c);
-      out.push({
-        weight: 4,
-        build: () => ({
-          kind: "schema_rollback",
-          scopeId: SCOPE_ID,
-          schemaVersion: Number(versionKey) as SchemaVersion,
-          // §7.5: the registry is what a rollback target must agree with.
-          // The current selection can lag a rollback that is already
-          // registered.
-          schemaHash: scope.schemaRegistry[versionKey].hash,
-        }),
-      });
-    }
-  }
-
-  // §7.3: one device's application is upgraded to the other build. Weighted
-  // low: once it fires, the rest of the trace sits in §7.5 refusal states and
-  // crowds out ordinary sync coverage.
-  const upgradable = Object.keys(world.clients)
-    .sort()
-    .filter((key) => world.clients[key].durable.schemaVersion !== UPGRADE_SCHEMA_VERSION);
-  if (upgradable.length > 0) {
-    const clientKey = pickFrom(upgradable, draw.c);
-    out.push({
-      weight: 1,
-      build: () => ({
-        kind: "upgrade_client_schema",
-        clientId: clientKey as ClientId,
-        schemaVersion: UPGRADE_SCHEMA_VERSION,
-        schemaHash: UPGRADE_SCHEMA_HASH,
       }),
     });
   }

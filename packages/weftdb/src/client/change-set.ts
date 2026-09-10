@@ -7,6 +7,7 @@ import type { ClientState } from "../core/client/index.ts";
 import { KEY_SEP } from "../core/shared/index.ts";
 import type { FieldName, RowUid, TableName } from "../core/protocol/index.ts";
 import type { LocalChangeNotice } from "./runtime.ts";
+import { fieldIndex, type SchemaDescriptor } from "./schema.ts";
 
 const diffCache = new WeakMap<LocalChangeNotice, import("./api.ts").ChangeSet>();
 
@@ -17,10 +18,10 @@ const diffCache = new WeakMap<LocalChangeNotice, import("./api.ts").ChangeSet>()
  * §8.21: a pull under an owning overlay changes `_weft_relay_*` and not the
  * domain column. Ordinary queries must not invalidate; a conflict view must.
  */
-export function diffChanges(notice: LocalChangeNotice): import("./api.ts").ChangeSet {
+export function diffChanges(notice: LocalChangeNotice, schema: SchemaDescriptor): import("./api.ts").ChangeSet {
   const cached = diffCache.get(notice);
   if (cached !== undefined) return cached;
-  const computed = computeChangeSet(notice.previous, notice.next, notice.event, notice.revision);
+  const computed = computeChangeSet(notice.previous, notice.next, notice.event, notice.revision, schema);
   diffCache.set(notice, computed);
   return computed;
 }
@@ -30,6 +31,7 @@ function computeChangeSet(
   next: ClientState["durable"],
   event: { readonly kind: string },
   revision: ChangeSetRevision,
+  schema: SchemaDescriptor,
 ): import("./api.ts").ChangeSet {
   const cause = causeOf(event.kind);
 
@@ -38,6 +40,12 @@ function computeChangeSet(
   if (cause === "snapshot") {
     return { revision, cause, resetAll: true, rows: [], tables: [] };
   }
+
+  const findField = fieldIndex(schema.tables);
+  const localFieldOf = (table: TableName, identity: FieldName): FieldName | null => {
+    const declared = findField(table, identity);
+    return declared === undefined ? null : (declared.column as FieldName);
+  };
 
   const rows = new Map<string, import("./api.ts").ChangedRow>();
   const touch = (table: TableName, rowUid: RowUid): import("./api.ts").ChangedRow => {
@@ -74,8 +82,10 @@ function computeChangeSet(
     if (overlayBefore[key] === overlayAfter[key]) continue;
     const parsed = parseFieldKey(key);
     if (parsed === null) continue;
+    const local = localFieldOf(parsed.table, parsed.field);
+    if (local === null) continue;
     const row = touch(parsed.table, parsed.rowUid);
-    (row.visibleFields as FieldName[]).push(parsed.field);
+    (row.visibleFields as FieldName[]).push(local);
   }
 
   const shadowBefore = previous.shadow.fields;
@@ -84,9 +94,11 @@ function computeChangeSet(
     if (shadowBefore[key] === shadowAfter[key]) continue;
     const parsed = parseFieldKey(key);
     if (parsed === null) continue;
+    const local = localFieldOf(parsed.table, parsed.field);
+    if (local === null) continue;
     const row = touch(parsed.table, parsed.rowUid);
-    if (!row.visibleFields.includes(parsed.field)) {
-      (row.shadowOnlyFields as FieldName[]).push(parsed.field);
+    if (!row.visibleFields.includes(local)) {
+      (row.shadowOnlyFields as FieldName[]).push(local);
     }
   }
 

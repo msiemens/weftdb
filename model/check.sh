@@ -111,8 +111,8 @@ run_invariants() {
 # Vacuity
 # Report each antecedent under its targeted step relation.
 VACUITY='
-weftSmall|stepBenign|1|w_ante_8_2 w_ante_8_3 w_ante_8_8 w_ante_8_9 w_ante_8_12 w_ante_8_17 w_ante_8_22 w_ante_8_31 w_ante_8_33 w_ante_notify_1 w_ante_notify_coalesce
-weftSmall|step|1|w_ante_8_4 w_ante_8_6 w_ante_8_7 w_ante_8_19 w_ante_8_30 w_ante_8_34 w_ante_8_38 w_ante_8_39 w_ante_8_40
+weftSmall|stepBenign|1|w_ante_8_2 w_ante_8_3 w_ante_8_8 w_ante_8_9 w_ante_8_12 w_ante_8_17 w_ante_8_22 w_ante_8_31 w_ante_8_33 w_ante_8_41 w_ante_notify_1 w_ante_notify_coalesce
+weftSmall|step|1|w_ante_8_4 w_ante_8_6 w_ante_8_7 w_ante_8_19 w_ante_8_34 w_ante_8_38 w_ante_8_40
 weftSmall|stepStale|4|w_ante_8_1
 weftSmall|stepRecovery|1|w_ante_8_5 w_ante_8_16 w_ante_8_18 w_ante_multi_writer_records w_ante_local_record_gc
 weftSmall|stepConflict|1|w_ante_8_9b w_ante_8_13 w_ante_8_21 w_ante_8_25 w_ante_8_35 w_ante_8_36
@@ -160,7 +160,7 @@ run_vacuity() {
   printf '\n  Antecedents at 0%% pooled across every seed rest entirely on the\n'
   printf '  scripted runs in weft_tests.qnt. See README.md for why the\n'
   printf '  conflict-dependent ones need their own step relation.\n\n'
-  printf '  Three are expected to read 0%% pooled across every seed and are\n'
+  printf '  Four are expected to read 0%% pooled across every seed and are\n'
   printf '  covered by assertion instead:\n'
   printf '    w_ante_8_16   restoreBeforeFloorTest             needs a second\n'
   printf '                  row aged out to lift the floor past a restored\n'
@@ -172,7 +172,11 @@ run_vacuity() {
   printf '                  send, admit, and pull/apply round trip before the\n'
   printf '                  scaffolded purge, then the same round trip again\n'
   printf '                  after it, to carry the rejection into TxQuarantined\n'
-  printf '  All three runs assert the state their witness names, so none can\n'
+  printf '    w_ante_8_41   visibleProjectionConvergesForSameSchemaClientsTest\n'
+  printf '                  needs two clients simultaneously quiescent, which a\n'
+  printf '                  random walk of competing actions almost never lands\n'
+  printf '                  on exactly\n'
+  printf '  All four runs assert the state their witness names, so none can\n'
   printf '  silently stop covering its theorem. A witness at 0%% on some seeds\n'
   printf '  but not others is spread, not a finding; only 0%% pooled across\n'
   printf '  every seed calls for investigation.\n'

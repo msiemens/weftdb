@@ -58,7 +58,6 @@ import {
   encodeRowUid,
   initialDurableState,
   INITIAL_EPOCH,
-  INITIAL_SCHEMA_GENERATION,
   LWW_FIELDS,
   SCOPE_ID,
   TABLE,
@@ -104,7 +103,6 @@ function bodyFor(
     txnId: `txn:${String(writerId)}:${deviceTxnSeq}` as TxnId,
     attemptNo: 0 as AttemptNo,
     authoredEpoch: INITIAL_EPOCH,
-    authoredSchemaGeneration: INITIAL_SCHEMA_GENERATION,
   };
   if (op.kind === "create") {
     const rowUid = encodeRowUid(writerId, op.rowSeq as CreatorRowSeq);

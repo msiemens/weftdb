@@ -28,8 +28,6 @@ function fakeStatus(): SyncStatus {
     quarantinedCount: 0,
     cursor: 0 as never,
     epoch: "" as never,
-    schemaGeneration: 0 as never,
-    schemaRefusal: null,
     writerId: "" as never,
   };
 }

@@ -70,7 +70,6 @@ describe("refresh-quarantine: epoch on the wire (§3.13/§3.18)", () => {
     // is withheld. This is the window.
     const beforeWrite = await inspect(db);
     expect(beforeWrite.identity.writerEpoch).toBeNull();
-    expect(beforeWrite.identity.schemaGeneration).toBeNull();
     expect(beforeWrite.session.authoringPaused).toBe(true);
     expect(beforeWrite.session.carriers.some((c) => c.kind === "handshake" && c.requestId.length > 0)).toBe(true);
 
@@ -103,7 +102,6 @@ describe("refresh-quarantine: epoch on the wire (§3.13/§3.18)", () => {
     expect(drained.held).toEqual([]);
     expect(drained.identity.writerEpoch).not.toBeNull();
     expect(drained.identity.writerFence).not.toBeNull();
-    expect(drained.identity.schemaGeneration).not.toBeNull();
     expect(drained.session.authoringPaused).toBe(false);
     expect(db.quarantine.count()).toBe(0);
     const rows = readDomainRows(file.path, "scope-a", "items");

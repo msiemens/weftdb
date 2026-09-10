@@ -33,7 +33,6 @@ import type {
   PushRequest,
   RelaySeq,
   RequestId,
-  SchemaGeneration,
   ScopeId,
   SessionId,
   SemanticAttemptBody,
@@ -67,19 +66,6 @@ export function groundedEpoch(durable: ClientDurableState): Epoch {
     throw new Error("fixture read an epoch before its handshake was admitted");
   }
   return writerEpoch;
-}
-
-/**
- * The schema generation a fixture's client was told. Separate from
- * `groundedEpoch`: §7.5 grants the generation on the schema verdict and the
- * epoch on the writer fence, so a fixture can hold one and not the other.
- */
-export function groundedSchemaGeneration(durable: ClientDurableState): SchemaGeneration {
-  const { schemaGeneration } = durable;
-  if (schemaGeneration === null) {
-    throw new Error("fixture read a schema generation before one was negotiated");
-  }
-  return schemaGeneration;
 }
 
 // ---------------------------------------------------------------------------
@@ -131,8 +117,6 @@ function handshakeEnvelope(durable: ClientDurableState, requestId: string): Clie
       kind: "handshake",
       scopeId: SCOPE_ID,
       installationId: durable.installationId,
-      schemaVersion: durable.schemaVersion,
-      schemaHash: durable.schemaHash,
       cursorEpoch: null,
       lastRelaySeq: null,
       // §3.6: these fixtures register a writer and then push under its fence,
@@ -221,7 +205,6 @@ interface PushSpec {
   readonly txnId: string;
   readonly fence: WriterFence;
   readonly epoch: Epoch;
-  readonly schemaGeneration: SchemaGeneration;
   /** Pushes an HLC past the relay's skew allowance, producing `clock_skew`. */
   readonly futureClock?: boolean;
   readonly creatorRowSeq?: number;
@@ -240,7 +223,6 @@ function buildPush(fixture: MutationFixture, spec: PushSpec, config: WorldConfig
     txnId: spec.txnId as TxnId,
     attemptNo: spec.attemptNo as AttemptNo,
     authoredEpoch: spec.epoch,
-    authoredSchemaGeneration: spec.schemaGeneration,
     kind: "mutation",
     ops: [
       {
@@ -279,7 +261,6 @@ function basePushSpec(fixture: MutationFixture): PushSpec {
     txnId: "txn:mut",
     fence: fixture.writer.fence,
     epoch: fixture.scope.epoch,
-    schemaGeneration: fixture.scope.schemaGeneration,
   };
 }
 
@@ -412,23 +393,6 @@ export const MUTATION_CASES: readonly MutationCase[] = [
       const auth = authOf(fixture.world.relay, fixture.scope, fixture.durable.writerId);
       const relayB = patchScope(fixture.world.relay, {
         epoch: `${String(fixture.scope.epoch)}/mut` as Epoch,
-      });
-      return {
-        relayB,
-        auth,
-        scope: scopeOf(relayB),
-        request: buildPush(fixture, basePushSpec(fixture), config),
-        recheckReceipts: true,
-      };
-    },
-  },
-  {
-    name: "schema generation advanced between authorize and commit",
-    dimension: "schema generation (§7.6)",
-    plan: (_model, fixture, config) => {
-      const auth = authOf(fixture.world.relay, fixture.scope, fixture.durable.writerId);
-      const relayB = patchScope(fixture.world.relay, {
-        schemaGeneration: (Number(fixture.scope.schemaGeneration) + 1) as SchemaGeneration,
       });
       return {
         relayB,

@@ -25,8 +25,6 @@ import type {
   RowAddress,
   RowRecord,
   RowUid,
-  SchemaGeneration,
-  SchemaRefusal,
   TableName,
   TxnId,
   WriterId,
@@ -37,7 +35,7 @@ import type {
   QuarantinedIntent,
   RecoveryClassification,
 } from "../core/client/index.ts";
-import type { FieldOf, RowOf, TableOf, SchemaDescriptor, SchemaShape } from "./schema.ts";
+import type { FieldOf, RowOf, TableOf, SchemaDescriptor, SchemaShape, WriteRowOf } from "./schema.ts";
 import type { MaterializedRow, QueryContext, ReactiveSqlQuery } from "./query/index.ts";
 import type { WeftDebug } from "./debug.ts";
 
@@ -75,15 +73,7 @@ export interface IntentHandle {
 export type IntentStatus =
   | {
       /**
-       * §2.12. The write is durable and visible; no attempt for it exists yet.
-       * Authoring is paused by genesis (§2.1, §7.5), clock-skew suffix repair
-       * (§6.2), a blocked clock (§6.3), or writer migration (§3.17).
-       *
-       * `handle.txnId`, `writerId` and `deviceTxnSeq` are null until authoring
-       * resumes; `logicalIntentId` answers across the transition. Counted in
-       * `SyncStatus.pendingIntentCount`.
-       *
-       * Distinct from `pending`, which is authored and awaiting adjudication.
+       * §2.12 Write is durable and visible, pending authoring to resume.
        */
       readonly kind: "held";
       readonly handle: IntentHandle;
@@ -159,16 +149,7 @@ export type IntentStatus =
 // ===========================================================================
 
 /**
- * A mutation supplies a target and a canonical value. Protocol fields
- * (HLC, `device_txn_seq`, `row_uid`, expected register, exact base,
- * `attempt_no`) are authored by the core. A `create` may expand into a
- * create op plus one `set` per opening field. Several mutator calls inside
- * `transact` become one intent with `ops[]`.
- */
-
-/**
- * Why a mutation produced no durable intent. Thrown as `MutationError`,
- * never returned: a refusal is not a successful write.
+ * Why a mutation produced no durable intent. Thrown as `MutationError`.
  */
 export type MutationRefusal =
   | {
@@ -200,20 +181,7 @@ export type MutationRefusal =
     }
   | {
       /**
-       * §2.12. Authoring is paused and the held queue has reached the bound
-       * this build declared, so nothing more may accumulate unsent. Held work
-       * is never dropped to make room, and the write did not happen, so the
-       * domain change is rolled back with it.
-       *
-       * The remedy is whatever the pause is (`SyncStatus.schemaRefusal` or
-       * `blockedClock` names it), so an application that reaches this should
-       * stop taking input and say why. `SyncStatus.heldIntentBytes` against
-       * `heldIntentLimitBytes` is the warning that precedes it, and
-       * `heldIntentAtLimit` is the moment it arrives.
-       *
-       * The first intent into an empty queue is always accepted, however
-       * large, so a write is never refused for a pause the application could
-       * not have anticipated.
+       * §2.12 The held intent queue has reached the bound.
        */
       readonly kind: "held_intent_limit";
       readonly heldBytes: number;
@@ -309,12 +277,12 @@ export interface TransactOptions {
  * connection and see uncommitted ops of this transaction.
  */
 export interface ClientTransaction<S extends SchemaShape> {
-  create<T extends TableOf<S>>(table: T, openingFields: Partial<RowOf<S, T>>): Promise<RowUid>;
+  create<T extends TableOf<S>>(table: T, openingFields: Partial<WriteRowOf<S, T>>): Promise<RowUid>;
   set<T extends TableOf<S>, F extends FieldOf<S, T>>(
     table: T,
     rowUid: RowUid,
     field: F,
-    value: RowOf<S, T>[F],
+    value: WriteRowOf<S, T>[F],
   ): Promise<void>;
   delete<T extends TableOf<S>>(table: T, rowUid: RowUid): Promise<void>;
   /**
@@ -325,7 +293,7 @@ export interface ClientTransaction<S extends SchemaShape> {
    */
   delete<T extends TableOf<S>>(table: T, options: { readonly where: ReactiveSqlQuery }): Promise<number>;
   restore<T extends TableOf<S>>(table: T, rowUid: RowUid): Promise<void>;
-  update<T extends TableOf<S>>(table: T, rowUid: RowUid, fields: Partial<RowOf<S, T>>): Promise<void>;
+  update<T extends TableOf<S>>(table: T, rowUid: RowUid, fields: Partial<WriteRowOf<S, T>>): Promise<void>;
   /** Intentional abort. `transact` catches this and returns `{ kind: "rolled_back" }`. */
   rollback(): never;
   /**
@@ -356,7 +324,7 @@ interface TableMutations<S extends SchemaShape> {
    * §4.3. Opening fields are `Partial`: an omitted field is §2.10
    * ABSENT, which §4.6 treats as first-present.
    */
-  create<T extends TableOf<S>>(table: T, openingFields: Partial<RowOf<S, T>>): Promise<CreateCommit>;
+  create<T extends TableOf<S>>(table: T, openingFields: Partial<WriteRowOf<S, T>>): Promise<CreateCommit>;
 
   /**
    * §4.5 / §4.6 / §4.7. The emitted primitive follows the declared merge
@@ -367,7 +335,7 @@ interface TableMutations<S extends SchemaShape> {
     table: T,
     rowUid: RowUid,
     field: F,
-    value: RowOf<S, T>[F],
+    value: WriteRowOf<S, T>[F],
   ): Promise<MutationCommit>;
 
   /**
@@ -383,7 +351,7 @@ interface TableMutations<S extends SchemaShape> {
    * Several field writes as one slot. Validates every key before appending
    * any op. Inside an open `transact`, joins it; otherwise opens one.
    */
-  update<T extends TableOf<S>>(table: T, rowUid: RowUid, fields: Partial<RowOf<S, T>>): Promise<MutationCommit>;
+  update<T extends TableOf<S>>(table: T, rowUid: RowUid, fields: Partial<WriteRowOf<S, T>>): Promise<MutationCommit>;
 }
 
 // ===========================================================================
@@ -513,11 +481,7 @@ export interface SyncStatus {
   /** §2.12. Unsettled local intent (e.g. an unsaved-changes badge). */
   readonly pendingIntentCount: number;
   /**
-   * §2.12 accepted-but-unauthored intent, the part of `pendingIntentCount`
-   * that will not drain when the network returns. The remainder is authored
-   * and waiting on the relay; these two need telling apart, because the
-   * remedy for held work is whatever `schemaRefusal` or `blockedClock` says
-   * and no amount of connectivity moves it.
+   * §2.12 Accepted-but-unauthored intent count.
    */
   readonly heldIntentCount: number;
   /**
@@ -579,18 +543,6 @@ export interface SyncStatus {
    * first fenced handshake confirms one. Writes are held as §2.12 intent.
    */
   readonly epoch: Epoch | null;
-  /** Null until §7.5 accepts this build's schema identity. */
-  readonly schemaGeneration: SchemaGeneration | null;
-  /**
-   * Why §7.5 refused this build's schema identity, or null.
-   *
-   * §2.12 holds local writes while this is set: accepted and visible, never
-   * refused. Unlike other hold conditions this has a remedy the application
-   * can act on (`schema_upgrade_blocked` is unpinning a §7.7 rollback; the
-   * other two are an application upgrade). Silently queueing writes is the
-   * failure this field exists to prevent.
-   */
-  readonly schemaRefusal: SchemaRefusal | null;
   readonly writerId: WriterId;
 }
 

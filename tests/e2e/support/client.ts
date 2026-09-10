@@ -24,7 +24,7 @@ import type { RelayTransport } from "../../../packages/weftdb/src/client/transpo
 import type { TimerScheduler } from "../../../packages/weftdb/src/client/runtime.ts";
 import { openSqliteExecutor } from "../../../packages/weftdb/src/relay/storage/node-sqlite.ts";
 import { asyncSqlExecutor } from "../../../packages/weftdb/src/shared/sql/executor.ts";
-import { installClientSchema, SqliteClientStore } from "../../../packages/weftdb/src/client/persistence/sqlite.ts";
+import { installFrameworkSchema, SqliteClientStore } from "../../../packages/weftdb/src/client/persistence/sqlite.ts";
 import { initialDurableState } from "../../../packages/weftdb/src/client/bootstrap.ts";
 import type { Epoch, ScopeId } from "../../../packages/weftdb/src/core/protocol/index.ts";
 import { testSchema } from "./schema.ts";
@@ -114,10 +114,9 @@ export async function seedNegotiatedIdentity(file: string, scopeId: string): Pro
   const raw = openSqliteExecutor(nodeSqliteFile(file, scopeId));
   try {
     const executor = asyncSqlExecutor(raw);
-    await installClientSchema(executor, testSchema);
-    const schema = buildSchemaDescriptor(testSchema, { scopeId: scopeId as ScopeId });
+    await installFrameworkSchema(executor);
     const store = new SqliteClientStore(executor);
-    const base = initialDurableState(schema, { scopeId: scopeId as ScopeId });
+    const base = initialDurableState({ scopeId: scopeId as ScopeId });
     const epoch = negotiatedEpochFor(scopeId);
     await store.bootstrap({
       ...base,

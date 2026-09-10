@@ -11,7 +11,8 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../../core/client/index.ts";
-import type { InstallationId, RowUid, SchemaHash, TableName } from "../../core/protocol/index.ts";
+import type { InstallationId, RowUid, TableName } from "../../core/protocol/index.ts";
+import type { SchemaArtifactHash } from "../schema.ts";
 import { joinKey } from "../../core/shared/index.ts";
 import {
   sameSyncStatus,
@@ -23,7 +24,7 @@ import {
 } from "../api.ts";
 import { WeftOpenError } from "../open.ts";
 import type { DatabaseHost } from "../host.ts";
-import type { WeftDebug, DebugSnapshot, DebugWireEvent } from "../debug.ts";
+import type { WeftDebug, DebugSnapshot, DebugUndeclaredValue, DebugWireEvent } from "../debug.ts";
 import { SubscriptionEngine, type LocalRow, type ReactiveSqlQuery, type RowSelect } from "../query/index.ts";
 import type { CompiledQuery, MaterializedRow, QueryContext } from "../query/index.ts";
 import type {
@@ -33,7 +34,7 @@ import type {
   ClientTxnPreviewRow,
 } from "../runtime.ts";
 import {
-  SCHEMA_MISMATCH_ERROR_NAME,
+  ARTIFACT_MISMATCH_ERROR_NAME,
   WorkerPortTransport,
   type Endpoint,
   type WorkerDeltaPush,
@@ -48,7 +49,7 @@ export interface WorkerMirrorOptions {
   readonly namespace: string;
   readonly scopeId: string;
   /** This tab's schema; presented at `hydrate` for the worker to check against its own. */
-  readonly schemaHash: SchemaHash;
+  readonly artifactHash: SchemaArtifactHash;
   /** Unique per mirror instance. */
   readonly engine?: SubscriptionEngine;
   readonly onError?: (error: Error) => void;
@@ -66,7 +67,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
   readonly engine: SubscriptionEngine;
   readonly #namespace: string;
   readonly #scopeId: string;
-  readonly #schemaHash: SchemaHash;
+  readonly #artifactHash: SchemaArtifactHash;
   readonly #transport: WorkerPortTransport;
   readonly #onError: (error: Error) => void;
   readonly #watched = new Map<string, MirrorWatch>();
@@ -84,7 +85,7 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
   constructor(options: WorkerMirrorOptions) {
     this.#namespace = options.namespace;
     this.#scopeId = options.scopeId;
-    this.#schemaHash = options.schemaHash;
+    this.#artifactHash = options.artifactHash;
     this.engine = options.engine ?? new SubscriptionEngine();
     this.#onError = options.onError ?? defaultOnError;
     this.#transport = new WorkerPortTransport(options.endpoint, { deadlineMs: options.deadlineMs });
@@ -299,11 +300,11 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
         type: "hydrate",
         namespace: this.#namespace,
         scopeId: this.#scopeId,
-        schemaHash: this.#schemaHash,
+        artifactHash: this.#artifactHash,
       })) as WorkerHydrated;
     } catch (error) {
-      if (error instanceof Error && error.name === SCHEMA_MISMATCH_ERROR_NAME) {
-        throw new WeftOpenError("schema_mismatch", error.message);
+      if (error instanceof Error && error.name === ARTIFACT_MISMATCH_ERROR_NAME) {
+        throw new WeftOpenError("artifact_mismatch", error.message);
       }
       throw error;
     }
@@ -409,6 +410,10 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
           this.#wireListeners.delete(listener);
         },
       };
+    },
+    undeclared: async () => {
+      const value = await this.#transport.request({ type: "undeclared" });
+      return value as readonly DebugUndeclaredValue[];
     },
   };
 }

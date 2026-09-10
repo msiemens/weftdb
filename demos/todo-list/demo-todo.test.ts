@@ -93,8 +93,9 @@ test("the console log names the operations a push carries and the changes a pull
 
   const written = lines.filter((line) => line.includes("tab-a") && line.includes("set todos/"));
   const read = lines.filter((line) => line.includes("tab-b") && line.includes("field todos/"));
-  expect(written.some((line) => line.includes('.title = "buy milk"'))).toBe(true);
-  expect(read.some((line) => line.includes('.title = "buy milk"'))).toBe(true);
+  // §7.3 wire log shows the wire identity `title~string`.
+  expect(written.some((line) => line.includes('.title~string = "buy milk"'))).toBe(true);
+  expect(read.some((line) => line.includes('.title~string = "buy milk"'))).toBe(true);
   expect(lines.some((line) => line.includes("tab-a") && line.includes("create todos/"))).toBe(true);
 
   wireA?.unsubscribe();

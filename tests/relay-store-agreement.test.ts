@@ -1,26 +1,20 @@
 /**
  * `SqliteRelayStore` must agree with `InMemoryLinearizableStore` after any
- * sequence of `writeSerialized` transitions, and a store constructed fresh over
- * the same file must agree with both.
+ * sequence of `writeSerialized` transitions. A fresh store over the same file
+ * must also agree.
  *
- * One randomised sequence of transitions runs against each store. It starts
- * from a `RelayState` a real relay produced for a real device, then walks scope
- * creation and removal, epoch changes, schema-version registration, pinning and
- * unpinning, the tombstone floor advancing under GC, field writes and
- * overwrites and removals, row liveness moving between live and deleted and
- * back, writers created and fenced and retired and removed, open slots bound
- * and cleared, receipts of every outcome kind, and the acknowledgement
- * watermark dropping them. Transitions that change nothing and transitions that
- * rebuild every record as a fresh object are mixed in.
+ * One randomised transition sequence runs against each store, starting from a
+ * `RelayState` from a real relay. Covers scope creation/removal, epoch changes,
+ * tombstone floor advancement, field writes/removals, row liveness changes,
+ * writer lifecycle, open slot binding/clearing, and acknowledgement watermark
+ * advancement. Mixed with no-op transitions and object rebuilds.
  *
- * The SQLite store is restarted mid-sequence, both on the connection it was
- * already using and on one opened after the old connection closed.
+ * The SQLite store is restarted mid-sequence on both the original connection
+ * and a fresh connection after closing the first.
  *
- * Properties of `LinearizableStore` itself follow. Overlapping
- * `writeSerialized` calls each see every predecessor's result. A transition
- * that fails leaves the cached state and the file where they were. A write
- * acknowledged before the process is killed is still there when the file is
- * reopened.
+ * `LinearizableStore` properties. Overlapping `writeSerialized` calls each see
+ * every predecessor's result. Failed transitions leave state and file unchanged.
+ * Writes acknowledged before process termination persist.
  */
 
 import { afterAll, expect, it } from "vitest";
@@ -57,9 +51,6 @@ import type {
   RelaySeq,
   RowRecord,
   RowUid,
-  SchemaGeneration,
-  SchemaHash,
-  SchemaVersion,
   ScopeId,
   StringKeyed,
   TableName,
@@ -280,8 +271,6 @@ function rebuildOutcome(outcome: AttemptOutcome): AttemptOutcome {
 function rebuildState(state: RelayState): RelayState {
   const scopes: Record<string, ScopeState> = {};
   for (const [key, scope] of Object.entries(state.scopes)) {
-    const registry: Record<string, { hash: SchemaHash; firstGeneration: SchemaGeneration }> = {};
-    for (const [version, entry] of Object.entries(scope.schemaRegistry)) registry[version] = { ...entry };
     const fields: Record<string, FieldRecord> = {};
     for (const [fkey, field] of Object.entries(scope.fields)) {
       fields[fkey] = { ...field, value: new Uint8Array(field.value), hlc: { ...field.hlc } };
@@ -290,7 +279,7 @@ function rebuildState(state: RelayState): RelayState {
     for (const [rkey, row] of Object.entries(scope.rows)) {
       rows[rkey] = { ...row, liveness: { ...row.liveness, hlc: { ...row.liveness.hlc } } };
     }
-    scopes[key] = { ...scope, schemaRegistry: registry, fields, rows };
+    scopes[key] = { ...scope, fields, rows };
   }
   const writers: Record<string, WriterState> = {};
   for (const [key, writer] of Object.entries(state.writers)) {
@@ -319,18 +308,11 @@ function operationFor(rng: () => number, counters: Counters): Operation {
   if (kind === "create-scope") {
     const serial = counters.next();
     const scopeId = `${GENERATED_SCOPE_PREFIX}${serial}` as ScopeId;
-    const hash = `hash-${serial}-1` as SchemaHash;
     const scope: ScopeState = {
       scopeId,
       epoch: `epoch-${serial}` as Epoch,
       relaySeq: Math.floor(fraction * 20) as RelaySeq,
       tombstoneFloorSeq: 0 as TombstoneSeq,
-      schemaVersion: 1 as SchemaVersion,
-      schemaHash: hash,
-      schemaGeneration: 1 as SchemaGeneration,
-      schemaRegistry: { "1": { hash, firstGeneration: 1 as SchemaGeneration } },
-      schemaPinned: false,
-      pinnedVersion: null,
       safeRelayTimeMs: 1_700_000_000_000 + Math.floor(second * 100_000),
       gcClockStatus: "ok",
       fields: {},
@@ -374,67 +356,6 @@ function operationFor(rng: () => number, counters: Counters): Operation {
           if (writer.scopeId === scope.scopeId) writers[writerKeyText] = { ...writer, epoch };
         }
         return { ...withScope(state, key, { ...scope, epoch }), writers };
-      },
-    };
-  }
-
-  if (kind === "register-schema-version") {
-    return {
-      name: kind,
-      apply: (state) => {
-        const key = pickKey(state.scopes, fraction);
-        if (key === null) return state;
-        const scope = state.scopes[key];
-        // §7.5 forbids reusing a version this scope has already registered.
-        const version = Math.max(scope.schemaVersion, ...Object.keys(scope.schemaRegistry).map(Number)) + 1;
-        const hash = `hash-${scope.scopeId}-${version}` as SchemaHash;
-        const generation = (scope.schemaGeneration + 1) as SchemaGeneration;
-        return withScope(state, key, {
-          ...scope,
-          schemaVersion: version as SchemaVersion,
-          schemaHash: hash,
-          schemaGeneration: generation,
-          schemaRegistry: { ...scope.schemaRegistry, [String(version)]: { hash, firstGeneration: generation } },
-        });
-      },
-    };
-  }
-
-  if (kind === "pin-schema") {
-    return {
-      name: kind,
-      apply: (state) => {
-        const key = pickKey(state.scopes, fraction);
-        if (key === null) return state;
-        const scope = state.scopes[key];
-        const versions = Object.keys(scope.schemaRegistry)
-          .map(Number)
-          .sort((left, right) => left - right);
-        const version = versions[Math.floor(second * versions.length)];
-        if (version === undefined) return state;
-        const entry = scope.schemaRegistry[String(version)];
-        if (entry === undefined) return state;
-        if (scope.schemaPinned && scope.pinnedVersion === version) return state;
-        return withScope(state, key, {
-          ...scope,
-          schemaPinned: true,
-          pinnedVersion: version as SchemaVersion,
-          schemaVersion: version as SchemaVersion,
-          schemaHash: entry.hash,
-        });
-      },
-    };
-  }
-
-  if (kind === "unpin-schema") {
-    return {
-      name: kind,
-      apply: (state) => {
-        const key = pickKey(state.scopes, fraction);
-        if (key === null) return state;
-        const scope = state.scopes[key];
-        if (!scope.schemaPinned && scope.pinnedVersion === null) return state;
-        return withScope(state, key, { ...scope, schemaPinned: false, pinnedVersion: null });
       },
     };
   }
@@ -862,9 +783,6 @@ const WEIGHTED: readonly string[] = [
   ...repeat("create-scope", 2),
   ...repeat("touch-scope", 6),
   ...repeat("change-epoch", 3),
-  ...repeat("register-schema-version", 4),
-  ...repeat("pin-schema", 3),
-  ...repeat("unpin-schema", 3),
   ...repeat("advance-tombstone-floor", 4),
   ...repeat("remove-scope", 1),
   ...repeat("create-row", 10),
@@ -1033,12 +951,6 @@ function raceScope(counter: number): ScopeState {
     epoch: "E1" as Epoch,
     relaySeq: counter as RelaySeq,
     tombstoneFloorSeq: 0 as TombstoneSeq,
-    schemaVersion: 1 as SchemaVersion,
-    schemaHash: "race-hash-1" as SchemaHash,
-    schemaGeneration: 1 as SchemaGeneration,
-    schemaRegistry: { "1": { hash: "race-hash-1" as SchemaHash, firstGeneration: 1 as SchemaGeneration } },
-    schemaPinned: false,
-    pinnedVersion: null,
     safeRelayTimeMs: 1_700_000_000_000,
     gcClockStatus: "ok",
     fields: {},
@@ -1296,12 +1208,6 @@ const scope = (round) => ({
   epoch: "E1",
   relaySeq: round,
   tombstoneFloorSeq: 0,
-  schemaVersion: 1,
-  schemaHash: "kill-hash-1",
-  schemaGeneration: 1,
-  schemaRegistry: { "1": { hash: "kill-hash-1", firstGeneration: 1 } },
-  schemaPinned: false,
-  pinnedVersion: null,
   safeRelayTimeMs: 1700000000000,
   gcClockStatus: "ok",
 });
