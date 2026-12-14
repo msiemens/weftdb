@@ -79,6 +79,27 @@ describe("nodeSqlite identity isolation", () => {
     }
   });
 
+  it("gives two namespaces of one scope opened through one connector two separate databases", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "weft-node-sqlite-"));
+    const file = join(directory, "client.db");
+    try {
+      const connector = nodeSqlite({ file, definition, relay: () => silentTransport() });
+      const schema = buildSchemaDescriptor(definition, { scopeId: "scope-a" as ScopeId });
+
+      const laptop = await connector({ namespace: "laptop", scopeId: "scope-a" }, schema, {});
+      const phone = await connector({ namespace: "phone", scopeId: "scope-a" }, schema, {});
+      await laptop.host.start();
+      await phone.host.start();
+
+      expect(laptop.host.status().writerId).not.toBe(phone.host.status().writerId);
+
+      await laptop.dispose();
+      await phone.dispose();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the same physical file for a single scope reopened through a fresh connector", async () => {
     const directory = mkdtempSync(join(tmpdir(), "weft-node-sqlite-"));
     const file = join(directory, "client.db");

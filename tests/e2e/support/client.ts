@@ -111,7 +111,7 @@ export function negotiatedEpochFor(scopeId: string): Epoch {
  * sentinel-epoch bootstrap a no-op.
  */
 export async function seedNegotiatedIdentity(file: string, scopeId: string): Promise<void> {
-  const raw = openSqliteExecutor(nodeSqliteFile(file, scopeId));
+  const raw = openSqliteExecutor(nodeSqliteFile(file, scopeId, file));
   try {
     const executor = asyncSqlExecutor(raw);
     await installFrameworkSchema(executor);
@@ -163,7 +163,7 @@ export async function waitForSteadyState(db: TestDatabase, options?: { readonly 
  * A second connection seeing what `materialize.ts` actually wrote.
  */
 export function readDomainRows(file: string, scopeId: string, table: string): readonly Record<string, unknown>[] {
-  const executor = openSqliteExecutor(nodeSqliteFile(file, scopeId));
+  const executor = openSqliteExecutor(nodeSqliteFile(file, scopeId, file));
   try {
     return executor.all({ sql: `SELECT * FROM "${table}"`, parameters: [], decode: (row) => ({ ...row }) });
   } finally {

@@ -191,7 +191,7 @@ async function until(check: () => boolean | Promise<boolean>, message: string, t
  * would report the row cache, which is fed from the same observer under test.
  */
 function readDomainRows(file: string, table: string): readonly Record<string, unknown>[] {
-  const executor = openSqliteExecutor(nodeSqliteFile(file, "scope-a"));
+  const executor = openSqliteExecutor(nodeSqliteFile(file, "scope-a", file));
   try {
     return executor.all({
       sql: `SELECT * FROM "${table}"`,
@@ -397,7 +397,7 @@ describe("a transaction that does not commit", () => {
 describe("a durable mutation and its synchronization intent", () => {
   it("commit together, or neither commits", async () => {
     const file = databaseFile("weft-client-runtime-atomicity");
-    const raw = openSqliteExecutor(nodeSqliteFile(file, "scope-a"));
+    const raw = openSqliteExecutor(nodeSqliteFile(file, "scope-a", file));
     cleanups.push(() => raw.close());
     const armable = armableExecutor(raw);
 
@@ -431,7 +431,6 @@ describe("a durable mutation and its synchronization intent", () => {
       file,
       scopeId: "scope-a",
       relay: silentRelay,
-      namespace: "verify",
     });
     // Durable state as the store hands it back. The refused mutation left no
     // intent, so the client will not push a transaction whose row is absent.
@@ -681,7 +680,7 @@ async function seedQuarantinedIntent(
   file: string,
   scopeId: string,
 ): Promise<{ readonly id: string; readonly logicalIntentId: LogicalIntentId; readonly title: string }> {
-  const raw = openSqliteExecutor(nodeSqliteFile(file, "scope-a"));
+  const raw = openSqliteExecutor(nodeSqliteFile(file, "scope-a", file));
   try {
     const executor = asyncSqlExecutor(raw);
     await installFrameworkSchema(executor);
@@ -818,11 +817,10 @@ describe("a cloned writer identity colliding on the relay", () => {
 
     await dbA.close();
     const fileB = databaseFile("weft-clone-b");
-    copyFileSync(nodeSqliteFile(fileA, "scope-a"), nodeSqliteFile(fileB, "scope-a"));
+    copyFileSync(nodeSqliteFile(fileA, "scope-a", fileA), nodeSqliteFile(fileB, "scope-a", "weft-b"));
 
     const dbA2 = await openDatabase({
       file: fileA,
-      namespace: "weft-a2",
       scopeId: "scope-a",
       credential: () => "dev-token",
       relay: relay.transportFor(randomUUID() as ClientId, "dev-token"),

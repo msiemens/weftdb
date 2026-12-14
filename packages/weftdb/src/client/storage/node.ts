@@ -14,7 +14,7 @@ import { sqlite, type SqliteConnectorOptions } from "../connectors/sqlite.ts";
 import type { SchemaDefinition } from "../../codegen/dsl.ts";
 import type { RelayTransport } from "../transport/relay.ts";
 import type { TimerScheduler } from "../runtime.ts";
-import { weftDatabaseKey } from "./database-key.ts";
+import { DEFAULT_NAMESPACE, weftDatabaseKey } from "./database-key.ts";
 import { KeyedPool } from "../shared/keyed-pool.ts";
 import { pooledConnector } from "../shared/pooled-connector.ts";
 
@@ -38,15 +38,15 @@ export interface NodeSqliteOptions {
  * });
  * ```
  *
- * `_weft_client_doc` is a singleton row, so two scopes opened through one
- * `nodeSqlite()` call cannot share a physical file. `file` names the family and
- * `nodeSqliteFile` says where each scope lands, whatever order they open in.
+ * `_weft_client_doc` is a singleton row, so each `(namespace, scopeId)` opened
+ * through one `nodeSqlite()` call has a physical file of its own. `file` names
+ * the family and `nodeSqliteFile` says where each one lands.
  */
 export function nodeSqlite(options: NodeSqliteOptions): Connector {
   const pool = new KeyedPool<SqliteExecutor>();
 
   return async (identity, schema, openOptions) => {
-    const path = nodeSqliteFile(options.file, identity.scopeId);
+    const path = nodeSqliteFile(options.file, identity.scopeId, identity.namespace);
     const key = weftDatabaseKey(identity.scopeId, identity.namespace);
 
     return pooledConnector(
@@ -71,14 +71,13 @@ export function nodeSqlite(options: NodeSqliteOptions): Connector {
 }
 
 /**
- * Where `nodeSqlite({ file })` keeps one scope's database. `:memory:` is
- * itself; anything else names a family, and each scope gets a sibling of it.
- * Keyed on the scope alone: two namespaces are two connections to one
- * database, which is what `_weft_client_doc`'s single row describes.
+ * Where `nodeSqlite({ file })` keeps one `(namespace, scopeId)` database.
+ * `:memory:` is itself; anything else names a family, and each database gets
+ * a sibling of it, keyed like the runtime lock.
  */
-export function nodeSqliteFile(file: string, scopeId: string): string {
+export function nodeSqliteFile(file: string, scopeId: string, namespace: string = DEFAULT_NAMESPACE): string {
   if (file === ":memory:") return file;
-  const hash = createHash("sha256").update(scopeId).digest("hex").slice(0, 16);
+  const hash = createHash("sha256").update(weftDatabaseKey(scopeId, namespace)).digest("hex").slice(0, 16);
   const ext = extname(file);
   const stem = basename(file, ext);
   return join(dirname(file), `${stem}.${hash}${ext}`);

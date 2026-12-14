@@ -177,7 +177,10 @@ describe("two clones sharing one writer identity", () => {
     await waitFor(() => dbSeed.status().pendingIntentCount === 0, { timeoutMs: 5_000 });
     await dbSeed.close();
 
-    copyFileSync(nodeSqliteFile(fileOriginal.path, "scope-a"), nodeSqliteFile(fileClone.path, "scope-a"));
+    copyFileSync(
+      nodeSqliteFile(fileOriginal.path, "scope-a", fileOriginal.path),
+      nodeSqliteFile(fileClone.path, "scope-a", fileClone.path),
+    );
 
     const dbOriginal = await openClient({
       file: fileOriginal.path,
