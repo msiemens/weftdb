@@ -70,7 +70,15 @@ describe("generateRankHelpers", () => {
   });
 
   it("excludes the rank field and the scope field from a helper's opening-fields type", () => {
-    expect(output).toContain('Partial<Omit<AppSchema["items"]["row"], "rank" | "listId">>');
+    expect(output).toContain(
+      'Partial<Omit<AppSchema["items"]["write"], "rank" | "listId">> & Pick<AppSchema["items"]["write"], "label">',
+    );
+  });
+
+  /** §7.3 */
+  it("types the scope value by what a write accepts", () => {
+    expect(output).toContain('scopeValue: AppSchema["items"]["write"]["listId"]');
+    expect(output).not.toContain('["row"]');
   });
 
   it("filters neighbours by the scope value and orders by the rank column", () => {

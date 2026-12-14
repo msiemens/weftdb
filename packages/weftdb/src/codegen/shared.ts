@@ -21,6 +21,22 @@ export function quoteIdent(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
+/** §2.10, §7.3: a non-nullable field without a `default` is required in a create. */
+export function openingFieldsType(
+  fields: Readonly<Record<string, FieldDefinition>>,
+  writeType: string,
+  supplied: readonly string[] = [],
+): string {
+  const keys = (names: readonly string[]) => names.map((name) => JSON.stringify(name)).join(" | ");
+  const required = Object.entries(fields)
+    .filter(([name, field]) => !field.nullable && field.default === undefined && !supplied.includes(name))
+    .map(([name]) => name);
+  const writable = supplied.length === 0 ? writeType : `Omit<${writeType}, ${keys(supplied)}>`;
+  return required.length === 0
+    ? `Partial<${writable}>`
+    : `Partial<${writable}> & Pick<${writeType}, ${keys(required)}>`;
+}
+
 export function typeName(input: string, suffix: string): string {
   return `${input
     .split(/[^A-Za-z0-9]/u)

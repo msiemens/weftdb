@@ -534,6 +534,7 @@ export class Database<S extends SchemaShape> implements WeftDatabase<S> {
       rollback: (): never => {
         throw new TransactionRollback();
       },
+      writerId: this.status().writerId,
       get: async (table, rowUid) => {
         const snapshot = await this.conn.host.queryClientTransaction(this.requireTable(table).table, rowUid);
         if (snapshot === null) return null;

@@ -296,6 +296,7 @@ export interface ClientTransaction<S extends SchemaShape> {
   update<T extends TableOf<S>>(table: T, rowUid: RowUid, fields: Partial<WriteRowOf<S, T>>): Promise<void>;
   /** Intentional abort. `transact` catches this and returns `{ kind: "rolled_back" }`. */
   rollback(): never;
+  readonly writerId: WriterId;
   /**
    * One-shot read on the write SQLite connection. Sees earlier ops of this
    * transaction. Not the reactive hook path; do not await `db.query` here.

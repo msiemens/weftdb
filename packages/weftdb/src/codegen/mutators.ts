@@ -16,7 +16,7 @@
  */
 
 import { type CollectionDefinition, type FieldDefinition, type SchemaDefinition } from "./dsl.ts";
-import { assertDistinctGeneratedNames, propertyName, typeName } from "./shared.ts";
+import { assertDistinctGeneratedNames, openingFieldsType, typeName } from "./shared.ts";
 
 export interface MutatorOptions {
   /** Import specifier for the client package, e.g. `"weft/client"`. */
@@ -69,14 +69,7 @@ function generateTableMutators(tableName: string, collection: CollectionDefiniti
 
   const parts: string[] = enumFields.map(([name, field]) => enumGuard(table, name, field));
 
-  // Per §2.10 and §7.3, a field omitted from create is ABSENT. The schema
-  // answers with nullable or a `default`. A non-nullable field without either
-  // becomes required.
-  const required = Object.entries(collection.fields)
-    .filter(([, field]) => field.nullable !== true && field.default === undefined)
-    .map(([name]) => JSON.stringify(propertyName(name)));
-  const openingType =
-    required.length === 0 ? `Partial<${rowType}>` : `Partial<${rowType}> & Pick<${rowType}, ${required.join(" | ")}>`;
+  const openingType = openingFieldsType(collection.fields, rowType);
 
   parts.push(
     overload({

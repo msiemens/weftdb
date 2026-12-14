@@ -16,7 +16,7 @@ import {
   type RankFieldOptions,
   type SchemaDefinition,
 } from "./dsl.ts";
-import { assertDistinctGeneratedNames, propertyName, typeName } from "./shared.ts";
+import { assertDistinctGeneratedNames, openingFieldsType, propertyName, typeName } from "./shared.ts";
 
 export interface RankHelperOptions {
   /** Import specifier for the client package, e.g. `"weft/client"`. */
@@ -42,7 +42,7 @@ export function hasAnyRank(schema: SchemaDefinition): boolean {
 export function generateRankHelpers(schema: SchemaDefinition, options: RankHelperOptions): string {
   assertDistinctGeneratedNames(schema);
   const sections = Object.entries(schema.collections).flatMap(([tableName, collection]) =>
-    rankFields(collection).map(([fieldName, field]) => generateOneRankHelper(tableName, fieldName, field)),
+    rankFields(collection).map(([fieldName, field]) => generateOneRankHelper(tableName, collection, fieldName, field)),
   );
   if (sections.length === 0) return "export {};\n";
 
@@ -77,6 +77,7 @@ export function generateRankHelpers(schema: SchemaDefinition, options: RankHelpe
 
 function generateOneRankHelper(
   tableName: string,
+  collection: CollectionDefinition,
   fieldName: string,
   field: FieldDefinition & { rank: RankFieldOptions },
 ): string {
@@ -86,9 +87,9 @@ function generateOneRankHelper(
   const rankKey = propertyName(fieldName);
   const scopeField = field.rank.scope;
   const scopeKey = propertyName(scopeField);
-  const rowType = `AppSchema[${tableKey}]["row"]`;
-  const scopeValueType = `${rowType}[${JSON.stringify(scopeField)}]`;
-  const openingType = `Partial<Omit<${rowType}, ${JSON.stringify(fieldName)} | ${JSON.stringify(scopeField)}>>`;
+  const writeType = `AppSchema[${tableKey}]["write"]`;
+  const scopeValueType = `${writeType}[${JSON.stringify(scopeField)}]`;
+  const openingType = openingFieldsType(collection.fields, writeType, [fieldName, scopeField]);
 
   const neighbor = `${table}${fieldTitle}Neighbor`;
   const decodeNeighbor = `decode${table}${fieldTitle}Neighbor`;
@@ -135,10 +136,10 @@ function generateOneRankHelper(
   const append = rankOverload({
     name: appendFn,
     result: "RowUid",
-    params: `openingFields: ${openingType},\n  tieBreak: string`,
+    params: `openingFields: ${openingType}`,
     body: [
       `const neighbors = await ${neighborsFn}(tx, scopeValue);`,
-      `const { rank, changes } = ranksForInsertion(neighbors, neighbors.length, tieBreak);`,
+      `const { rank, changes } = ranksForInsertion(neighbors, neighbors.length, tx.writerId);`,
       `for (const change of changes) {`,
       `  const neighbor = neighbors[change.at];`,
       `  if (neighbor !== undefined) await tx.update(${tableKey}, neighbor.rowUid, { ${rankKey}: change.rank });`,
@@ -151,12 +152,12 @@ function generateOneRankHelper(
   const insertBefore = rankOverload({
     name: insertBeforeFn,
     result: "RowUid",
-    params: `beforeRowUid: RowUid,\n  openingFields: ${openingType},\n  tieBreak: string`,
+    params: `beforeRowUid: RowUid,\n  openingFields: ${openingType}`,
     body: [
       `const neighbors = await ${neighborsFn}(tx, scopeValue);`,
       `const at = neighbors.findIndex((neighbor) => neighbor.rowUid === beforeRowUid);`,
       `if (at < 0) throw new Error("${insertBeforeFn}: beforeRowUid is not in this scope");`,
-      `const { rank, changes } = ranksForInsertion(neighbors, at, tieBreak);`,
+      `const { rank, changes } = ranksForInsertion(neighbors, at, tx.writerId);`,
       `for (const change of changes) {`,
       `  const neighbor = neighbors[change.at];`,
       `  if (neighbor !== undefined) await tx.update(${tableKey}, neighbor.rowUid, { ${rankKey}: change.rank });`,
@@ -169,12 +170,12 @@ function generateOneRankHelper(
   const insertAfter = rankOverload({
     name: insertAfterFn,
     result: "RowUid",
-    params: `afterRowUid: RowUid,\n  openingFields: ${openingType},\n  tieBreak: string`,
+    params: `afterRowUid: RowUid,\n  openingFields: ${openingType}`,
     body: [
       `const neighbors = await ${neighborsFn}(tx, scopeValue);`,
       `const found = neighbors.findIndex((neighbor) => neighbor.rowUid === afterRowUid);`,
       `if (found < 0) throw new Error("${insertAfterFn}: afterRowUid is not in this scope");`,
-      `const { rank, changes } = ranksForInsertion(neighbors, found + 1, tieBreak);`,
+      `const { rank, changes } = ranksForInsertion(neighbors, found + 1, tx.writerId);`,
       `for (const change of changes) {`,
       `  const neighbor = neighbors[change.at];`,
       `  if (neighbor !== undefined) await tx.update(${tableKey}, neighbor.rowUid, { ${rankKey}: change.rank });`,
@@ -187,13 +188,13 @@ function generateOneRankHelper(
   const moveBefore = rankOverload({
     name: moveBeforeFn,
     result: "void",
-    params: `rowUid: RowUid,\n  beforeRowUid: RowUid,\n  tieBreak: string`,
+    params: `rowUid: RowUid,\n  beforeRowUid: RowUid`,
     body: [
       `const neighbors = await ${neighborsFn}(tx, scopeValue);`,
       `const reduced = neighbors.filter((neighbor) => neighbor.rowUid !== rowUid);`,
       `const at = reduced.findIndex((neighbor) => neighbor.rowUid === beforeRowUid);`,
       `if (at < 0) throw new Error("${moveBeforeFn}: beforeRowUid is not in this scope");`,
-      `const { rank, changes } = ranksForInsertion(reduced, at, tieBreak);`,
+      `const { rank, changes } = ranksForInsertion(reduced, at, tx.writerId);`,
       `for (const change of changes) {`,
       `  const neighbor = reduced[change.at];`,
       `  if (neighbor !== undefined) await tx.update(${tableKey}, neighbor.rowUid, { ${rankKey}: change.rank });`,
@@ -206,13 +207,13 @@ function generateOneRankHelper(
   const moveAfter = rankOverload({
     name: moveAfterFn,
     result: "void",
-    params: `rowUid: RowUid,\n  afterRowUid: RowUid,\n  tieBreak: string`,
+    params: `rowUid: RowUid,\n  afterRowUid: RowUid`,
     body: [
       `const neighbors = await ${neighborsFn}(tx, scopeValue);`,
       `const reduced = neighbors.filter((neighbor) => neighbor.rowUid !== rowUid);`,
       `const found = reduced.findIndex((neighbor) => neighbor.rowUid === afterRowUid);`,
       `if (found < 0) throw new Error("${moveAfterFn}: afterRowUid is not in this scope");`,
-      `const { rank, changes } = ranksForInsertion(reduced, found + 1, tieBreak);`,
+      `const { rank, changes } = ranksForInsertion(reduced, found + 1, tx.writerId);`,
       `for (const change of changes) {`,
       `  const neighbor = reduced[change.at];`,
       `  if (neighbor !== undefined) await tx.update(${tableKey}, neighbor.rowUid, { ${rankKey}: change.rank });`,
