@@ -31,6 +31,8 @@ export {
 export { startWeftWorker, type StartWeftWorkerOptions, type WeftWorker, type WeftWorkerScope } from "./worker/index.ts";
 
 export { websocket, http, type RelayTransport } from "./transport/relay.ts";
+export { CredentialRejectedError, MissingCredentialError } from "./transport/socket.ts";
+export { setWeftLogger, type WeftLogEvent, type WeftLogger, type WeftLogLevel } from "./log.ts";
 
 // §4.10 can leave conflict markers in application-visible text.
 export { hasConflictMarkers } from "./diff3.ts";

@@ -23,11 +23,20 @@ export interface HttpProtocolAdapter {
 
 /**
  * Redial probe for a duplex transport. `MessageTransport` has no connect, close,
- * or connection state. A dead socket is visible only as a rejected `send`.
- * Kept off `MessageTransport` because HTTP has no equivalent, and §1.4/§5.2
- * already make the protocol correct from send/receive outcomes alone.
+ * or connection state. Kept off `MessageTransport` because HTTP has no
+ * equivalent, and §1.4/§5.2 already make the protocol correct from send/receive
+ * outcomes alone.
  */
 export interface ConnectionSupervisor {
   /** Resolves when the underlying connection is usable again. */
   connect(): Promise<void>;
+  onDisconnect(listener: () => void): () => void;
+}
+
+export function connectionSupervisorOf(transport: MessageTransport): ConnectionSupervisor | null {
+  const candidate = transport as MessageTransport & Partial<ConnectionSupervisor>;
+  if (typeof candidate.connect !== "function" || typeof candidate.onDisconnect !== "function") return null;
+  const connect = candidate.connect.bind(transport);
+  const onDisconnect = candidate.onDisconnect.bind(transport);
+  return { connect: () => connect(), onDisconnect: (listener) => onDisconnect(listener) };
 }

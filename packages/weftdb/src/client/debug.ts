@@ -54,7 +54,7 @@ import type {
   WriterId,
 } from "../core/protocol/index.ts";
 import { bytesEqual } from "../core/shared/index.ts";
-import type { ConnectionSupervisor, MessageTransport } from "../shared/transport.ts";
+import { connectionSupervisorOf, type MessageTransport } from "../shared/transport.ts";
 import type { Subscription } from "./api.ts";
 import type { ClientRuntime } from "./runtime.ts";
 import type { SchemaDescriptor } from "./schema.ts";
@@ -289,8 +289,8 @@ export class WireLog {
 }
 
 /**
- * Logs every envelope this runtime sends or receives. `connect` is
- * forwarded when the inner transport has one, so a socket still dials.
+ * Logs every envelope this runtime sends or receives. A `ConnectionSupervisor`
+ * is forwarded when the inner transport is one, so a socket still dials.
  */
 export function tapTransport(
   inner: MessageTransport,
@@ -314,12 +314,8 @@ export function tapTransport(
         listener(envelope);
       }),
   };
-  const supervisor = inner as Partial<ConnectionSupervisor>;
-  if (typeof supervisor.connect === "function") {
-    const connect = supervisor.connect.bind(inner);
-    (tapped as MessageTransport & ConnectionSupervisor).connect = () => connect();
-  }
-  return tapped;
+  const supervisor = connectionSupervisorOf(inner);
+  return supervisor === null ? tapped : { ...tapped, ...supervisor };
 }
 
 export function prepareDebugTransport(

@@ -175,11 +175,16 @@ describe("tapTransport", () => {
     expect(log.events().map((e) => e.bodyKind)).toEqual(["handshake", "handshake"]);
   });
 
-  it("forwards connect when the inner transport has one", async () => {
+  it("forwards the connection supervisor when the inner transport is one", async () => {
     const inner = new FakeTransport();
     const tapped = tapTransport(inner, new WireLog(4), () => 0) as MessageTransport & ConnectionSupervisor;
     await tapped.connect();
     expect(inner.connectCalls).toBe(1);
+
+    let disconnects = 0;
+    tapped.onDisconnect(() => (disconnects += 1));
+    inner.disconnect();
+    expect(disconnects).toBe(1);
   });
 });
 
@@ -427,6 +432,19 @@ class FakeTransport implements MessageTransport, ConnectionSupervisor {
   connect(): Promise<void> {
     this.connectCalls += 1;
     return Promise.resolve();
+  }
+
+  readonly #disconnectListeners = new Set<() => void>();
+
+  onDisconnect(listener: () => void): () => void {
+    this.#disconnectListeners.add(listener);
+    return () => {
+      this.#disconnectListeners.delete(listener);
+    };
+  }
+
+  disconnect(): void {
+    for (const listener of [...this.#disconnectListeners]) listener();
   }
 
   deliver(envelope: RelayEnvelope): void {

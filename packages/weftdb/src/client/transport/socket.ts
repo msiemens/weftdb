@@ -35,12 +35,13 @@ const OPEN_READY_STATE = 1;
 
 const NORMAL_CLOSURE = 1000;
 
-/** 1008 is what `relay/socket/hub.ts` sends when it refuses a credential. */
+/** What `relay/socket/hub.ts` closes with when it refuses a credential. */
+const POLICY_VIOLATION = 1008;
+
 function describeClose(event: SocketCloseLike): string {
   const code = event.code ?? 0;
   const reason = event.reason !== undefined && event.reason.length > 0 ? ` ${event.reason}` : "";
-  const named = code === 1008 ? " (policy violation, commonly a rejected credential)" : "";
-  return `code ${String(code)}${reason}${named}`;
+  return `code ${String(code)}${reason}`;
 }
 
 /**
@@ -78,12 +79,21 @@ export class MissingCredentialError extends Error {
   }
 }
 
+export class CredentialRejectedError extends Error {
+  constructor(readonly reason: string) {
+    super(`the relay rejected the credential: ${reason}`);
+    this.name = "CredentialRejectedError";
+  }
+}
+
 export class SocketTransport implements MessageTransport, ConnectionSupervisor {
   private readonly factory: WebSocketFactory;
   private socket: WebSocketLike | undefined;
   private connecting: Promise<void> | undefined;
   private readonly listeners = new Set<(envelope: RelayEnvelope) => void>();
+  private readonly disconnectListeners = new Set<() => void>();
   private closed = false;
+  private rejected: { readonly token: string; readonly reason: string } | undefined;
 
   constructor(private readonly options: SocketTransportOptions) {
     this.factory = options.WebSocket ?? defaultFactory;
@@ -105,6 +115,10 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
         reject(new MissingCredentialError());
         return;
       }
+      if (this.rejected?.token === token) {
+        reject(new CredentialRejectedError(this.rejected.reason));
+        return;
+      }
       try {
         socket = this.factory(this.options.url, [SOCKET_PROTOCOL, `${TOKEN_PROTOCOL_PREFIX}${token}`]);
       } catch (error) {
@@ -119,7 +133,7 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
           reject(new SocketNotOpenError());
           return;
         }
-        this.attach(socket);
+        this.attach(socket, token);
         resolve();
       });
       socket.addEventListener("error", () => {
@@ -130,9 +144,10 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
       socket.addEventListener("close", (event) => {
         if (settled) return;
         settled = true;
-        // A relay that refuses the credential closes at upgrade and says so
-        // only here; the client would otherwise reconnect in silence. A clean
-        // 1000 is an ordinary teardown and says nothing.
+        if (event.code === POLICY_VIOLATION) {
+          reject(this.noteRejection(token, event));
+          return;
+        }
         if (event.code !== NORMAL_CLOSURE) {
           reportWeftFailure("connection", `relay closed the socket before it opened: ${describeClose(event)}`, {
             url: this.options.url,
@@ -174,17 +189,42 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
     };
   }
 
+  onDisconnect(listener: () => void): () => void {
+    this.disconnectListeners.add(listener);
+    return () => {
+      this.disconnectListeners.delete(listener);
+    };
+  }
+
   /** Releases the socket and its listeners. A closed transport never dials again. */
   close(): void {
     this.closed = true;
     this.listeners.clear();
+    this.disconnectListeners.clear();
     const socket = this.socket;
     this.socket = undefined;
     socket?.close();
   }
 
-  private attach(socket: WebSocketLike): void {
+  private noteRejection(token: string, event: SocketCloseLike): CredentialRejectedError {
+    const reason = describeClose(event);
+    this.rejected = { token, reason };
+    reportWeftFailure("connection", `relay rejected the credential: ${reason}`, {
+      url: this.options.url,
+      code: event.code,
+      reason: event.reason,
+    });
+    return new CredentialRejectedError(reason);
+  }
+
+  private attach(socket: WebSocketLike, token: string): void {
     this.socket = socket;
+    socket.addEventListener("close", (event) => {
+      if (event.code === POLICY_VIOLATION) this.noteRejection(token, event);
+      if (this.socket !== socket) return;
+      this.socket = undefined;
+      for (const listener of [...this.disconnectListeners]) listener();
+    });
     socket.addEventListener("message", (event) => {
       if (typeof event.data !== "string") return;
       let envelope: RelayEnvelope;
@@ -195,10 +235,5 @@ export class SocketTransport implements MessageTransport, ConnectionSupervisor {
       }
       for (const listener of this.listeners) listener(envelope);
     });
-    const forget = (): void => {
-      if (this.socket === socket) this.socket = undefined;
-    };
-    socket.addEventListener("close", forget);
-    socket.addEventListener("error", forget);
   }
 }

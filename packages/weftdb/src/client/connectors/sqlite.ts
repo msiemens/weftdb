@@ -10,7 +10,7 @@ import type { RowUid, TableName, LivenessState } from "../../core/protocol/index
 import type { AsyncSqlExecutor, SqlRow, SqlValue } from "../../shared/sql/executor.ts";
 import { KEY_SEP } from "../../core/shared/index.ts";
 import type { RelayTransport } from "../transport/relay.ts";
-import type { ConnectionSupervisor, MessageTransport } from "../../shared/transport.ts";
+import { connectionSupervisorOf, type MessageTransport } from "../../shared/transport.ts";
 import { SqliteClientStore, installFrameworkSchema, reconcileClientSchema } from "../persistence/sqlite.ts";
 import {
   applyDomainPreview,
@@ -99,7 +99,7 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
       const transport = prepared.transport;
       // A dialable transport provides reconnect evidence. Do not dial during open;
       // §1.4 permits remaining offline indefinitely.
-      const supervisor = asSupervisor(transport);
+      const supervisor = connectionSupervisorOf(transport);
 
       const runtime = new ClientRuntime({
         // §§7.1, 7.2: the descriptor supplies authoring codecs, digest, and ID minting.
@@ -195,15 +195,6 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
       throw error;
     }
   };
-}
-
-/**
- * Some `MessageTransport`s also supervise their connection. HTTP has nothing
- * to dial; a socket does.
- */
-function asSupervisor(transport: MessageTransport): ConnectionSupervisor | null {
-  const candidate = transport as Partial<ConnectionSupervisor>;
-  return typeof candidate.connect === "function" ? (candidate as ConnectionSupervisor) : null;
 }
 
 /** A transport holding an open connection. HTTP holds none, so it has no `close`. */

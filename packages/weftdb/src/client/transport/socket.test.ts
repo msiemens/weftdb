@@ -159,11 +159,9 @@ describe("SocketTransport connection", () => {
   });
 
   it("rejects when the socket closes before opening", async () => {
-    // Close-before-open is the auth-failure path: a refusing relay closes
-    // rather than errors.
     const { transport, sockets } = build();
     const opening = transport.connect();
-    sockets[0]?.fire("close");
+    sockets[0]?.fire("close", { code: 1006, reason: "" });
     await expect(opening).rejects.toThrow(/closed before opening/u);
   });
 

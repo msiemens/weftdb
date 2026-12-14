@@ -464,7 +464,7 @@ function refuseAfterUpgrade(socket: Duplex, key: string, detail: string): boolea
   );
   const reason = `unauthorized: ${detail}`.slice(0, MAX_CLOSE_REASON_BYTES);
   socket.write(encodeClose(POLICY_VIOLATION, reason));
-  socket.end();
+  socket.end(() => socket.destroy());
   return false;
 }
 

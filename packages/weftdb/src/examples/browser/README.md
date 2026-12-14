@@ -9,8 +9,9 @@ pnpm example          # generates, then serves on http://localhost:5173
 
 The relay is started with `WEFT_TOKENS=dev-token:dev-user:example-scope`, which is
 the token `main.ts`/`worker.ts` present and the scope `app.ts` opens. All three
-must match. The relay refuses an unknown token during the WebSocket upgrade,
-which a browser reports only as `relay socket closed before opening`.
+must match. The relay refuses an unknown token by closing the socket with 1008,
+which the worker's console reports as `[weft] connection: relay rejected the
+credential: ...`.
 
 Without the relay the page still works: writes commit locally and queue, and the
 status line reads `offline, N unsent`. §1.4 tolerates a client that never reaches

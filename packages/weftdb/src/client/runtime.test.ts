@@ -616,6 +616,7 @@ describe("transport failure, deadlines and reconnection", () => {
           dials += 1;
           return Promise.resolve();
         },
+        onDisconnect: () => () => undefined,
       },
     });
     await h.runtime.start();
@@ -633,7 +634,7 @@ describe("transport failure, deadlines and reconnection", () => {
   });
 
   it("an explicit offline retires a dial a failed send had already armed", async () => {
-    const h = harness({ connection: { connect: () => Promise.resolve() } });
+    const h = harness({ connection: { connect: () => Promise.resolve(), onDisconnect: () => () => undefined } });
     await h.runtime.start();
     h.transport.fail = true;
     h.core.script = (state, event) =>
@@ -647,6 +648,39 @@ describe("transport failure, deadlines and reconnection", () => {
 
     expect(h.timers.armed.has("weft-runtime/reconnect" as TimerId)).toBe(false);
     expect(h.core.seen.map((e) => e.kind).at(-1)).toBe("transport_offline");
+  });
+
+  it("a connection that closes while online goes offline and arms a reconnect, and only then", async () => {
+    let disconnect = (): void => undefined;
+    const h = harness({
+      connection: {
+        connect: () => Promise.resolve(),
+        onDisconnect: (listener) => {
+          disconnect = listener;
+          return () => undefined;
+        },
+      },
+    });
+    h.core.script = (state, event) =>
+      event.kind === "transport_online" || event.kind === "transport_offline"
+        ? {
+            state: { ...state, ephemeral: { ...state.ephemeral, online: event.kind === "transport_online" } },
+            effects: [],
+            durableChanged: false,
+          }
+        : { state, effects: [], durableChanged: false };
+    await h.runtime.start();
+    await h.runtime.setOnline(true);
+
+    disconnect();
+    await h.runtime.wake();
+    expect(h.core.seen.map((e) => e.kind)).toContain("transport_offline");
+    expect(h.timers.armed.has("weft-runtime/reconnect" as TimerId)).toBe(true);
+
+    await h.runtime.setOnline(false);
+    disconnect();
+    await h.runtime.wake();
+    expect(h.timers.armed.has("weft-runtime/reconnect" as TimerId)).toBe(false);
   });
 
   it("a core timer fires exactly one timer_fired", async () => {

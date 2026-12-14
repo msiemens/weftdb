@@ -483,9 +483,16 @@ export class ClientRuntime<DomainTx = unknown> {
     this.faultReason = undefined;
     this.reconnectAttempt = 0;
 
-    this.unsubscribe = this.deps.transport.subscribe((envelope: RelayEnvelope) => {
+    const unsubscribeEnvelopes = this.deps.transport.subscribe((envelope: RelayEnvelope) => {
       this.onEnvelope(envelope);
     });
+    const unsubscribeDisconnect = this.deps.connection?.onDisconnect(() => {
+      this.onDisconnect();
+    });
+    this.unsubscribe = () => {
+      unsubscribeEnvelopes();
+      unsubscribeDisconnect?.();
+    };
 
     await this.submit((nowMs) => ({ kind: "restart", online: this.online, nowMs }));
   }
@@ -1168,6 +1175,13 @@ export class ClientRuntime<DomainTx = unknown> {
   // -------------------------------------------------------------------------
   // 5.7 Reconnection
   // -------------------------------------------------------------------------
+
+  /** §5.2: an admission window on a closed connection can never be answered. */
+  private onDisconnect(): void {
+    if (!this.running || this.current?.ephemeral.online !== true) return;
+    this.fire((nowMs) => ({ kind: "transport_offline", nowMs }), "transport_offline");
+    this.scheduleReconnect();
+  }
 
   private scheduleReconnect(): void {
     if (!this.running) return;
