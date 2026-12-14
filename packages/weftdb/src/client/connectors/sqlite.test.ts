@@ -336,6 +336,34 @@ describe("RowCache.once", () => {
   });
 });
 
+describe("RowCache row reads", () => {
+  it("reads fields whose names are SQL keywords", async () => {
+    const keywordDefinition = defineSchema({ sections: S.collection({ group: S.string(), order: S.number() }) });
+    const keywordSchema = buildSchemaDescriptor(keywordDefinition, { scopeId: "scope-1" as ScopeId });
+    const executor = memoryExecutor();
+    await installFrameworkSchema(executor);
+    await reconcileClientSchema(
+      executor,
+      keywordDefinition,
+      keywordSchema,
+      initialDurableState({ scopeId: "scope-1" as ScopeId }),
+    );
+    const sections = "sections" as TableName;
+    await insertRow(executor, sections, "section-1", { group: "dairy", order: 2 });
+    const cache = new RowCache(executor, keywordSchema);
+    await cache.prime();
+    const query = reactiveSqlQuery({
+      tableName: sections,
+      query: { sql: `SELECT _weft_row_uid FROM "sections" WHERE ${LIVENESS_STATE_COLUMN} = 'live'`, parameters: [] },
+    });
+
+    const [row] = await cache.context().once(query);
+
+    expect(row?.fields.get("group" as FieldName)).toBe("dairy");
+    expect(row?.fields.get("order" as FieldName)).toBe(2);
+  });
+});
+
 describe("RowCache watch registration", () => {
   it("is ref-counted: one unmount does not drop other subscribers", async () => {
     const { executor, context } = await setUp();

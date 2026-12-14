@@ -29,6 +29,7 @@ import { SubscriptionEngine, executorRowSelect, type LocalRow, type ReactiveSqlQ
 import { queryCacheKey } from "../query/index.ts";
 import type { QueryContext, RowSource } from "../query/index.ts";
 import { requiredColumns, requiredColumnsSql, type SchemaDescriptor } from "../schema.ts";
+import { quoteIdent } from "../../codegen/shared.ts";
 import type { ChangeSet } from "../api.ts";
 import { ClientRuntime, platformTimers, type TimerScheduler } from "../runtime.ts";
 import { createClientProtocol, type ClientSyncConfig } from "../../core/client/index.ts";
@@ -224,17 +225,24 @@ async function readRows(
   if (descriptor === undefined) return [];
   if (rowUids !== null && rowUids.length === 0) return [];
 
-  const columns = descriptor.fields.flatMap((f) => [f.column, `_weft_present_${f.column}`]);
-  const projection =
-    `${ROW_UID_COLUMN}, ${REV_COLUMN}, ${LIVENESS_COLUMN}` + (columns.length === 0 ? "" : ", " + columns.join(", "));
+  const projection = [
+    ROW_UID_COLUMN,
+    REV_COLUMN,
+    LIVENESS_COLUMN,
+    ...descriptor.fields.flatMap((f) => [f.column, `_weft_present_${f.column}`]),
+  ]
+    .map(quoteIdent)
+    .join(", ");
   const conditions = [
-    ...(rowUids === null ? [] : [`${ROW_UID_COLUMN} IN (${rowUids.map(() => "?").join(", ")})`]),
+    ...(rowUids === null ? [] : [`${quoteIdent(ROW_UID_COLUMN)} IN (${rowUids.map(() => "?").join(", ")})`]),
     ...requiredColumnsSql(requiredColumns(descriptor)),
   ];
   const where = conditions.length === 0 ? "" : ` WHERE ${conditions.join(" AND ")}`;
   const parameters = rowUids === null ? [] : rowUids.map((uid) => String(uid));
 
-  const raw = await executor.all(rowStatement(`SELECT ${projection} FROM "${String(table)}"${where}`, parameters));
+  const raw = await executor.all(
+    rowStatement(`SELECT ${projection} FROM ${quoteIdent(String(table))}${where}`, parameters),
+  );
   return raw.map((columnsOfRow) => decodeRow(descriptor, table, columnsOfRow));
 }
 
@@ -292,7 +300,7 @@ export async function reportDevModeSchemaDrift(
 async function countRows(executor: AsyncSqlExecutor, table: TableName, clauses: readonly string[]): Promise<number> {
   const where = clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`;
   const count = await executor.get({
-    sql: `SELECT COUNT(*) AS n FROM "${String(table)}"${where}`,
+    sql: `SELECT COUNT(*) AS n FROM ${quoteIdent(String(table))}${where}`,
     parameters: [],
     decode: (row: SqlRow): number => Number(row["n"]),
   });
