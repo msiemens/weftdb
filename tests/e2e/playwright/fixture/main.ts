@@ -70,7 +70,6 @@ async function open(config: FixtureConfig): Promise<Db> {
     },
   });
 
-  await db.start();
   return db;
 }
 

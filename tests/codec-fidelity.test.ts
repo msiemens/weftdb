@@ -408,7 +408,6 @@ describe.each(DRIVERS)("a domain string field survives the round trip, over %s",
         namespace: `codec-fidelity-${crypto.randomUUID()}`,
       });
       const db = await client.open("scope-1");
-      await db.start();
 
       await db.create("items", { title: value });
       const rows = await db.query.once(liveItems);

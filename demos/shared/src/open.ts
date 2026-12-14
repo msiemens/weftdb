@@ -98,7 +98,6 @@ export async function openDemoDatabase<S extends SchemaShape>(
     wireLogLimit: DEMO_WIRE_LOG_LIMIT,
     ...(options.onError === undefined ? {} : { onError: options.onError }),
   });
-  await db.start();
 
   // On for a page, off under Node, because the log is there for a person
   // watching a console that has no network panel to open.

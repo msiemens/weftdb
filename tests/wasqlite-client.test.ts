@@ -85,7 +85,7 @@ async function openItemsDatabase(executor: AsyncSqlExecutor): Promise<WeftDataba
     namespace: `wasqlite-client-${crypto.randomUUID()}`,
   });
   const db = await client.open("scope-1");
-  await db.start();
+
   return db;
 }
 

@@ -465,7 +465,7 @@ async function openNotes(): Promise<WeftDatabase<NotesSchema>> {
     }),
   });
   const database = await client.open(`react-${String(Math.random())}` as ScopeId);
-  await database.start();
+
   opened.push(database);
   return database;
 }

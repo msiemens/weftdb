@@ -56,3 +56,50 @@ describe("configureClient.open concurrency", () => {
     expect(disposeCalls).toBe(1);
   });
 });
+
+function connectorOver(host: FakeDatabaseHost, onDispose: () => void = () => undefined): Connector {
+  return () =>
+    Promise.resolve({
+      host,
+      query: {
+        engine: undefined as never,
+        rows: new Map(),
+        select: () => undefined,
+        watch: () => Promise.resolve(),
+        unwatch: () => undefined,
+        once: () => Promise.resolve([]),
+      },
+      dispose: () => {
+        onDispose();
+        return Promise.resolve();
+      },
+    });
+}
+
+describe("configureClient.open starting", () => {
+  it("returns a database that is already syncing", async () => {
+    const client = configureClient<AppSchema>({
+      schema: (scopeId) => buildSchemaDescriptor(definition, { scopeId }),
+      storage: connectorOver(new FakeDatabaseHost()),
+      namespace: `test-${crypto.randomUUID()}`,
+    });
+
+    const db = await client.open("scope-1");
+    expect(db.status().started).toBe(true);
+    await db.close();
+  });
+
+  it("releases the connection and rejects when starting fails", async () => {
+    const host = new FakeDatabaseHost();
+    host.start = () => Promise.reject(new Error("no durable state"));
+    let disposed = 0;
+    const client = configureClient<AppSchema>({
+      schema: (scopeId) => buildSchemaDescriptor(definition, { scopeId }),
+      storage: connectorOver(host, () => (disposed += 1)),
+      namespace: `test-${crypto.randomUUID()}`,
+    });
+
+    await expect(client.open("scope-1")).rejects.toThrow("no durable state");
+    expect(disposed).toBe(1);
+  });
+});

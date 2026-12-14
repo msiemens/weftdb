@@ -48,7 +48,7 @@ const client = configureClient<Shape>({
 });
 
 const db = await client.open(scopeId, { credential: () => token });
-await db.start();
+
 await until(db, () => db.status().sessionEstablished && !db.status().resyncRequired);
 
 if (mode === "write") {

@@ -92,7 +92,14 @@ export function configureClient<S extends SchemaShape>(config: ClientConfig): We
         );
       }
 
-      return new Database<S>(handle.value.schema, handle.value.connection, options, () => handle.release());
+      const database = new Database<S>(handle.value.schema, handle.value.connection, options, () => handle.release());
+      try {
+        await database.start();
+      } catch (error) {
+        await database.close();
+        throw error;
+      }
+      return database;
     },
   };
 }

@@ -151,7 +151,7 @@ async function openDatabase(options: OpenOptions): Promise<TestDatabase> {
     ...(options.onError === undefined ? {} : { onError: options.onError }),
   });
   cleanups.push(() => db.close());
-  await db.start();
+
   return db;
 }
 

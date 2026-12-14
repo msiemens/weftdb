@@ -24,7 +24,6 @@ export async function start(scopeId: ScopeId, token: () => string | null) {
     onError: (error) => console.error("weft", error),
   });
 
-  await db.start();
   return db;
 }
 

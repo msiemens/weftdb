@@ -81,7 +81,7 @@ export async function openClient(options: OpenClientOptions): Promise<TestDataba
     ...(options.debug === true ? { debug: true } : {}),
     ...(options.wireLogLimit === undefined ? {} : { wireLogLimit: options.wireLogLimit }),
   });
-  await db.start();
+
   return db;
 }
 

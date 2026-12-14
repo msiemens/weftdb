@@ -59,7 +59,7 @@ async function openDatabase(): Promise<WeftDatabase<Shape>> {
     namespace: `field-presence-${crypto.randomUUID()}`,
   });
   const db = await client.open("scope-1");
-  await db.start();
+
   return db;
 }
 

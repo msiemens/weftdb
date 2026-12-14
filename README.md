@@ -117,7 +117,6 @@ const client = configureClient({
 });
 
 const db = await client.open("user-1", { credential: () => "dev-token" });
-await db.start();
 
 await createTasks(db, {
   title: "Write the sync spec",
