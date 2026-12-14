@@ -39,8 +39,7 @@ agent type or the size of the task.
 
 Do not ask an agent to justify its decisions in its report. A brief that says "say why" produces
 justification-shaped comments in the source, because the agent writes the reasoning while working and
-the source is where it is working. `on purpose`, a contrast defending an unquestioned choice, and a
-comment whose subject is the export surface all trace back to a brief that asked for reasons.
+the source is where it is working.
 
 Ask for what happened:
 
@@ -63,8 +62,7 @@ pnpm codegen
 ```
 
 A worktree checks out tracked files only, so without this the demo suites fail and `typecheck` and
-`eslint` report errors an agent then has to reason around and explain in its report. Every one of
-those reports so far has spent paragraphs on it.
+`eslint` report errors an agent then has to reason around and explain in its report.
 
 `pnpm codegen` runs all four generators. The demos are not the only one: `codegen/fixtures/`,
 `examples/browser/` and `tests/e2e/playwright/fixture/` each generate into an untracked
@@ -80,7 +78,7 @@ producing any information.
 
 Partition scopes by directory and state the boundary explicitly. Agents that spawn their own forks
 drift outside their scope and collide with each other. Verify each agent's claims against the tree
-rather than accepting its report; two agents in one sweep reported clean scopes that were not clean.
+rather than accepting its report.
 
 Do not redirect a running agent to a different task. An agent briefed to distrust injected
 instructions treats the redirect as one and continues with its original task. Stop it and dispatch a
@@ -110,33 +108,13 @@ certifies the bug.
 Assert the property the code must hold. A count of how many times something was published is usually
 incidental; that no two consecutive values repeat is usually the property.
 
-## What a green suite does not prove
-
-These defects shipped past a full green run because Node and a browser differ:
-
-- **Port lifecycle.** Node's `MessagePort` starts when a listener is attached; a browser's needs
-  `start()`. Every follower would have waited for ever on an answer already sent.
-- **Bundling.** `"sideEffects": false` let a bundler drop a worker entry point, producing a 0-byte
-  `SharedWorker`.
-- **Integration at a seam.** Tests registered statements by hand, so the path the React hook took was
-  never exercised, and every compiled query rendered empty in a browser.
-- **Close events.** `MessagePort` fires `close` under `node:worker_threads` and in no browser, so a
-  green suite asserted that a tab notices its dead `SharedWorker` while every browser left it
-  unaware.
-
-Where a test fake can model the browser's weaker guarantee, write it that way. That catches this
-class of defect without a browser.
-
 Run anything browser-facing in a browser:
 
 ```
 pnpm test:e2e:browser
 ```
 
-Eight Playwright specs against real Chromium, in `tests/e2e/playwright/`. `shared-worker` and
-`refresh-quarantine` cover port lifecycle and close events, `multi-client` covers the seam, and any
-real page load covers bundling, so all four classes above have a standing check. Run it for a change
-to storage, the worker boundary, the transport, or a driver.
+Run it for a change to storage, the worker boundary, the transport, or a driver.
 
 ## Verification
 
@@ -153,10 +131,8 @@ node scripts/comment-check.mjs --all
 the sentence that is grammatical, on topic, and carries nothing for a reader to find.
 
 No generated artifact is tracked. `.gitignore`'s `generated` rule covers every one, so a fresh
-checkout or worktree has none of them and the demo suites fail until they are built. The demos are
-not the only generator: `codegen/fixtures/generated/`, `examples/browser/generated/` and
-`tests/e2e/playwright/fixture/generated/` are generated too, and `typecheck` compiles all three.
-Regenerate after a fresh checkout, and whenever schema or codegen output changes:
+checkout or worktree has none of them and the demo suites fail until they are built. Regenerate
+after a fresh checkout, and whenever schema or codegen output changes:
 
 ```
 pnpm codegen
