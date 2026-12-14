@@ -20,8 +20,8 @@ import {
   type RefObject,
   type SyntheticEvent,
 } from "react";
-import { Diff3EditorBuffer, MutationError, hasConflictMarkers, type RowUid, type SyncStatus } from "weftdb/client";
-import { useWeft, useWeftStatus } from "weftdb-react";
+import { MutationError, hasConflictMarkers, type SyncStatus } from "weftdb/client";
+import { useTextField, useWeft, useWeftStatus } from "weftdb-react";
 import type { TabIdentity } from "weftdb-demo-shared/identity";
 import { resetDemoData, watchDemoReset } from "weftdb-demo-shared/reset";
 import {
@@ -550,17 +550,8 @@ function IssueRow({
 }
 
 function TitleField({ db, issue }: { readonly db: IssueDatabase; readonly issue: IssueView }): ReactNode {
-  const field = useBufferedField(issue.rowUid, "title", issue.title, (title) => setIssueTitle(db, issue.rowUid, title));
-  return (
-    <input
-      className="issue-title"
-      value={field.value}
-      aria-label={`Title of ${issue.title}`}
-      onChange={(event) => field.onChange(event.target.value)}
-      onFocus={field.onFocus}
-      onBlur={field.onBlur}
-    />
-  );
+  const field = useTextField(issue.title, (title) => accept(setIssueTitle(db, issue.rowUid, title)));
+  return <input className="issue-title" aria-label={`Title of ${issue.title}`} {...field} />;
 }
 
 /**
@@ -624,17 +615,14 @@ function Detail({
 }
 
 function Body({ db, issue }: { readonly db: IssueDatabase; readonly issue: IssueView }): ReactNode {
-  const field = useBufferedField(issue.rowUid, "body", issue.body, (body) => setIssueBody(db, issue.rowUid, body));
+  const field = useTextField(issue.body, (body) => accept(setIssueBody(db, issue.rowUid, body)));
   return (
     <div className={issue.conflicted ? "body conflicted" : "body"}>
       <textarea
-        value={field.value}
         rows={Math.max(3, field.value.split("\n").length)}
         placeholder="The issue body merges line by line, so two tabs can write here at once."
         aria-label={`Body of ${issue.title}`}
-        onChange={(event) => field.onChange(event.target.value)}
-        onFocus={field.onFocus}
-        onBlur={field.onBlur}
+        {...field}
       />
       {hasConflictMarkers(issue.body) ? (
         <p className="hint bad">
@@ -913,89 +901,6 @@ function useModal(dialog: RefObject<HTMLDialogElement | null>, onClosed?: () => 
       const outside =
         event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
       if (outside) close();
-    },
-  };
-}
-/** How long a field waits after the last keystroke before it becomes a transaction. */
-const COMMIT_IDLE_MS = 600;
-
-// `Diff3EditorBuffer` keys held edits by address, and this hook is asked about
-// one row at a time, so the table is a constant.
-const ISSUES = "issues" as Parameters<Diff3EditorBuffer["receiveRemote"]>[0]["tableName"];
-type FieldNameOf = Parameters<Diff3EditorBuffer["receiveRemote"]>[0]["fieldName"];
-
-/**
- * A text field that behaves the way a text field has to in a syncing app.
- *
- * Typing is local until you pause, so a whole word becomes one transaction
- * instead of one per keystroke. A value arriving from another tab while you
- * are typing is held by `Diff3EditorBuffer` until you leave the field, so
- * nothing rewrites the text under your caret mid-word.
- */
-function useBufferedField(
-  rowUid: RowUid,
-  field: string,
-  value: string,
-  commit: (next: string) => Promise<void>,
-): {
-  readonly value: string;
-  readonly onChange: (next: string) => void;
-  readonly onFocus: () => void;
-  readonly onBlur: () => void;
-} {
-  const [draft, setDraft] = useState(value);
-  const committed = useRef(value);
-  const buffer = useRef(new Diff3EditorBuffer());
-  const idle = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(() => {
-    for (const edit of buffer.current.receiveRemote({
-      tableName: ISSUES,
-      rowUid,
-      fieldName: field as FieldNameOf,
-      value,
-    })) {
-      committed.current = edit.value;
-      setDraft(edit.value);
-    }
-  }, [value, rowUid, field]);
-
-  useEffect(
-    () => () => {
-      if (idle.current !== undefined) clearTimeout(idle.current);
-    },
-    [],
-  );
-
-  const send = (next: string): void => {
-    if (idle.current !== undefined) clearTimeout(idle.current);
-    if (next === committed.current) return;
-    committed.current = next;
-    // A keystroke becomes a transaction once the typing stops, and the row can
-    // go in between, deleted here or deleted elsewhere and pulled in. The
-    // intent is still authored, and §5.19 reconciles the whole transaction
-    // against what the next pull says.
-    accept(commit(next));
-  };
-
-  return {
-    value: draft,
-    onChange: (next) => {
-      setDraft(next);
-      if (idle.current !== undefined) clearTimeout(idle.current);
-      idle.current = setTimeout(() => send(next), COMMIT_IDLE_MS);
-    },
-    onFocus: () => buffer.current.focus(),
-    onBlur: () => {
-      const edited = draft !== committed.current;
-      send(draft);
-      const held = buffer.current.blur();
-      // Nothing of your own to keep, so whatever arrived while you were here applies now.
-      const last = held.at(-1);
-      if (!edited && last !== undefined) {
-        committed.current = last.value;
-        setDraft(last.value);
-      }
     },
   };
 }

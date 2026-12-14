@@ -15,7 +15,15 @@ import { afterEach, expect, test } from "vitest";
 import { Component, createElement, act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
-import { conflictsIn, useWeft, useWeftDatabase, useWeftQueryContext, useWeftStatus, WeftProvider } from "weftdb-react";
+import {
+  useTextField,
+  useWeft,
+  useWeftDatabase,
+  useWeftQueryContext,
+  useWeftStatus,
+  WeftProvider,
+  type TextFieldProps,
+} from "weftdb-react";
 import { configureClient, sqlite, type SchemaShape, type SyncStatus, type WeftDatabase } from "weftdb/client";
 import {
   compileOnlyKysely,
@@ -31,7 +39,7 @@ import {
 } from "weftdb/client/query";
 import { buildSchemaDescriptor } from "weftdb/schema";
 import { defineSchema, S } from "weftdb/codegen/dsl";
-import type { Epoch, RelaySeq, RowUid, ScopeId, WriterId } from "weftdb/core/protocol";
+import type { Epoch, RelaySeq, ScopeId, WriterId } from "weftdb/core/protocol";
 import { openSqliteExecutor } from "weftdb/relay/storage/node-sqlite";
 import { asyncSqlExecutor } from "weftdb/shared/sql/executor";
 
@@ -384,47 +392,6 @@ test("a status whose only movement is an outstanding phase still re-renders", as
 });
 
 // ===========================================================================
-// conflictsIn
-// ===========================================================================
-
-const CONFLICTED = "<<<<<<< WEFT_LOCAL\nmine\n=======\ntheirs\n>>>>>>> WEFT_REMOTE";
-
-function materialized(rowUid: string, fields: Readonly<Record<string, unknown>>): MaterializedRow {
-  return {
-    rowUid: rowUid as RowUid,
-    fields: new Map(Object.entries(fields).map(([name, value]) => [name as FieldName, value])),
-  };
-}
-
-test("conflictsIn reports the fields still holding diff3 markers", () => {
-  const clean = materialized("clean", { notes: "no markers here" });
-  const conflicted = materialized("conflicted", { title: "a title", notes: CONFLICTED });
-
-  const found = conflictsIn([clean, conflicted]);
-
-  expect(found.map((record) => `${String(record.row.rowUid)}.${record.field}`)).toEqual(["conflicted.notes"]);
-  expect(found[0]?.value).toBe(CONFLICTED);
-});
-
-test("conflictsIn passes over fields that are not text", () => {
-  const row = materialized("row-1", {
-    done: true,
-    due_at: 17,
-    notes: null,
-    payload: { text: CONFLICTED },
-    list: [CONFLICTED],
-  });
-
-  expect(conflictsIn([row])).toEqual([]);
-});
-
-test("conflictsIn reports one record per conflicted field, not per row", () => {
-  const row = materialized("row-1", { notes: CONFLICTED, summary: CONFLICTED, title: "clean" });
-
-  expect(conflictsIn([row]).map((record) => record.field)).toEqual(["notes", "summary"]);
-});
-
-// ===========================================================================
 // A generated watch, bound through useWeft, against a real database
 // ===========================================================================
 
@@ -576,4 +543,79 @@ test("unmounting the last reader hands the watch back", async () => {
 
   await view.unmount();
   expect(context.select(notesQuery)).toBeUndefined();
+});
+
+// ===========================================================================
+// useTextField
+// ===========================================================================
+
+let field: TextFieldProps | undefined;
+
+function Field(props: { readonly value: string; readonly save: (value: string) => void }): ReactNode {
+  field = useTextField(props.value, props.save, { saveAfterMs: 20 });
+  return createElement("span", null, field.value);
+}
+
+function textField(value: string, saved: string[]): ReactNode {
+  return createElement(Field, { value, save: (next: string) => saved.push(next) });
+}
+
+async function onField(action: (props: TextFieldProps) => void): Promise<void> {
+  await act(async () => {
+    if (field === undefined) throw new Error("the field never rendered");
+    action(field);
+  });
+}
+
+test("a value that arrives without focus is shown at once", async () => {
+  const saved: string[] = [];
+  const view = await render(textField("first", saved));
+  await view.rerender(textField("second", saved));
+  expect(view.text()).toBe("second");
+  expect(saved).toEqual([]);
+});
+
+test("a value that arrives during focus is held until blur, when nothing was typed", async () => {
+  const saved: string[] = [];
+  const view = await render(textField("first", saved));
+  await onField((props) => props.onFocus());
+  await view.rerender(textField("theirs", saved));
+  expect(view.text()).toBe("first");
+  await onField((props) => props.onBlur());
+  expect(view.text()).toBe("theirs");
+  expect(saved).toEqual([]);
+});
+
+test("typed text survives blur over a value held during focus, and is saved once", async () => {
+  const saved: string[] = [];
+  const view = await render(textField("first", saved));
+  await onField((props) => props.onFocus());
+  await view.rerender(textField("theirs", saved));
+  await onField((props) => props.onChange({ target: { value: "mine" } }));
+  await onField((props) => props.onBlur());
+  expect(view.text()).toBe("mine");
+  expect(saved).toEqual(["mine"]);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+  expect(saved).toEqual(["mine"]);
+});
+
+test("typing saves the latest text once the pause has passed", async () => {
+  const saved: string[] = [];
+  await render(textField("", saved));
+  await onField((props) => props.onFocus());
+  await onField((props) => props.onChange({ target: { value: "m" } }));
+  await onField((props) => props.onChange({ target: { value: "mi" } }));
+  await settle(() => saved.length > 0, "nothing was saved after the pause");
+  expect(saved).toEqual(["mi"]);
+});
+
+test("unmounting saves text that was typed but not saved yet", async () => {
+  const saved: string[] = [];
+  const view = await render(textField("", saved));
+  await onField((props) => props.onFocus());
+  await onField((props) => props.onChange({ target: { value: "unsaved" } }));
+  await view.unmount();
+  expect(saved).toEqual(["unsaved"]);
 });

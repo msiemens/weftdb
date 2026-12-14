@@ -55,10 +55,7 @@ export {
   type Ranked,
 } from "./rank.ts";
 
-// A text editor over a synchronized field needs somewhere to hold an arriving
-// value while the caret is in the box. Application-facing for the same reason
-// `hasConflictMarkers` is.
-export { Diff3EditorBuffer, type BufferedRemoteEdit } from "./editor.ts";
+export { TextFieldBuffer } from "./editor.ts";
 
 export type {
   ChangeCause,

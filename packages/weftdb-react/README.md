@@ -109,10 +109,20 @@ export function StatusBar(): ReactNode {
 }
 ```
 
+## Text fields
+
+`useTextField(value, save, { saveAfterMs })` returns `value`, `onChange`, `onFocus` and `onBlur` to
+spread onto an `<input>` or `<textarea>`. A value arriving from another device while the field has
+focus is held until blur, so the text never moves under the caret. Typed text is saved once typing
+pauses (600 ms by default), on blur, when the page is hidden, and on unmount.
+
+```tsx
+const field = useTextField(todo.notes, (notes) => void setTodos(db, todo.rowUid, "notes", notes));
+return <textarea {...field} />;
+```
+
 ## Conflicts
 
 Two devices editing the same lines of a `merge: "diff3"` field leave marker syntax in the text
-itself, and nothing else records that the row is in that state. `conflictsIn(rows)` walks a list of
-`MaterializedRow` and returns the row, field and value of every field that still holds markers. It
-is a plain function over rows the caller already has, so it subscribes to nothing and works outside
-React; `hasConflictMarkers` from `weftdb/client` answers the same question for one decoded field.
+itself, and nothing else records that the row is in that state. `hasConflictMarkers` from
+`weftdb/client` checks one decoded field for markers.

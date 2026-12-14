@@ -10,8 +10,8 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Diff3EditorBuffer, MutationError, type RowUid, type SyncStatus } from "weftdb/client";
-import { useWeft, useWeftStatus } from "weftdb-react";
+import { MutationError, type SyncStatus } from "weftdb/client";
+import { useTextField, useWeft, useWeftStatus } from "weftdb-react";
 import type { TabIdentity } from "weftdb-demo-shared/identity";
 import { resetDemoData, watchDemoReset } from "weftdb-demo-shared/reset";
 import {
@@ -339,31 +339,19 @@ async function accept(write: Promise<unknown>): Promise<void> {
 }
 
 function TitleField({ db, todo }: { readonly db: TodoDatabase; readonly todo: TodoView }): ReactNode {
-  const field = useBufferedField(todo.rowUid, todo.title, (title) => renameTodo(db, todo.rowUid, title));
-  return (
-    <input
-      className="todo-title"
-      value={field.value}
-      aria-label={`Title of ${todo.title}`}
-      onChange={(event) => field.onChange(event.target.value)}
-      onFocus={field.onFocus}
-      onBlur={field.onBlur}
-    />
-  );
+  const field = useTextField(todo.title, (title) => void accept(renameTodo(db, todo.rowUid, title)));
+  return <input className="todo-title" aria-label={`Title of ${todo.title}`} {...field} />;
 }
 
 function Notes({ db, todo }: { readonly db: TodoDatabase; readonly todo: TodoView }): ReactNode {
-  const field = useBufferedField(todo.rowUid, todo.notes, (notes) => setTodoNotes(db, todo.rowUid, notes));
+  const field = useTextField(todo.notes, (notes) => void accept(setTodoNotes(db, todo.rowUid, notes)));
   return (
     <div className={todo.conflicted ? "notes conflicted" : "notes"}>
       <textarea
-        value={field.value}
         rows={Math.max(3, field.value.split("\n").length)}
         placeholder="Notes merge line by line, so two tabs can write here at once."
         aria-label={`Notes for ${todo.title}`}
-        onChange={(event) => field.onChange(event.target.value)}
-        onFocus={field.onFocus}
-        onBlur={field.onBlur}
+        {...field}
       />
       {todo.conflicted ? (
         <p className="hint bad">
@@ -560,77 +548,3 @@ function ResetData(): ReactNode {
 const RESET_ARM_MS = 4000;
 /** How long the guide's closing animation runs, in step with the stylesheet. */
 const GUIDE_CLOSE_MS = 130;
-/** How long a field waits after the last keystroke before it becomes a transaction. */
-const COMMIT_IDLE_MS = 600;
-
-/**
- * A text field that behaves the way a text field has to in a syncing app.
- *
- * Typing is local until you pause, so a word is one transaction instead of
- * six. A value arriving from another tab while you are typing is held by
- * `Diff3EditorBuffer` until you leave the field, so nothing rewrites the text
- * under your caret mid-word.
- */
-function useBufferedField(
-  rowUid: RowUid,
-  value: string,
-  commit: (next: string) => Promise<void>,
-): {
-  readonly value: string;
-  readonly onChange: (next: string) => void;
-  readonly onFocus: () => void;
-  readonly onBlur: () => void;
-} {
-  const [draft, setDraft] = useState(value);
-  const committed = useRef(value);
-  const buffer = useRef(new Diff3EditorBuffer());
-  const idle = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(() => {
-    for (const edit of buffer.current.receiveRemote({ tableName: TODOS, rowUid, fieldName: NOTES, value })) {
-      committed.current = edit.value;
-      setDraft(edit.value);
-    }
-  }, [value, rowUid]);
-
-  useEffect(
-    () => () => {
-      if (idle.current !== undefined) clearTimeout(idle.current);
-    },
-    [],
-  );
-
-  const send = (next: string): void => {
-    if (idle.current !== undefined) clearTimeout(idle.current);
-    if (next === committed.current) return;
-    committed.current = next;
-    void accept(commit(next));
-  };
-
-  return {
-    value: draft,
-    onChange: (next) => {
-      setDraft(next);
-      if (idle.current !== undefined) clearTimeout(idle.current);
-      idle.current = setTimeout(() => send(next), COMMIT_IDLE_MS);
-    },
-    onFocus: () => buffer.current.focus(),
-    onBlur: () => {
-      const edited = draft !== committed.current;
-      send(draft);
-      const held = buffer.current.blur();
-      // Nothing of your own to keep, so whatever arrived while you were here
-      // applies now.
-      const last = held.at(-1);
-      if (!edited && last !== undefined) {
-        committed.current = last.value;
-        setDraft(last.value);
-      }
-    },
-  };
-}
-
-// `Diff3EditorBuffer` keys held edits by address, and this hook is only ever
-// asked about one row at a time, so the names are constants.
-const TODOS = "todos" as Parameters<Diff3EditorBuffer["receiveRemote"]>[0]["tableName"];
-const NOTES = "notes" as Parameters<Diff3EditorBuffer["receiveRemote"]>[0]["fieldName"];

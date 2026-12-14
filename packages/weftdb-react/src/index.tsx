@@ -17,20 +17,21 @@
  *   every compiled statement.
  * - A `QueryKey` subscription path. Everything goes through the compiled
  *   statement so SharedWorker and page-owned hooks mean the same thing.
- * - A conflicts hook. Finding markers in already-fetched rows is a pure
- *   derivation (`conflictsIn`), usable outside React.
  */
 
-import { createContext, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
-
 import {
-  hasConflictMarkers,
-  sameSyncStatus,
-  type SchemaShape,
-  type SyncStatus,
-  type WeftDatabase,
-} from "weftdb/client";
-import { observedStore, type ExternalStore, type MaterializedRow } from "weftdb/client/query";
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+
+import { sameSyncStatus, TextFieldBuffer, type SchemaShape, type SyncStatus, type WeftDatabase } from "weftdb/client";
+import { observedStore, type ExternalStore } from "weftdb/client/query";
 
 /**
  * Subscribes to any Weft store and returns its current value.
@@ -119,24 +120,77 @@ export function useWeftStatus(): SyncStatus {
   return useWeft(store);
 }
 
-export interface ConflictRecord {
-  readonly row: MaterializedRow;
-  readonly field: string;
-  readonly value: string;
+export interface TextFieldOptions {
+  readonly saveAfterMs?: number;
 }
 
-/**
- * Every diff3 field in `rows` that still has merge markers (§4.10).
- *
- * A plain function. It derives from rows the caller already has, so a
- * hook would subscribe to nothing extra. Memoize at the call site if
- * the list is large (`useMemo(() => conflictsIn(notes), [notes])`); a
- * store snapshot is referentially stable across unchanged reads.
- */
-export function conflictsIn(rows: readonly MaterializedRow[]): readonly ConflictRecord[] {
-  return rows.flatMap((row) =>
-    [...row.fields.entries()].flatMap(([field, value]) =>
-      typeof value === "string" && hasConflictMarkers(value) ? [{ row, field: String(field), value }] : [],
-    ),
-  );
+export interface TextFieldProps {
+  readonly value: string;
+  readonly onChange: (event: { readonly target: { readonly value: string } }) => void;
+  readonly onFocus: () => void;
+  readonly onBlur: () => void;
+}
+
+const DEFAULT_SAVE_AFTER_MS = 600;
+
+export function useTextField(
+  value: string,
+  save: (value: string) => void,
+  options: TextFieldOptions = {},
+): TextFieldProps {
+  const saveAfterMs = options.saveAfterMs ?? DEFAULT_SAVE_AFTER_MS;
+  const [draft, setDraft] = useState(value);
+  const latest = useRef({ draft: value, shown: value, save });
+  const buffer = useRef(new TextFieldBuffer());
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  latest.current.save = save;
+
+  const show = (next: string): void => {
+    latest.current.draft = next;
+    latest.current.shown = next;
+    setDraft(next);
+  };
+
+  const flush = (): void => {
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    timer.current = undefined;
+    const { draft: typed, shown } = latest.current;
+    if (typed === shown) return;
+    latest.current.shown = typed;
+    latest.current.save(typed);
+  };
+
+  useEffect(() => {
+    const released = buffer.current.receive(value);
+    if (released !== undefined) show(released);
+  }, [value]);
+
+  useEffect(() => {
+    const onHide = (): void => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      flush();
+    };
+  }, []);
+
+  return {
+    value: draft,
+    onChange: (event) => {
+      const next = event.target.value;
+      latest.current.draft = next;
+      setDraft(next);
+      if (timer.current !== undefined) clearTimeout(timer.current);
+      timer.current = setTimeout(flush, saveAfterMs);
+    },
+    onFocus: () => buffer.current.focus(),
+    onBlur: () => {
+      const typed = latest.current.draft !== latest.current.shown;
+      flush();
+      const held = buffer.current.blur();
+      if (!typed && held !== undefined) show(held);
+    },
+  };
 }
