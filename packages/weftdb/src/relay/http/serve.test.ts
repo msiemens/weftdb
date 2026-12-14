@@ -100,3 +100,31 @@ describe("serveOptionsFromEnv WEFT_TOKENS parsing", () => {
     expect(auth.authorizedScopes).toEqual(new Set(["scope1", "scope2"]));
   });
 });
+
+describe("serveOptionsFromEnv JWT errors", () => {
+  it("reports only what is wrong with a JWT configuration, not that tokens are missing", () => {
+    const result = serveOptionsFromEnv({ WEFT_JWT_ALGORITHMS: "HS256", WEFT_JWT_SECRET: "short" });
+    expect(result.ok ? [] : result.errors).toEqual(["WEFT_JWT_SECRET must be at least 32 bytes for HS256"]);
+  });
+
+  it("keeps a valid JWT configuration when another setting is wrong", () => {
+    const result = serveOptionsFromEnv({
+      WEFT_JWT_ALGORITHMS: "HS256",
+      WEFT_JWT_SECRET: "x".repeat(32),
+      WEFT_PORT: "not-a-port",
+    });
+    expect(result.ok ? [] : result.errors).toEqual(["WEFT_PORT is not a port: not-a-port"]);
+  });
+});
+
+describe("serveOptionsFromEnv WEFT_HOST", () => {
+  it("listens on this machine only unless a host is given", () => {
+    const result = serveOptionsFromEnv(envWithTokens("tok:bob:scope1"));
+    expect(result.ok && result.options.host).toBe("127.0.0.1");
+  });
+
+  it("listens where WEFT_HOST says", () => {
+    const result = serveOptionsFromEnv({ ...envWithTokens("tok:bob:scope1"), WEFT_HOST: "0.0.0.0" });
+    expect(result.ok && result.options.host).toBe("0.0.0.0");
+  });
+});

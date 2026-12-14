@@ -100,6 +100,13 @@ export function withHealthCheck(
   };
 }
 
+function boundAddressOf(http: Server, host: string): string {
+  const address = http.address();
+  const shown = host.includes(":") ? `[${host}]` : host;
+  if (address === null || typeof address === "string") return shown;
+  return `${shown}:${address.port}`;
+}
+
 function addressOf(http: Server, host: string): string {
   const address = http.address();
   if (address === null || typeof address === "string") return `http://${host}`;
@@ -134,6 +141,7 @@ export interface ServeOptions {
 
 export interface RunningRelay {
   readonly url: string;
+  readonly address: string;
   /** What the startup line reports as this relay's storage. */
   readonly storage: string;
   readonly runtime: RelayRuntime<string>;
@@ -236,14 +244,16 @@ export async function startRelay(options: ServeOptions): Promise<RunningRelay> {
   }
 
   const url = addressOf(http, options.host);
+  const address = boundAddressOf(http, options.host);
   logger.info("relay_started", {
-    url,
+    address,
     storage: opened.storage,
     authMode: options.authMode ?? "custom",
   });
 
   return {
     url,
+    address,
     storage: opened.storage,
     runtime,
     sockets,
@@ -252,7 +262,7 @@ export async function startRelay(options: ServeOptions): Promise<RunningRelay> {
       sockets.close();
       await new Promise<void>((resolve, reject) => http.close((error) => (error ? reject(error) : resolve())));
       opened.close();
-      logger.info("relay_stopped", { url });
+      logger.info("relay_stopped", { address });
     },
   };
 }
@@ -324,12 +334,12 @@ export function serveOptionsFromEnv(env: Readonly<Record<string, string | undefi
   const keepaliveMs = numberFromEnv(env, "WEFT_KEEPALIVE_MS", errors);
   const gcIntervalMs = numberFromEnv(env, "WEFT_GC_INTERVAL_MS", errors);
 
-  const jwt = jwtOptionsFromEnv(env, errors);
+  const jwt = jwtConfigFromEnv(env, errors);
   const tokens = new Map<string, AuthContext>();
   const raw = env["WEFT_TOKENS"]?.trim() ?? "";
-  if (jwt !== undefined && raw.length > 0) {
+  if (jwt.kind !== "absent" && raw.length > 0) {
     errors.push("WEFT_TOKENS and WEFT_JWT_* are both set; use one or the other");
-  } else if (jwt !== undefined) {
+  } else if (jwt.kind !== "absent") {
     // JWT configured; static token table is optional.
   } else if (raw.length === 0) {
     errors.push("WEFT_TOKENS is required, as `token:subject:scope1|scope2` entries separated by commas");
@@ -355,10 +365,10 @@ export function serveOptionsFromEnv(env: Readonly<Record<string, string | undefi
   return {
     ok: true,
     options: {
-      host: env["WEFT_HOST"]?.trim() || "0.0.0.0",
+      host: env["WEFT_HOST"]?.trim() || "127.0.0.1",
       port,
-      authenticator: jwt !== undefined ? jwtAuthenticator(jwt) : staticTokenAuthenticator(tokens),
-      authMode: jwt !== undefined ? "jwt" : "static-token",
+      authenticator: jwt.kind === "configured" ? jwtAuthenticator(jwt.options) : staticTokenAuthenticator(tokens),
+      authMode: jwt.kind === "configured" ? "jwt" : "static-token",
       ...(databasePath.length === 0 ? {} : { databasePath }),
       ...(keepaliveMs === undefined ? {} : { keepaliveMs }),
       ...(gcIntervalMs === undefined ? {} : { gcIntervalMs }),
@@ -381,17 +391,20 @@ function numberFromEnv(
   return value;
 }
 
-function jwtOptionsFromEnv(
-  env: Readonly<Record<string, string | undefined>>,
-  errors: string[],
-): JwtAuthenticatorOptions | undefined {
+type JwtConfig =
+  | { readonly kind: "absent" }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "configured"; readonly options: JwtAuthenticatorOptions };
+
+function jwtConfigFromEnv(env: Readonly<Record<string, string | undefined>>, errors: string[]): JwtConfig {
   const algorithms = (env["WEFT_JWT_ALGORITHMS"]?.trim() ?? "")
     .split(",")
     .map((value) => value.trim())
     .filter((value) => value.length > 0);
   const secret = emptyToUndefined(env["WEFT_JWT_SECRET"]?.trim());
   const publicKey = emptyToUndefined(env["WEFT_JWT_PUBLIC_KEY"]?.trim());
-  if (algorithms.length === 0 && secret === undefined && publicKey === undefined) return undefined;
+  if (algorithms.length === 0 && secret === undefined && publicKey === undefined) return { kind: "absent" };
+  const errorsBefore = errors.length;
 
   if (algorithms.length === 0) {
     errors.push("WEFT_JWT_ALGORITHMS is required when a JWT key is set, e.g. RS256 or HS256");
@@ -424,16 +437,19 @@ function jwtOptionsFromEnv(
   if (secret !== undefined && Buffer.byteLength(secret, "utf8") < requiredSecretBytes) {
     errors.push(`WEFT_JWT_SECRET must be at least ${requiredSecretBytes} bytes for ${algorithms.join(", ")}`);
   }
-  if (errors.length > 0) return undefined;
+  if (errors.length > errorsBefore) return { kind: "invalid" };
 
   const key = secret ?? publicKey ?? "";
   const issuer = env["WEFT_JWT_ISSUER"]?.trim();
   const audience = env["WEFT_JWT_AUDIENCE"]?.trim();
   return {
-    keys: () => key,
-    algorithms: algorithms as JwtAlgorithm[],
-    ...(issuer === undefined || issuer.length === 0 ? {} : { issuer }),
-    ...(audience === undefined || audience.length === 0 ? {} : { audience }),
+    kind: "configured",
+    options: {
+      keys: () => key,
+      algorithms: algorithms as JwtAlgorithm[],
+      ...(issuer === undefined || issuer.length === 0 ? {} : { issuer }),
+      ...(audience === undefined || audience.length === 0 ? {} : { audience }),
+    },
   };
 }
 
@@ -514,7 +530,7 @@ const FLAGS: Readonly<Record<string, string>> = {
 
 export const USAGE = `weft relay - the Weft sync relay
 
-  --host <address>              default 0.0.0.0
+  --host <address>              default 127.0.0.1
   --port <number>                default 8787
   --db <path>                   SQLite file holding relay state
   --keepalive-ms <number>       socket ping interval; default 30s, 0 disables it
@@ -567,7 +583,7 @@ export async function main(
     return undefined;
   });
   if (running === undefined) return;
-  process.stdout.write(`weft relay: listening on ${running.url}, storage ${running.storage}\n`);
+  process.stdout.write(`weft relay: listening on ${running.address}, storage ${running.storage}\n`);
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
       void running.close().then(() => process.exit(0));

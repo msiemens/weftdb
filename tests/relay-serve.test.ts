@@ -139,3 +139,19 @@ it("a relay with no database file reports an in-memory store and forgets it on r
   const read = await probe(["read", socketUrl(second), join(directory, "reader.db"), SCOPE, TOKEN, "kept", "4000"]);
   expect(read.code).not.toBe(0);
 });
+
+it("a relay bound to every interface reports that address, and a URL a client on this machine can reach", async () => {
+  const running = await startRelay({
+    host: "0.0.0.0",
+    port: 0,
+    authenticator: staticTokenAuthenticator(new Map()),
+    logger: silent,
+    keepaliveMs: 0,
+    gcIntervalMs: 0,
+  });
+  cleanups.push(() => running.close().catch(() => undefined));
+  const port = new URL(running.url).port;
+
+  expect(running.address).toBe(`0.0.0.0:${port}`);
+  expect((await fetch(`${running.url}/health`)).ok).toBe(true);
+});
