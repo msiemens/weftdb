@@ -3,8 +3,8 @@
  * statements the page reads, the writes it makes, and the tracker a first
  * visit arrives at.
  *
- * Row types, decoders, watches, mutators and the relationship lookups come
- * from `src/generated`, which `weft generate` writes from the schema. The
+ * Row types, decoders, watches with their relationship includes, and mutators
+ * come from `src/generated`, which `weft generate` writes from the schema. The
  * database, the worker holding it and the sync session come from
  * `openDemoDatabase`.
  *
@@ -55,13 +55,6 @@ import {
 export type { CommentsRow, IssuesRow, ProjectsRow };
 export type IssueDatabase = WeftDatabase<AppSchema>;
 
-export {
-  comments_issueRelation,
-  issues_commentsRelation,
-  issues_projectRelation,
-  projects_issuesRelation,
-} from "./generated/relationships.ts";
-
 /**
  * The statuses an issue moves between, in the order the button cycles them.
  * `status` is an `S.enum`, so the row type is the union and this list has to
@@ -81,12 +74,17 @@ export function nextStatus(status: IssuesRow["status"]): Status {
 // Rows, plus what only the client knows
 // ===========================================================================
 
-export interface ProjectView extends ProjectsRow {
+type RowOf<Store> = Store extends ExternalStore<readonly (infer Row)[] | undefined> ? Row : never;
+
+export type ProjectWithIssues = RowOf<ReturnType<typeof projectsStore>>;
+export type IssueWithRelations = RowOf<ReturnType<typeof issuesStore>>;
+
+export interface ProjectView extends ProjectWithIssues {
   /** Local work no relay has acknowledged, read off `_weft_dirty` (§2.12). */
   readonly dirty: boolean;
 }
 
-export interface IssueView extends IssuesRow {
+export interface IssueView extends IssueWithRelations {
   readonly dirty: boolean;
   /** The body holds diff3 markers (§4.10), so two tabs edited one line while apart. */
   readonly conflicted: boolean;
@@ -96,11 +94,11 @@ export interface CommentView extends CommentsRow {
   readonly dirty: boolean;
 }
 
-export function projectView(row: ProjectsRow, dirty: ReadonlySet<string>): ProjectView {
+export function projectView(row: ProjectWithIssues, dirty: ReadonlySet<string>): ProjectView {
   return { ...row, dirty: dirty.has(String(row.rowUid)) };
 }
 
-export function issueView(row: IssuesRow, dirty: ReadonlySet<string>): IssueView {
+export function issueView(row: IssueWithRelations, dirty: ReadonlySet<string>): IssueView {
   return {
     ...row,
     dirty: dirty.has(String(row.rowUid)),
@@ -113,8 +111,8 @@ export function commentView(row: CommentsRow, dirty: ReadonlySet<string>): Comme
 }
 
 /** Row uids of everything in `rows`, for the `dirty` flags above. */
-export function uidSet(rows: readonly { readonly rowUid: RowUid }[]): ReadonlySet<string> {
-  return new Set(rows.map((row) => String(row.rowUid)));
+export function uidSet(rows: readonly { readonly rowUid: RowUid }[] | undefined): ReadonlySet<string> {
+  return new Set(rows?.map((row) => String(row.rowUid)));
 }
 
 // ===========================================================================
@@ -156,34 +154,43 @@ export async function openIssueApp(window: WindowStorages, overrides?: DemoOpenO
 // Statements
 // ===========================================================================
 
-export function projectsStore(db: IssueDatabase): ExternalStore<readonly ProjectsRow[]> {
-  return watchProjects(db.query, (statement) => statement.orderBy("rank"));
+export function projectsStore(db: IssueDatabase) {
+  return watchProjects(db.query, {
+    query: (statement) => statement.orderBy("rank"),
+    include: { issues: true },
+  });
 }
 
 /**
- * Every issue, in rank order. `rank` orders the whole collection, so the rail
- * and the status filter narrow this list in the page rather than in a
- * statement per project, and one ordering serves both.
+ * Every issue, in rank order, each with its project and its thread. `rank`
+ * orders the whole collection, so the rail and the status filter narrow this
+ * list in the page rather than in a statement per project, and one ordering
+ * serves both.
  */
-export function issuesStore(db: IssueDatabase): ExternalStore<readonly IssuesRow[]> {
-  return watchIssues(db.query, (statement) => statement.orderBy("rank"));
+export function issuesStore(db: IssueDatabase) {
+  return watchIssues(db.query, {
+    query: (statement) => statement.orderBy("rank"),
+    include: { project: true, comments: (statement) => statement.orderBy("rank") },
+  });
 }
 
 /** One issue's thread, narrowed in SQL so only that thread crosses the port. */
-export function commentsStore(db: IssueDatabase, issueId: string): ExternalStore<readonly CommentsRow[]> {
-  return watchComments(db.query, (statement) => statement.where("issue_id", "=", issueId).orderBy("rank"));
+export function commentsStore(db: IssueDatabase, issueId: string): ExternalStore<readonly CommentsRow[] | undefined> {
+  return watchComments(db.query, {
+    query: (statement) => statement.where("issue_id", "=", issueId).orderBy("rank"),
+  });
 }
 
-export function dirtyProjectsStore(db: IssueDatabase): ExternalStore<readonly ProjectsRow[]> {
-  return watchProjects(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+export function dirtyProjectsStore(db: IssueDatabase): ExternalStore<readonly ProjectsRow[] | undefined> {
+  return watchProjects(db.query, { query: (statement) => statement.where("_weft_dirty", "!=", 0) });
 }
 
-export function dirtyIssuesStore(db: IssueDatabase): ExternalStore<readonly IssuesRow[]> {
-  return watchIssues(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+export function dirtyIssuesStore(db: IssueDatabase): ExternalStore<readonly IssuesRow[] | undefined> {
+  return watchIssues(db.query, { query: (statement) => statement.where("_weft_dirty", "!=", 0) });
 }
 
-export function dirtyCommentsStore(db: IssueDatabase): ExternalStore<readonly CommentsRow[]> {
-  return watchComments(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+export function dirtyCommentsStore(db: IssueDatabase): ExternalStore<readonly CommentsRow[] | undefined> {
+  return watchComments(db.query, { query: (statement) => statement.where("_weft_dirty", "!=", 0) });
 }
 
 // ===========================================================================

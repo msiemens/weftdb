@@ -24,14 +24,26 @@ export const schema = defineSchema({
     },
     {
       items: S.hasMany("items", "id", "todoId"),
+      events: S.hasMany("events", S.rowUid, "todoUid"),
     },
   ),
-  items: S.collection({
-    todoId: S.string(),
-    label: S.string(),
-    rank: S.rank({ scope: "todoId" }),
-  }),
-  events: S.log({
-    kind: S.string(),
-  }),
+  items: S.collection(
+    {
+      todoId: S.string(),
+      label: S.string(),
+      rank: S.rank({ scope: "todoId" }),
+    },
+    {
+      todo: S.hasOne("todos", "todoId", "id"),
+    },
+  ),
+  events: S.log(
+    {
+      kind: S.string(),
+      todoUid: S.string(),
+    },
+    {
+      todo: S.hasOne("todos", "todoUid", S.rowUid),
+    },
+  ),
 });

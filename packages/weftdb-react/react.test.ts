@@ -416,7 +416,7 @@ function decodeTitle(row: MaterializedRow): string {
   return typeof title === "string" ? title : "";
 }
 
-function watchNoteTitles(context: QueryContext): ExternalStore<readonly string[]> {
+function watchNoteTitles(context: QueryContext): ExternalStore<readonly string[] | undefined> {
   return mapExternalStore(useWeftQuerySnapshot(context, notesQuery), decodeTitle);
 }
 
@@ -442,7 +442,7 @@ test("a watch bound through useWeft renders the rows a write created", async () 
 
   function Notes(): ReactNode {
     const titles = useWeft(watchNoteTitles(useWeftQueryContext()));
-    return createElement("span", null, titles.join(",") || "empty");
+    return createElement("span", null, titles?.join(",") || "empty");
   }
 
   const view = await render(provided(database, createElement(Boundary, null, createElement(Notes))));
@@ -464,7 +464,7 @@ test("a deleted row leaves the rendered list without the statement naming livene
 
   function Notes(): ReactNode {
     const titles = useWeft(watchNoteTitles(useWeftQueryContext()));
-    return createElement("span", null, titles.join(",") || "empty");
+    return createElement("span", null, titles?.join(",") || "empty");
   }
 
   const view = await render(provided(database, createElement(Boundary, null, createElement(Notes))));
@@ -517,7 +517,7 @@ test("a statement compiled on every render is still one store and one watch", as
       ),
       decodeTitle,
     );
-    return createElement("span", { "data-tick": tick }, useWeft(store).join(",") || "empty");
+    return createElement("span", { "data-tick": tick }, useWeft(store)?.join(",") || "empty");
   }
 
   const view = await render(createElement(Boundary, null, createElement(Notes, { tick: 0 })));
@@ -533,7 +533,7 @@ test("unmounting the last reader hands the watch back", async () => {
 
   function Notes(): ReactNode {
     const titles = useWeft(watchNoteTitles(useWeftQueryContext()));
-    return createElement("span", null, titles.join(",") || "empty");
+    return createElement("span", null, titles?.join(",") || "empty");
   }
 
   const view = await render(provided(database, createElement(Boundary, null, createElement(Notes))));

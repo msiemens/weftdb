@@ -30,7 +30,7 @@ function open(name: string): Promise<TodoApp> {
 function watch(app: TodoApp) {
   const store = todosStore(app.db);
   const stop = store.subscribe(() => undefined);
-  return { rows: () => store.getSnapshot(), stop };
+  return { rows: () => store.getSnapshot() ?? [], stop };
 }
 
 const titles = (rows: readonly TodosRow[]): readonly string[] => rows.map((row) => row.title);

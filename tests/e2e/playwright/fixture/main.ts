@@ -153,7 +153,7 @@ function renderNotes(db: Db, notesEl: HTMLElement, settledEl: HTMLElement) {
 
   const paint = () => {
     notesEl.replaceChildren(
-      ...notes.getSnapshot().map((note) => {
+      ...(notes.getSnapshot() ?? []).map((note) => {
         const li = document.createElement("li");
         li.dataset["testid"] = "note";
         li.dataset["rowuid"] = String(note.rowUid);

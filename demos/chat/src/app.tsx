@@ -38,9 +38,9 @@ export function App({ app }: { readonly app: ChatApp }): ReactNode {
   const deviceRows = useWeft(useMemo(() => devicesStore(db), [db]));
   const status = useWeftStatus();
 
-  const dirty = useMemo(() => new Set(unsent.map((row) => String(row.rowUid))), [unsent]);
-  const messages = useMemo(() => rows.map((row) => messageView(row, identity, dirty)), [rows, identity, dirty]);
-  const devices = presence(deviceRows, identity, useNow(PRESENCE_TICK_MS));
+  const dirty = useMemo(() => new Set(unsent?.map((row) => String(row.rowUid))), [unsent]);
+  const messages = useMemo(() => rows?.map((row) => messageView(row, identity, dirty)), [rows, identity, dirty]);
+  const devices = presence(deviceRows ?? NO_DEVICES, identity, useNow(PRESENCE_TICK_MS));
 
   useHeartbeat(db, identity, deviceRows);
 
@@ -58,6 +58,8 @@ export function App({ app }: { readonly app: ChatApp }): ReactNode {
     </main>
   );
 }
+
+const NO_DEVICES: readonly DevicesRow[] = [];
 
 /** How often the strip re-reads the clock to decide who is still here. */
 const PRESENCE_TICK_MS = 1_000;
@@ -91,17 +93,19 @@ function useNow(intervalMs: number): number {
  * remount and the beat behind it both create, and the strip shows one device
  * twice.
  */
-function useHeartbeat(db: ChatDatabase, identity: TabIdentity, rows: readonly DevicesRow[]): void {
+function useHeartbeat(db: ChatDatabase, identity: TabIdentity, rows: readonly DevicesRow[] | undefined): void {
   const own = useRef<RowUid | null>(null);
   const claiming = useRef<Promise<RowUid> | null>(null);
   // The strip as this render has it, kept for the beat to read. Refs belong to
   // effects and handlers, so the copy is made in one rather than in the body.
-  const strip = useRef<readonly DevicesRow[]>(rows);
+  const strip = useRef<readonly DevicesRow[]>(rows ?? NO_DEVICES);
   useEffect(() => {
-    strip.current = rows;
+    strip.current = rows ?? NO_DEVICES;
   }, [rows]);
+  const loaded = rows !== undefined;
 
   useEffect(() => {
+    if (!loaded) return;
     const beat = async (): Promise<void> => {
       own.current ??= ownDeviceRow(strip.current, identity);
       if (own.current === null) {
@@ -115,7 +119,7 @@ function useHeartbeat(db: ChatDatabase, identity: TabIdentity, rows: readonly De
     tick();
     const timer = setInterval(tick, HEARTBEAT_MS);
     return () => clearInterval(timer);
-  }, [db, identity]);
+  }, [db, identity, loaded]);
 }
 
 function Header({
@@ -263,7 +267,7 @@ function Presence({ devices }: { readonly devices: readonly DeviceView[] }): Rea
   );
 }
 
-function Log({ messages }: { readonly messages: readonly MessageView[] }): ReactNode {
+function Log({ messages }: { readonly messages: readonly MessageView[] | undefined }): ReactNode {
   const log = useRef<HTMLOListElement>(null);
 
   // A message arriving from another tab is only useful once it is on screen,
@@ -273,14 +277,14 @@ function Log({ messages }: { readonly messages: readonly MessageView[] }): React
     const element = log.current;
     if (element === null) return;
     element.scrollTop = element.scrollHeight;
-  }, [messages.length]);
+  }, [messages?.length]);
 
   return (
     <ol className="log" ref={log}>
-      {messages.map((message) => (
+      {messages?.map((message) => (
         <Message key={String(message.rowUid)} message={message} />
       ))}
-      {messages.length === 0 ? (
+      {messages?.length === 0 ? (
         <li className="empty">No messages yet. Say something, then open a second tab.</li>
       ) : null}
     </ol>

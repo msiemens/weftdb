@@ -132,8 +132,22 @@ type FieldDefaults = ReadonlyMap<string, unknown>;
  * §8.21: the default is never persisted.
  */
 class DefaultsTransformer extends OperationNodeTransformer {
-  constructor(private readonly defaults: FieldDefaults) {
+  readonly #inTable: boolean[] = [];
+
+  constructor(
+    private readonly defaults: FieldDefaults,
+    private readonly table: string,
+  ) {
     super();
+  }
+
+  protected override transformSelectQuery(node: Parameters<OperationNodeTransformer["transformSelectQuery"]>[0]) {
+    this.#inTable.push(readTables(node).includes(this.table));
+    try {
+      return super.transformSelectQuery(node);
+    } finally {
+      this.#inTable.pop();
+    }
   }
 
   /**
@@ -153,6 +167,7 @@ class DefaultsTransformer extends OperationNodeTransformer {
   }
 
   #gated(operand: OperationNode): OperationNode {
+    if (this.#inTable.at(-1) !== true) return operand;
     if (!ReferenceNode.is(operand) || !ColumnNode.is(operand.column)) return operand;
     const column = operand.column.column.name;
     const tableNode = operand.table !== undefined && TableNode.is(operand.table) ? operand.table : undefined;
@@ -181,7 +196,8 @@ export function compileOnlyKyselyWithDefaults<DB>(
   required: readonly RequiredColumn[],
 ): Kysely<DB> {
   const defaultsPlugin: KyselyPlugin = {
-    transformQuery: (args: PluginTransformQueryArgs) => new DefaultsTransformer(defaults).transformNode(args.node),
+    transformQuery: (args: PluginTransformQueryArgs) =>
+      new DefaultsTransformer(defaults, table).transformNode(args.node),
     transformResult: (args: PluginTransformResultArgs) => Promise.resolve(args.result),
   };
   const requiredPlugin: KyselyPlugin = {

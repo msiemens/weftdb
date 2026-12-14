@@ -4,11 +4,11 @@
  * binds those stores.
  *
  * Store identity is memoized in the query layer by
- * `(context, ReactiveSqlQuery.cacheKey)` / `(store, decode)`, so
- * `watchNotes(db.query, q => q.where(…))` returns the same store across
- * renders even though it compiles a fresh statement each call. Keying on
- * cache key (the same key `SubscriptionEngine` dedupes on) makes structurally
- * identical statements one subscription. No `useRef`/`useCallback` dance
+ * `(context, ReactiveSqlQuery.cacheKey)` and the include tree's statement
+ * cache keys, so `watchNotes(db.query, { query: (q) => q.where(…) })` returns
+ * the same store across renders even though it compiles a fresh statement
+ * each call. Keying on cache key (the same key `SubscriptionEngine` dedupes
+ * on) makes structurally identical statements one subscription. No `useRef`/`useCallback` dance
  * here; every consumer of the store benefits.
  *
  * Absent:
@@ -38,7 +38,7 @@ import { observedStore, type ExternalStore } from "weftdb/client/query";
  *
  * ```tsx
  * const notes = useWeft(watchNotes(db.query));
- * const pinned = useWeft(watchNotes(db.query, (q) => q.where("pinned", "=", true)));
+ * const pinned = useWeft(watchNotes(db.query, { query: (q) => q.where("pinned", "=", true) }));
  * ```
  *
  * The `useSyncExternalStore` server snapshot is the same reader: a Weft store

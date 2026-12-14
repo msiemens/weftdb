@@ -95,15 +95,40 @@ each returning a `subscribe` / `getSnapshot` pair and running against `db.query`
 ```ts
 import { watchTasks } from "./generated/hooks.ts";
 
-const tasks = watchTasks(db.query, (statement) => statement.where("done", "=", false));
+const tasks = watchTasks(db.query, { query: (statement) => statement.where("done", "=", false) });
 const stop = tasks.subscribe(() => {
-  render(tasks.getSnapshot());
+  render(tasks.getSnapshot() ?? []);
 });
 ```
 
-The callback receives a Kysely builder typed against the generated `Database`, and must hand back
-one that still selects `_weft_row_uid`. `weftdb/client/query` holds `compileOnlyKysely` and
+`getSnapshot` is `undefined` until the first result has loaded, and `[]` once it has and nothing
+matched.
+
+`query` receives a Kysely builder typed against the generated `Database`, and must hand back one
+that still selects `_weft_row_uid`. `weftdb/client/query` holds `compileOnlyKysely` and
 `reactiveSqlQuery` for a statement the generated stores do not cover.
+
+A relationship declared in the schema with `S.hasMany` or `S.hasOne` is read with `include`. Each
+included relationship is one more statement, selecting the target rows whose foreign field is in
+the parent statement's result, and each row of the result carries the included keys:
+
+```ts
+const todos = watchTodos(db.query, {
+  query: (statement) => statement.where("done", "=", false).orderBy("rank").limit(20),
+  include: {
+    events: (statement) => statement.where("kind", "=", "completed").orderBy("created"),
+    comments: { include: { author: true } },
+  },
+});
+```
+
+An include is `true`, a narrowing callback for the target table, or `{ query, include }` to narrow
+it and include further. A `hasMany` reads as `readonly TargetRow[]` and a `hasOne` as
+`TargetRow | undefined`. An include that sets `limit` or `offset` throws when the store is built,
+because a limit would cap the rows across all parents and not per parent. Two calls with equal
+arguments return the same store, which is what lets `useWeft` take the call directly. The snapshot
+stays `undefined` until the parent statement and every include have a result, so a row never
+appears with its relationships half loaded.
 
 ## Storage Worker
 

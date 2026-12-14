@@ -84,8 +84,8 @@ export async function openChatApp(window: WindowStorages, overrides?: DemoOpenOv
 // ===========================================================================
 
 /** The log, oldest first, which is the order the page reads in. */
-export function messagesStore(db: ChatDatabase): ExternalStore<readonly MessagesRow[]> {
-  return watchMessages(db.query, (statement) => statement.orderBy("created"));
+export function messagesStore(db: ChatDatabase): ExternalStore<readonly MessagesRow[] | undefined> {
+  return watchMessages(db.query, { query: (statement) => statement.orderBy("created") });
 }
 
 /**
@@ -99,13 +99,13 @@ export function messagesStore(db: ChatDatabase): ExternalStore<readonly Messages
  * what every heartbeat rewrites, which makes it the one field a stable order
  * cannot read.
  */
-export function devicesStore(db: ChatDatabase): ExternalStore<readonly DevicesRow[]> {
-  return watchDevices(db.query, (statement) => statement.where("label", "!=", "").orderBy("device_id"));
+export function devicesStore(db: ChatDatabase): ExternalStore<readonly DevicesRow[] | undefined> {
+  return watchDevices(db.query, { query: (statement) => statement.where("label", "!=", "").orderBy("device_id") });
 }
 
 /** Messages this device holds unsettled intent for (§2.12). */
-export function unsentMessagesStore(db: ChatDatabase): ExternalStore<readonly MessagesRow[]> {
-  return watchMessages(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+export function unsentMessagesStore(db: ChatDatabase): ExternalStore<readonly MessagesRow[] | undefined> {
+  return watchMessages(db.query, { query: (statement) => statement.where("_weft_dirty", "!=", 0) });
 }
 
 /** Adds what only the client knows to a decoded message. */

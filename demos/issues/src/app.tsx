@@ -34,12 +34,10 @@ import {
   dirtyIssuesStore,
   dirtyProjectsStore,
   issueView,
-  issues_projectRelation,
   issuesStore,
   moveIssue,
   nextStatus,
   projectView,
-  projects_issuesRelation,
   projectsStore,
   removeIssue,
   removeProject,
@@ -73,10 +71,10 @@ export function App({ app }: { readonly app: IssueApp }): ReactNode {
   const status = useWeftStatus();
 
   const projects = useMemo(
-    () => projectRows.map((row) => projectView(row, dirtyProjects)),
+    () => (projectRows ?? []).map((row) => projectView(row, dirtyProjects)),
     [projectRows, dirtyProjects],
   );
-  const issues = useMemo(() => issueRows.map((row) => issueView(row, dirtyIssues)), [issueRows, dirtyIssues]);
+  const issues = useMemo(() => (issueRows ?? []).map((row) => issueView(row, dirtyIssues)), [issueRows, dirtyIssues]);
 
   // The seed decides once per scope and waits on a sync to do it, so it reads
   // the count from watches of its own instead of from this render. Depending
@@ -86,7 +84,7 @@ export function App({ app }: { readonly app: IssueApp }): ReactNode {
     const projects = projectsStore(db);
     const issues = issuesStore(db);
     const stops = [projects.subscribe(() => undefined), issues.subscribe(() => undefined)];
-    const count = (): number => projects.getSnapshot().length + issues.getSnapshot().length;
+    const count = (): number => (projects.getSnapshot()?.length ?? 0) + (issues.getSnapshot()?.length ?? 0);
     void seedTracker(app, window.localStorage, count).finally(() => {
       for (const stop of stops) stop();
     });
@@ -122,7 +120,6 @@ export function App({ app }: { readonly app: IssueApp }): ReactNode {
           db={db}
           identity={identity}
           projects={projects}
-          issues={issues}
           selected={project?.id}
           onSelect={setFilter}
           only={only}
@@ -137,7 +134,6 @@ export function App({ app }: { readonly app: IssueApp }): ReactNode {
                 db={db}
                 identity={identity}
                 issue={row}
-                projects={projects}
                 index={index}
                 rows={shown}
                 issues={issues}
@@ -146,7 +142,7 @@ export function App({ app }: { readonly app: IssueApp }): ReactNode {
               />
             ))}
           </ol>
-          {shown.length === 0 ? (
+          {projectRows !== undefined && issueRows !== undefined && shown.length === 0 ? (
             <p className="empty">
               {projects.length === 0
                 ? "No projects yet. Add one on the left, then file an issue against it."
@@ -156,7 +152,7 @@ export function App({ app }: { readonly app: IssueApp }): ReactNode {
         </section>
       </div>
       {issue === undefined ? null : (
-        <Detail db={db} identity={identity} issue={issue} projects={projects} onClose={() => setOpenIssue(undefined)} />
+        <Detail db={db} identity={identity} issue={issue} onClose={() => setOpenIssue(undefined)} />
       )}
       <Guide />
     </main>
@@ -307,7 +303,6 @@ function Rail({
   db,
   identity,
   projects,
-  issues,
   selected,
   onSelect,
   only,
@@ -316,16 +311,12 @@ function Rail({
   readonly db: IssueDatabase;
   readonly identity: TabIdentity;
   readonly projects: readonly ProjectView[];
-  readonly issues: readonly IssueView[];
   readonly selected: string | undefined;
   readonly onSelect: (id: string | undefined) => void;
   readonly only: Status | undefined;
   readonly onOnly: (status: Status | undefined) => void;
 }): ReactNode {
   const [name, setName] = useState("");
-  // `weft generate` indexes the rows it is given and hands back a lookup, so
-  // a rail count costs a lookup per project instead of a scan per project.
-  const issuesOfProject = useMemo(() => projects_issuesRelation(issues), [issues]);
   const add = (): void => {
     const trimmed = name.trim();
     if (trimmed === "") return;
@@ -354,7 +345,7 @@ function Rail({
               onClick={() => onSelect(project.id)}
             >
               <span className="project-name">{project.name}</span>
-              <span className="count">{issuesOfProject(project).length}</span>
+              <span className="count">{project.issues.length}</span>
             </button>
             <button
               type="button"
@@ -460,7 +451,6 @@ function IssueRow({
   db,
   identity,
   issue,
-  projects,
   index,
   rows,
   issues,
@@ -470,7 +460,6 @@ function IssueRow({
   readonly db: IssueDatabase;
   readonly identity: TabIdentity;
   readonly issue: IssueView;
-  readonly projects: readonly ProjectView[];
   readonly index: number;
   /** The list this row is in, which is what the arrows move it within. */
   readonly rows: readonly IssueView[];
@@ -481,9 +470,8 @@ function IssueRow({
 }): ReactNode {
   // The `hasOne` back to the project. A row can name a project this device has
   // not synced yet, which is why the name has a fallback.
-  const owner = useMemo(() => issues_projectRelation(projects), [projects])(issue);
-  const thread = useWeft(useMemo(() => commentsStore(db, issue.id), [db, issue.id]));
-  const count = thread.length;
+  const owner = issue.project;
+  const count = issue.comments.length;
 
   return (
     <li className={open ? "issue open" : "issue"}>
@@ -563,24 +551,22 @@ function Detail({
   db,
   identity,
   issue,
-  projects,
   onClose,
 }: {
   readonly db: IssueDatabase;
   readonly identity: TabIdentity;
   readonly issue: IssueView;
-  readonly projects: readonly ProjectView[];
   readonly onClose: () => void;
 }): ReactNode {
   const dialog = useRef<HTMLDialogElement>(null);
   const modal = useModal(dialog, onClose);
   const heading = useId();
-  const owner = useMemo(() => issues_projectRelation(projects), [projects])(issue);
+  const owner = issue.project;
   // The thread is narrowed in SQL, so only this issue's comments cross the
-  // port. `issues_commentsRelation` is what would join them in memory instead.
+  // port.
   const rows = useWeft(useMemo(() => commentsStore(db, issue.id), [db, issue.id]));
   const dirty = uidSet(useWeft(useMemo(() => dirtyCommentsStore(db), [db])));
-  const thread = useMemo(() => rows.map((row) => commentView(row, dirty)), [rows, dirty]);
+  const thread = useMemo(() => (rows ?? []).map((row) => commentView(row, dirty)), [rows, dirty]);
 
   // The dialog only exists while an issue is open, decided by the row's own control, so the
   // effect opens it as soon as it mounts.
@@ -605,8 +591,8 @@ function Detail({
           <Comment key={comment.id} comment={comment} />
         ))}
       </ol>
-      {thread.length === 0 ? <p className="hint">No comments on this issue yet.</p> : null}
-      <CommentComposer db={db} identity={identity} issue={issue} thread={rows} />
+      {rows?.length === 0 ? <p className="hint">No comments on this issue yet.</p> : null}
+      <CommentComposer db={db} identity={identity} issue={issue} thread={rows ?? []} />
       <button type="button" className="primary modal-close" onClick={modal.close}>
         Close
       </button>

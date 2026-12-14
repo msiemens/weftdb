@@ -14,6 +14,7 @@ import { generateClientDdl, generateClientIndexDdl, lintAdditiveEvolution, quote
 import { generate } from "weftdb/codegen/generate";
 import {
   assertSchemaDefinition,
+  joinFieldFault,
   parseIdentity,
   type CollectionDefinition,
   type SchemaDefinition,
@@ -194,11 +195,13 @@ function relationshipWarnings(schema: SchemaDefinition): readonly string[] {
         warnings.push(`${path} references missing table ${relationship.table}`);
         continue;
       }
-      if (!Object.hasOwn(collection.fields, relationship.localField)) {
-        warnings.push(`${path} references missing field ${name}.${relationship.localField}`);
-      }
-      if (!Object.hasOwn(target.fields, relationship.foreignField)) {
-        warnings.push(`${path} references missing field ${relationship.table}.${relationship.foreignField}`);
+      for (const [table, definition, field] of [
+        [name, collection, relationship.localField],
+        [relationship.table, target, relationship.foreignField],
+      ] as const) {
+        const fault = joinFieldFault(definition, field);
+        if (fault === "undeclared") warnings.push(`${path} references missing field ${table}.${field}`);
+        if (fault === "defaulted") warnings.push(`${path} joins on ${table}.${field}, which declares a default`);
       }
     }
   }

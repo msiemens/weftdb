@@ -22,11 +22,11 @@ The schema declares four relationships:
 | `issues.comments` | `hasMany` | the comment count on each issue row, and the thread in the detail view |
 | `comments.issue`  | `hasOne`  | declared for the reverse lookup; the page does not read it             |
 
-`weft generate` writes one accessor per relationship into `src/generated/relationships.ts`.
-`projects_issuesRelation(issues)` indexes the rows a watch returned by the field the join names and
-returns a lookup, which `src/app.tsx` memoises and calls per row. No foreign key is written down
-anywhere on the page, and the accessor keeps the row type, so a lookup against `IssueView[]` yields
-`IssueView[]` rather than the bare generated row.
+The generated `watchProjects` and `watchIssues` take an `include` naming the relationships to read.
+`projectsStore` includes `issues`, and `issuesStore` includes `project` and `comments`, so each
+row of the result carries `issues`, or `project` and `comments`, already joined. Each include is one
+more statement selecting the target rows whose foreign field is in the parent statement's result.
+No foreign key is written down anywhere on the page.
 
 A join reads declared fields, and a row's protocol identity (`RowUid`) is not one, so each joined
 collection declares an `id` the application mints. It is `immutable`, which the client refuses to

@@ -48,7 +48,7 @@ function open(name: string, options: { readonly relay?: boolean } = {}): Promise
 function watch(app: TodoApp): { rows: () => readonly TodosRow[]; stop: () => void } {
   const store = todosStore(app.db);
   const stop = store.subscribe(() => undefined);
-  return { rows: () => store.getSnapshot(), stop };
+  return { rows: () => store.getSnapshot() ?? [], stop };
 }
 
 function titles(rows: readonly TodosRow[]): readonly string[] {
@@ -295,12 +295,12 @@ test("unsettled local intent is visible per row while it is unsent", async () =>
   await add(a, "unsent row", listA.rows());
 
   await eventually(
-    () => dirty.getSnapshot().some((row) => row.title === "unsent row"),
+    () => dirty.getSnapshot()?.some((row) => row.title === "unsent row") === true,
     "the row was never reported as holding unsent work",
   );
 
   await a.db.setOnline(true);
-  await eventually(() => dirty.getSnapshot().length === 0, "the row still reports unsent work after it settled");
+  await eventually(() => dirty.getSnapshot()?.length === 0, "the row still reports unsent work after it settled");
   stopDirty();
   listA.stop();
 });

@@ -55,7 +55,7 @@ async function main() {
   const notes = watchNotes(db.query);
   const paintNotes = () => {
     notesEl.replaceChildren(
-      ...notes.getSnapshot().map((note) => {
+      ...(notes.getSnapshot() ?? []).map((note) => {
         const li = document.createElement("li");
         li.dataset["testid"] = "note";
         li.dataset["rowuid"] = String(note.rowUid);

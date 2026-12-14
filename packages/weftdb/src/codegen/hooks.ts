@@ -1,20 +1,18 @@
 /**
  * Per-table `ExternalStore` (`useSyncExternalStore` in `client/query/source.ts`)
- * plus a joined store per relationship. No framework import.
+ * with optional relationship includes. No framework import.
  *
  * Built on `useWeftQuerySnapshot` over a compiled statement. SharedWorker
  * requires registration: `RowCache` primes every table on open, `WorkerMirror`
  * holds only watched rows, so a cache-only hook renders empty against the
  * worker. `LivenessTransformer` injects `_weft_liveness_state = 'live'`; a
- * hand-written filter would drift. Unfiltered statements compile once at
- * module load. Joined stores exist so apps do not hand-wire
- * `combineExternalStores`.
+ * hand-written filter would drift.
  */
 
-import { assertDistinctGeneratedNames, assertDistinctRelationshipNames } from "./index.ts";
+import { assertDistinctGeneratedNames } from "./index.ts";
 import { decodedTsType, jsonTypeImports, propertyName, typeName, usesTemporalInstant } from "./shared.ts";
 import { requiredColumns, type RequiredColumn } from "../client/schema.ts";
-import type { CollectionDefinition, RelationshipDefinition, SchemaDefinition } from "./dsl.ts";
+import type { CollectionDefinition, SchemaDefinition } from "./dsl.ts";
 
 export interface HookOptions {
   /** Import specifier for the client package, e.g. `"weft/client"` (for the `RowUid` type). */
@@ -27,17 +25,10 @@ export interface HookOptions {
    * real column types.
    */
   readonly databaseModule: string;
-  /**
-   * `generateRelationshipHelpers` output, relative to this file. Required even
-   * when the schema declares no relationship: every other option is required
-   * the same way, so callers never guess which matter.
-   */
-  readonly relationshipsModule: string;
 }
 
 export function generateHooks(schema: SchemaDefinition, options: HookOptions): string {
   assertDistinctGeneratedNames(schema);
-  assertDistinctRelationshipNames(schema);
 
   const perTable = Object.entries(schema.collections).map(([tableName, collection]) => {
     const fields = Object.entries(collection.fields).map(([column, field]) => ({
@@ -48,42 +39,52 @@ export function generateHooks(schema: SchemaDefinition, options: HookOptions): s
     return generateTableHook(tableName, collection, requiredColumns({ fields }));
   });
 
-  const relationshipImports = new Set<string>();
-  const joins = Object.entries(schema.collections).flatMap(([tableName, collection]) =>
-    Object.entries(collection.relationships).map(([relationshipName, relationship]) => {
-      relationshipImports.add(`${tableName}_${relationshipName}Relation`);
-      return generateJoinedHook(tableName, relationshipName, relationship);
-    }),
-  );
-
   const imports = jsonTypeImports(schema);
   const query = JSON.stringify(options.queryModule);
   const temporalImport = usesTemporalInstant(schema) ? ", Temporal" : "";
   const header = [
     `import type { RowUid${temporalImport} } from ${JSON.stringify(options.clientModule)};`,
     `import type { Database } from ${JSON.stringify(options.databaseModule)};`,
-    `import type { ExternalStore, MaterializedRow, QueryContext, ReactiveSqlQuery, RowUidQuery, TableName } from ${query};`,
-    // `combineExternalStores` is only used by joined hooks. Importing it for
-    // a schema with no relationships is unused, which `noUnusedLocals`
-    // rejects in a file the application cannot edit.
-    `import { ${[
-      ...(relationshipImports.size === 0 ? [] : ["combineExternalStores"]),
-      "compileOnlyKyselyWithDefaults",
-      "mapExternalStore",
-      "reactiveSqlQuery",
-      "useWeftQuerySnapshot",
-      "weftField",
-    ].join(", ")} } from ${query};`,
-    "",
-    ...(relationshipImports.size === 0
-      ? []
-      : [
-          `import { ${[...relationshipImports].sort().join(", ")} } from ${JSON.stringify(options.relationshipsModule)};`,
-        ]),
+    `import type { ExternalStore, IncludedRow, IncludeMap, IncludeTables, MaterializedRow, QueryContext, RowUidQuery, WatchOptions } from ${query};`,
+    `import { compileOnlyKyselyWithDefaults, watchWithIncludes, weftField } from ${query};`,
     ...imports,
   ].join("\n");
 
-  return `${header}\n\n${[...perTable, ...joins].join("\n\n")}\n`;
+  return `${header}\n\n${[...perTable, generateTableMap(schema)].join("\n\n")}\n`;
+}
+
+function generateTableMap(schema: SchemaDefinition): string {
+  const types = Object.entries(schema.collections).map(([tableName, collection]) => {
+    const relationships = Object.entries(collection.relationships).map(
+      ([name, relationship]) =>
+        `      ${propertyName(name)}: { readonly many: ${String(relationship.many)}; readonly target: ${JSON.stringify(relationship.table)} };`,
+    );
+    return [
+      `  ${propertyName(tableName)}: {`,
+      `    readonly row: ${typeName(tableName, "Row")};`,
+      ...(relationships.length === 0
+        ? [`    readonly relationships: Record<never, never>;`]
+        : [`    readonly relationships: {`, ...relationships, `    };`]),
+      `  };`,
+    ].join("\n");
+  });
+  const tables = Object.entries(schema.collections).map(([tableName, collection]) => {
+    const relationships = Object.entries(collection.relationships).map(
+      ([name, relationship]) =>
+        `      ${propertyName(name)}: { table: ${JSON.stringify(relationship.table)}, many: ${String(relationship.many)}, localField: ${JSON.stringify(relationship.localField)}, foreignField: ${JSON.stringify(relationship.foreignField)} },`,
+    );
+    return [
+      `  ${propertyName(tableName)}: {`,
+      `    name: ${JSON.stringify(tableName)},`,
+      `    decode: decode${typeName(tableName, "Row")},`,
+      `    select: select${typeName(tableName, "")},`,
+      `    relationships: {`,
+      ...relationships,
+      `    },`,
+      `  },`,
+    ].join("\n");
+  });
+  return [`type WeftTables = {`, ...types, `};`, "", `const weftTables: IncludeTables = {`, ...tables, `};`].join("\n");
 }
 
 /** Declared type for the decoder. Not the storage kind it translates from. */
@@ -145,9 +146,9 @@ function generateTableHook(
       `${JSON.stringify(runtimeType(field))}, ${fallback}) as ${decodedTsType(field)},`
     );
   });
-  const refineType = `(qb: RowUidQuery<Database, ${JSON.stringify(tableName)}>) => RowUidQuery<Database, ${JSON.stringify(tableName)}>`;
-  const buildFn = `${queryName}For`;
+  const selectFn = `select${table}`;
   const defaultsName = `${queryName}Defaults`;
+  const tableLiteral = JSON.stringify(tableName);
 
   return [
     `/** A \`${tableName}\` row. */`,
@@ -167,54 +168,25 @@ function generateTableHook(
     `// the decoder reports it for.`,
     ...defaultsMap(defaultsName, predicateDefaults(tableName, fields)),
     "",
-    `// Every \`${tableName}\` row uid in a stable order.`,
-    `function ${buildFn}(narrow?: ${refineType}): ReactiveSqlQuery {`,
-    `  const base = compileOnlyKyselyWithDefaults<Database>(${defaultsName}, ${JSON.stringify(tableName)}, ${requiredColumnsLiteral(required)})`,
-    `    .selectFrom(${JSON.stringify(tableName)})`,
-    `    .select("_weft_row_uid") as RowUidQuery<Database, ${JSON.stringify(tableName)}>;`,
-    `  const narrowed = narrow === undefined ? base : narrow(base);`,
-    `  return reactiveSqlQuery({`,
-    `    tableName: ${JSON.stringify(tableName)} as TableName,`,
-    `    query: narrowed.orderBy("_weft_row_uid").compile(),`,
-    `  });`,
+    `function ${selectFn}(): RowUidQuery<Database, ${tableLiteral}> {`,
+    `  return compileOnlyKyselyWithDefaults<Database>(${defaultsName}, ${tableLiteral}, ${requiredColumnsLiteral(required)})`,
+    `    .selectFrom(${tableLiteral})`,
+    `    .select("_weft_row_uid");`,
     `}`,
-    "",
-    `// One statement shared by every unfiltered consumer of \`${watchFn}\`.`,
-    `const ${queryName} = ${buildFn}();`,
     "",
     `/**`,
     ` * Subscribe to live \`${tableName}\` rows.`,
     ` *`,
     ` * \`context\` is \`db.query\`. \`query\` narrows the result with a builder`,
-    ` * typed against the schema.`,
+    ` * typed against the schema. \`include\` adds relationships to each row.`,
+    ` * The snapshot is \`undefined\` until the rows and every included`,
+    ` * relationship have loaded.`,
     ` */`,
-    `export function ${watchFn}(`,
+    `export function ${watchFn}<const I extends IncludeMap<WeftTables, Database, ${tableLiteral}> = Record<never, never>>(`,
     `  context: QueryContext,`,
-    `  query?: ${refineType},`,
-    `): ExternalStore<readonly ${rowType}[]> {`,
-    `  const statement = query === undefined ? ${queryName} : ${buildFn}(query);`,
-    `  return mapExternalStore(useWeftQuerySnapshot(context, statement), ${decodeFn});`,
-    `}`,
-  ].join("\n");
-}
-
-function generateJoinedHook(tableName: string, relationshipName: string, relationship: RelationshipDefinition): string {
-  const sourceWatch = `watch${typeName(tableName, "")}`;
-  const sourceRow = typeName(tableName, "Row");
-  const targetWatch = `watch${typeName(relationship.table, "")}`;
-  const targetRow = typeName(relationship.table, "Row");
-  const relationHelper = `${tableName}_${relationshipName}Relation`;
-  const joinedFn = `watch${typeName(tableName, "")}With${typeName(relationshipName, "")}`;
-  const propertyType = relationship.many ? `readonly ${targetRow}[]` : `${targetRow} | undefined`;
-  const joinedRow = `${sourceRow} & { readonly ${propertyName(relationshipName)}: ${propertyType} }`;
-
-  return [
-    `/** Subscribe to live \`${tableName}\` rows with their \`${relationshipName}\` (\`${relationship.table}\`). */`,
-    `export function ${joinedFn}(context: QueryContext): ExternalStore<readonly (${joinedRow})[]> {`,
-    `  return combineExternalStores(${sourceWatch}(context), ${targetWatch}(context), (sources, targets) => {`,
-    `    const related = ${relationHelper}(targets);`,
-    `    return sources.map((source) => ({ ...source, ${propertyName(relationshipName)}: related(source) }));`,
-    `  });`,
+    `  options?: WatchOptions<WeftTables, Database, ${tableLiteral}, I>,`,
+    `): ExternalStore<readonly IncludedRow<WeftTables, ${tableLiteral}, I>[] | undefined> {`,
+    `  return watchWithIncludes(context, weftTables, ${tableLiteral}, options);`,
     `}`,
   ].join("\n");
 }

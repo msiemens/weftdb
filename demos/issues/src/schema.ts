@@ -4,8 +4,9 @@ import { defineSchema, S } from "weftdb/schema";
  * Projects hold issues, and issues hold comments.
  *
  * The second argument on each collection names the joins. `weft generate`
- * turns each into a lookup the client resolves against rows it already holds,
- * so no join runs on the relay, which §1.2 keeps blind to all of this.
+ * makes each an `include` on the collection's watch, which the client
+ * resolves against its own database, so no join runs on the relay, which §1.2
+ * keeps blind to all of this.
  *
  * A join reads declared fields, and a row's protocol identity (`RowUid`, §2.6)
  * is not one of them, so each joined collection declares an `id` the

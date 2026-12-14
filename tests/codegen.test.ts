@@ -2,7 +2,6 @@
  * Checks the DDL against SQLite, the emitted TypeScript against the packages
  * it imports, and the names the DSL refuses before either is generated.
  */
-import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "vitest";
 import ts from "typescript";
@@ -10,7 +9,6 @@ import {
   generateClientDdl,
   generateClientIndexDdl,
   generateDatabaseTypes,
-  generateRelationshipHelpers,
   lintAdditiveEvolution,
 } from "weftdb/codegen";
 import { generate } from "weftdb/codegen/generate";
@@ -319,15 +317,39 @@ test("two collections that would generate one type name are refused", () => {
   expect(() => generate(colliding, MODULES)).toThrow(/generate the same name \(TodoItems\)/u);
 });
 
-test("two relationships that would generate one helper name are refused", () => {
-  const colliding = defineSchema({
-    a_b: S.collection({ id: S.string() }, { c: S.hasOne("x", "id", "id") }),
-    a: S.collection({ id: S.string() }, { b_c: S.hasOne("x", "id", "id") }),
-    x: S.collection({ id: S.string() }),
-  });
-
-  expect(() => generateRelationshipHelpers(colliding)).toThrow(/generate the same name \(a_b_cRelation\)/u);
-  expect(() => generate(colliding, MODULES)).toThrow(/generate the same name \(a_b_cRelation\)/u);
+test("S.rowUid joins a relationship as its local or its foreign field without a declared field (§2.6)", () => {
+  expect(() =>
+    defineSchema({
+      categories: S.collection({ name: S.string() }),
+      items: S.collection(
+        { title: S.string(), categoryRowUid: S.string({ nullable: true }) },
+        { category: S.hasOne("categories", "categoryRowUid", S.rowUid) },
+      ),
+    }),
+  ).not.toThrow();
+  expect(() =>
+    defineSchema({
+      todos: S.collection({ title: S.string() }, { events: S.hasMany("todo_events", S.rowUid, "todo_id") }),
+      todo_events: S.log({ todo_id: S.string() }),
+    }),
+  ).not.toThrow();
+  expect(() =>
+    defineSchema({
+      categories: S.collection({ name: S.string() }),
+      items: S.collection(
+        { title: S.string() },
+        { category: S.hasOne("categories", "categoryRowUid" as "title", S.rowUid) },
+      ),
+    }),
+  ).toThrow(/categoryRowUid/u);
+  expect(() =>
+    defineSchema({
+      items: S.collection(
+        { title: S.string(), categoryRowUid: S.string() },
+        { category: S.hasOne("categories" as "items", "categoryRowUid", S.rowUid) },
+      ),
+    }),
+  ).toThrow(/categories/u);
 });
 
 test("a relationship is refused unless all three of its names resolve", () => {
@@ -362,6 +384,20 @@ test("a relationship is refused unless all three of its names resolve", () => {
       issues: S.collection({ project_id: S.string() }),
     }),
   ).toThrow(/which projects does not declare/u);
+
+  expect(() =>
+    defineSchema({
+      projects: S.collection({ id: S.string({ default: "" }) }, { issues: S.hasMany("issues", "id", "project_id") }),
+      issues: S.collection({ project_id: S.string() }),
+    }),
+  ).toThrow(/projects\.issues joins on projects\."id", which declares a default/u);
+
+  expect(() =>
+    defineSchema({
+      projects: S.collection({ id: S.string() }, { issues: S.hasMany("issues", "id", "project_id") }),
+      issues: S.collection({ project_id: S.string({ default: "" }) }),
+    }),
+  ).toThrow(/projects\.issues joins on issues\."project_id", which declares a default/u);
 
   expect(() =>
     defineSchema({
@@ -400,146 +436,139 @@ test("two json types cannot share a name unless they share a module", () => {
 });
 
 // ===========================================================================
-// Relationship helpers
+// Relationship includes
 // ===========================================================================
 
-const JOINED = defineSchema({
-  projects: S.collection({ id: S.string() }, { issues: S.hasMany("issues", "id", "project_id") }),
-  issues: S.collection(
-    { id: S.string(), project_id: S.string(), title: S.string() },
-    { project: S.hasOne("projects", "project_id", "id") },
-  ),
-});
-
-interface ProjectRow {
-  readonly id: string;
-}
-
-interface IssueRow {
-  readonly id: string;
-  readonly project_id: string;
-  readonly title: string;
-}
-
-type IssuesOfProject = (targets: readonly IssueRow[]) => (source: { readonly id: string }) => readonly IssueRow[];
-type ProjectOfIssue = (
-  targets: readonly ProjectRow[],
-) => (source: { readonly project_id: string }) => ProjectRow | undefined;
-
-const PROJECTS: readonly ProjectRow[] = [{ id: "p1" }, { id: "p2" }];
-
-const ISSUES: readonly IssueRow[] = [
-  { id: "i1", project_id: "p1", title: "Shuttle stalls" },
-  { id: "i2", project_id: "p1", title: "Tension drifts" },
-  { id: "i3", project_id: "p2", title: "Re-thread the beam" },
-];
-
-test("a relationship result is the row type of the collection it names", () => {
-  const relationships = generateRelationshipHelpers(JOINED);
-
-  expect(relationships).toMatch(
-    /export type ProjectsIssuesResult<Target = Database\["issues"\]> = readonly Target\[\];/u,
-  );
-  expect(relationships).toMatch(
-    /export type IssuesProjectResult<Target = Database\["projects"\]> = Target \| undefined;/u,
-  );
-  // `database.ts` is an ordinary source file, so the specifier names its extension.
-  expect(relationships.split("\n").filter(isImportLine)).toEqual(['import type { Database } from "./database.ts";']);
-  expect(typeDiagnostics("relationships.ts", relationships, { "database.ts": generateDatabaseTypes(JOINED) })).toEqual(
-    [],
-  );
-});
-
-test("a generated accessor relates a parent to its children and a child back to its parent", () => {
-  const generated = relationshipModule(JOINED);
-  const issuesOf = (generated["projects_issuesRelation"] as IssuesOfProject)(ISSUES);
-  const projectOf = (generated["issues_projectRelation"] as ProjectOfIssue)(PROJECTS);
-
-  expect(issuesOf({ id: "p1" }).map((issue) => issue.id)).toEqual(["i1", "i2"]);
-  expect(issuesOf({ id: "p2" }).map((issue) => issue.id)).toEqual(["i3"]);
-  expect(projectOf({ project_id: "p1" })?.id).toBe("p1");
-  expect(projectOf({ project_id: "p2" })?.id).toBe("p2");
-});
-
-test("a parent with no children resolves to one shared empty array, and an absent parent to nothing", () => {
-  const generated = relationshipModule(JOINED);
-  const issuesOf = (generated["projects_issuesRelation"] as IssuesOfProject)(ISSUES);
-  const projectOf = (generated["issues_projectRelation"] as ProjectOfIssue)(PROJECTS);
-
-  expect(issuesOf({ id: "p3" })).toEqual([]);
-  expect(projectOf({ project_id: "p9" })).toBeUndefined();
-  // A fresh array per miss would re-render every childless row on every read.
-  expect(issuesOf({ id: "p3" })).toBe(issuesOf({ id: "p4" }));
-});
-
-test("a generated accessor indexes its targets once and answers every lookup from that index", () => {
-  const generated = relationshipModule(JOINED);
-
-  let reads = 0;
-  const issues = ISSUES.map((issue) => ({
-    id: issue.id,
-    title: issue.title,
-    get project_id(): string {
-      reads += 1;
-      return issue.project_id;
+const INCLUDES = defineSchema({
+  projects: S.collection(
+    { id: S.string(), name: S.string() },
+    {
+      issues: S.hasMany("issues", "id", "project_id"),
+      stamps: S.hasMany("stamps", S.rowUid, "project_uid"),
     },
-  }));
-
-  const issuesOf = (generated["projects_issuesRelation"] as IssuesOfProject)(issues);
-  expect(reads, "the targets were not read once each on the way in").toBe(issues.length);
-
-  for (let round = 0; round < 4; round += 1) {
-    expect(issuesOf({ id: "p1" })).toHaveLength(2);
-    expect(issuesOf({ id: "p2" })).toHaveLength(1);
-    expect(issuesOf({ id: "p3" })).toHaveLength(0);
-  }
-
-  expect(reads, "a lookup read the target rows again, so the index is rebuilt per call").toBe(issues.length);
+  ),
+  issues: S.collection(
+    { id: S.string(), project_id: S.string(), title: S.string(), owner_uid: S.string({ nullable: true }) },
+    {
+      project: S.hasOne("projects", "project_id", "id"),
+      comments: S.hasMany("comments", "id", "issue_id"),
+      owner: S.hasOne("people", "owner_uid", S.rowUid),
+    },
+  ),
+  comments: S.log(
+    { issue_id: S.string(), body: S.string(), author_id: S.string() },
+    {
+      author: S.hasOne("people", "author_id", "id"),
+    },
+  ),
+  stamps: S.log({ project_uid: S.string() }),
+  people: S.collection({ id: S.string(), name: S.string() }),
 });
 
-test("an accessor's result is the target row type, so a call site needs no cast", () => {
-  const files = generate(JOINED, MODULES);
-  const siblings = { "relationships.ts": files["relationships.ts"] ?? "", "database.ts": files["database.ts"] ?? "" };
-  const application = (field: string): string =>
-    [
-      'import { issues_projectRelation, projects_issuesRelation } from "./relationships.ts";',
-      'import type { Database } from "./database.ts";',
-      "export function titles(project: Database['projects'], issues: readonly Database['issues'][]): readonly string[] {",
-      `  return projects_issuesRelation(issues)(project).map((issue) => issue.${field});`,
-      "}",
-      "export function owner(issue: Database['issues'], projects: readonly Database['projects'][]): string {",
-      "  return issues_projectRelation(projects)(issue)?.id ?? 'none';",
-      "}",
-      "type IssueView = Database['issues'] & { readonly dirty: boolean };",
-      "export function unsent(project: Database['projects'], issues: readonly IssueView[]): boolean {",
-      "  return projects_issuesRelation(issues)(project).some((issue) => issue.dirty);",
-      "}",
-    ].join("\n");
+function includeUsage(body: string): string {
+  return [
+    'import type { QueryContext } from "weftdb/client/query";',
+    'import { watchIssues, watchProjects } from "./hooks.ts";',
+    "export function run(context: QueryContext): void {",
+    `  ${body}`,
+    "}",
+  ].join("\n");
+}
 
-  expect(typeDiagnostics("application.ts", application("title"), siblings)).toEqual([]);
+function includeFiles(): Record<string, string> {
+  return { ...generate(INCLUDES, MODULES), "schema.ts": SCHEMA_MODULE };
+}
+
+test("an include adds its relationship to the row type and nothing else", () => {
+  const files = includeFiles();
+  const accepted = (body: string): readonly string[] => typeDiagnostics("application.ts", includeUsage(body), files);
+  const usage = (body: string): readonly string[] => ownDiagnostics("application.ts", includeUsage(body), files);
+
   expect(
-    ownDiagnostics("application.ts", application("ttile"), siblings),
-    "the accessor's result accepts a field the target row does not have",
+    accepted(
+      [
+        "const projects = watchProjects(context, { include: { issues: { include: { comments: { include: { author: true } } } }, stamps: true } });",
+        "const row = projects.getSnapshot()?.[0];",
+        "if (row === undefined) return;",
+        "const title: string = row.issues[0]?.title ?? '';",
+        "const body: string = row.issues[0]?.comments[0]?.body ?? '';",
+        "const author: string | undefined = row.issues[0]?.comments[0]?.author?.name;",
+        "const stamps: number = row.stamps.length;",
+        "void [title, body, author, stamps];",
+      ].join("\n  "),
+    ),
+  ).toEqual([]);
+
+  expect(
+    usage(
+      [
+        "const issue = watchIssues(context, { include: { project: true } }).getSnapshot()?.[0];",
+        "if (issue === undefined) return;",
+        "const name: string | undefined = issue.project?.name;",
+        "const missing: unknown = issue.comments;",
+        "void [name, missing];",
+      ].join("\n  "),
+    ),
+    "a relationship that was not included was readable",
+  ).not.toEqual([]);
+
+  expect(
+    usage(
+      [
+        "const issue = watchIssues(context, { include: { project: true } }).getSnapshot()?.[0];",
+        "if (issue === undefined) return;",
+        "const name: string = issue.project.name;",
+        "void name;",
+      ].join("\n  "),
+    ),
+    "a hasOne was typed as always present",
+  ).not.toEqual([]);
+
+  expect(
+    usage(
+      [
+        "const project = watchProjects(context).getSnapshot()?.[0];",
+        "if (project === undefined) return;",
+        "const issues: unknown = project.issues;",
+        "void issues;",
+      ].join("\n  "),
+    ),
+    "a plain watch carried a relationship",
   ).not.toEqual([]);
 });
 
-test("a relationship naming a collection the schema does not define stays unknown", () => {
-  // Not reachable through `defineSchema`, which refuses the unresolved name.
-  // The emitter still has to hold, because the CLI loads a schema module.
-  const schema: SchemaDefinition = {
-    retired: [],
-    collections: {
-      tasks: S.collection({ owner_id: S.string() }, { owner: S.hasOne("users", "owner_id", "id") }),
-    },
-  };
-  const relationships = generateRelationshipHelpers(schema);
+test("an include names a declared relationship and narrows its own table", () => {
+  const files = includeFiles();
+  const accepted = (body: string): readonly string[] => typeDiagnostics("application.ts", includeUsage(body), files);
+  const usage = (body: string): readonly string[] => ownDiagnostics("application.ts", includeUsage(body), files);
 
-  expect(relationships).toMatch(/export type TasksOwnerResult<Target = unknown> = Target \| undefined;/u);
-  expect(relationships).toMatch(/<Target extends Readonly<Record<string, unknown>>>/u);
-  expect(relationships).toMatch(/source: Pick<Database\["tasks"\], "owner_id">/u);
-  expect(typeDiagnostics("relationships.ts", relationships, { "database.ts": generateDatabaseTypes(schema) })).toEqual(
-    [],
-  );
+  expect(
+    usage("watchProjects(context, { include: { nope: true } });"),
+    "an unknown relationship was accepted",
+  ).not.toEqual([]);
+  expect(
+    usage("watchProjects(context, { include: { issues: true, nope: true } });"),
+    "an unknown relationship beside a known one was accepted",
+  ).not.toEqual([]);
+  expect(
+    usage("watchProjects(context, { include: { issues: { include: { nope: true } } } });"),
+    "an unknown nested relationship was accepted",
+  ).not.toEqual([]);
+  expect(
+    accepted(
+      'watchProjects(context, { include: { issues: (query) => query.where("title", "=", "x").orderBy("title") } });',
+    ),
+  ).toEqual([]);
+  expect(
+    accepted(
+      'watchProjects(context, { include: { issues: { query: (query) => query.orderBy("title"), include: { comments: (query) => query.orderBy("body") } } } });',
+    ),
+  ).toEqual([]);
+  expect(
+    usage('watchProjects(context, { include: { issues: (query) => query.where("name", "=", "x") } });'),
+    "an include's narrowing accepted a column of the parent table",
+  ).not.toEqual([]);
+  expect(accepted('watchProjects(context, { query: (query) => query.where("name", "=", "x").limit(3) });')).toEqual([]);
 });
 
 // ===========================================================================
@@ -574,7 +603,7 @@ const LABEL_MODULE = [
 /** A stand-in for the module `client.ts` imports the definition from. */
 const SCHEMA_MODULE = [
   'import type { SchemaDefinition } from "weftdb/schema";',
-  "export const schema: SchemaDefinition = { collections: {}, retired: [] };",
+  "export const schema: SchemaDefinition = { collections: {} };",
 ].join("\n");
 
 function generatedFileSet(): Record<string, string> {
@@ -585,20 +614,12 @@ function generatedFileSet(): Record<string, string> {
   };
 }
 
-test("a schema with a relationship emits the five files, and one without emits four", () => {
-  expect(Object.keys(generate(APPLICATION, MODULES)).sort()).toEqual([
-    "client.ts",
-    "database.ts",
-    "hooks.ts",
-    "mutators.ts",
-    "relationships.ts",
-  ]);
-  expect(Object.keys(generate(defineSchema({ notes: S.collection({ body: S.string() }) }), MODULES)).sort()).toEqual([
-    "client.ts",
-    "database.ts",
-    "hooks.ts",
-    "mutators.ts",
-  ]);
+test("a schema with or without a relationship emits the same four files", () => {
+  const four = ["client.ts", "database.ts", "hooks.ts", "mutators.ts"];
+  expect(Object.keys(generate(APPLICATION, MODULES)).sort()).toEqual(four);
+  expect(Object.keys(generate(defineSchema({ notes: S.collection({ body: S.string() }) }), MODULES)).sort()).toEqual(
+    four,
+  );
 });
 
 test("the generated file set compiles against the packages it imports", () => {
@@ -764,11 +785,12 @@ test("a table's generated members are named for it, and no member keeps its snak
   const files = generate(APPLICATION, MODULES);
   const hooks = files["hooks.ts"] ?? "";
 
-  for (const expected of ["TodoItemsRow", "watchTodoItems", "watchTodoItemsWithEvents", "TodoEventsRow"]) {
+  for (const expected of ["TodoItemsRow", "watchTodoItems", "watchTodoEvents", "TodoEventsRow"]) {
     expect(hooks, `missing ${expected}`).toMatch(new RegExp(`export (interface|function) ${expected}\\b`, "u"));
   }
-  expect(hooks).toMatch(/const todoItemsQuery = todoItemsQueryFor\(\);/u);
+  expect(hooks).toMatch(/function selectTodoItems\(\)/u);
   expect(hooks, "a generated member kept its snake_case table name").not.toMatch(/\btodo_itemsQuery\b/u);
+  expect(hooks, "a per-relationship watch was emitted").not.toMatch(/watch\w+With\w+/u);
   expect(files["mutators.ts"]).toMatch(/export function createTodoItems\(/u);
   expect(files["mutators.ts"], "a log was given a mutator it cannot use").not.toMatch(/function setTodoEvents/u);
 });
@@ -781,7 +803,6 @@ test("the emitted cross-file imports name the files the generator writes", () =>
     'import type { AppSchema } from "./client.ts";',
   ]);
   expect(files["hooks.ts"]).toMatch(/^import type \{ Database \} from "\.\/database\.ts";$/mu);
-  expect(files["hooks.ts"]).toMatch(/^import \{ todo_items_eventsRelation \} from "\.\/relationships\.ts";$/mu);
   expect(files["client.ts"]).toMatch(/^import \{ schema \} from "\.\/schema\.ts";$/mu);
 });
 
@@ -829,19 +850,6 @@ function declaredColumns(databaseTs: string): ReadonlyMap<string, readonly strin
 
 function memberName(name: ts.PropertyName): string {
   return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : name.getText();
-}
-
-/** Runs the emitted relationship helpers, so the accessors are exercised as code. */
-function relationshipModule(schema: SchemaDefinition): Readonly<Record<string, unknown>> {
-  const transpiled = ts.transpileModule(generateRelationshipHelpers(schema), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const body = vm.runInThisContext(`(function (exports) {\n${transpiled}\n})`) as (
-    exports: Record<string, unknown>,
-  ) => void;
-  const exported: Record<string, unknown> = {};
-  body(exported);
-  return exported;
 }
 
 const TYPE_OPTIONS: ts.CompilerOptions = {

@@ -255,3 +255,100 @@ describe("RequiredFieldsTransformer: SQL filtering agrees with readRows (§7.11)
     expect(await runJoinedQuery(tagsCompiled, executor)).toEqual(["tag-1"]);
   });
 });
+
+interface SubqueryDB {
+  readonly parents: {
+    readonly _weft_row_uid: string;
+    readonly id: string | null;
+    readonly title: string | null;
+    readonly flag: number | null;
+    readonly _weft_present_id: 0 | 1;
+    readonly _weft_present_title: 0 | 1;
+    readonly _weft_present_flag: 0 | 1;
+    readonly _weft_liveness_state: "live" | "deleted";
+  };
+  readonly children: {
+    readonly _weft_row_uid: string;
+    readonly parent_id: string | null;
+    readonly flag: number | null;
+    readonly _weft_present_parent_id: 0 | 1;
+    readonly _weft_present_flag: 0 | 1;
+    readonly _weft_liveness_state: "live" | "deleted";
+  };
+}
+
+const subqueryDefinition = defineSchema({
+  parents: S.collection({ id: S.string(), title: S.string(), flag: S.number({ nullable: true }) }),
+  children: S.collection({ parent_id: S.string(), flag: S.number({ nullable: true, default: 9 }) }),
+});
+const subquerySchema = buildSchemaDescriptor(subqueryDefinition, { scopeId: "scope-1" as ScopeId });
+
+async function seededSubqueryExecutor(): Promise<AsyncSqlExecutor> {
+  const executor = asyncSqlExecutor(openSqliteExecutor(":memory:"));
+  await installFrameworkSchema(executor);
+  await reconcileClientSchema(
+    executor,
+    subqueryDefinition,
+    subquerySchema,
+    initialDurableState({ scopeId: "scope-1" as ScopeId }),
+  );
+  const parent = (uid: string, id: string, title: string | null, flag: number | null, live = "live"): Promise<void> =>
+    executor.run({
+      sql:
+        `INSERT INTO "parents" (_weft_row_uid, id, _weft_present_id, title, _weft_present_title, flag, _weft_present_flag, ` +
+        `_weft_liveness_state) VALUES (?, ?, 1, ?, ?, ?, ?, ?)`,
+      parameters: [uid, id, title, title === null ? 0 : 1, flag, flag === null ? 0 : 1, live],
+    });
+  const child = (uid: string, parentId: string): Promise<void> =>
+    executor.run({
+      sql: `INSERT INTO "children" (_weft_row_uid, parent_id, _weft_present_parent_id) VALUES (?, ?, 1)`,
+      parameters: [uid, parentId],
+    });
+  await parent("pa", "a", "A", null);
+  await parent("pb", "b", "B", 9);
+  await parent("pc", "c", null, 9);
+  await parent("pd", "d", "D", 9, "deleted");
+  for (const id of ["a", "b", "c", "d"]) await child(`child-${id}`, id);
+  return executor;
+}
+
+function tableRequired(table: string): ReturnType<typeof requiredColumns> {
+  const found = subquerySchema.tables.find((t) => String(t.table) === table);
+  if (found === undefined) throw new Error(`no table ${table}`);
+  return requiredColumns(found);
+}
+
+async function childrenOf(
+  parentIds: (kysely: ReturnType<typeof compileOnlyKyselyWithDefaults<SubqueryDB>>) => unknown,
+): Promise<readonly string[]> {
+  const executor = await seededSubqueryExecutor();
+  const parents = compileOnlyKyselyWithDefaults<SubqueryDB>(new Map(), "parents", tableRequired("parents"));
+  const children = compileOnlyKyselyWithDefaults<SubqueryDB>(
+    new Map([["flag", 9]]),
+    "children",
+    tableRequired("children"),
+  );
+  const compiled = children
+    .selectFrom("children")
+    .select("_weft_row_uid")
+    .where("parent_id", "in", parentIds(parents) as never)
+    .orderBy("_weft_row_uid")
+    .compile();
+  return executor.all({
+    sql: compiled.sql,
+    parameters: compiled.parameters as readonly (string | number | null)[],
+    decode: (row: Record<string, unknown>) => String(row["_weft_row_uid"]),
+  });
+}
+
+describe("a parent statement embedded as a child's IN subquery", () => {
+  it("keeps the parent's column free of the child's same-named read-time default", async () => {
+    const rows = await childrenOf((parents) => parents.selectFrom("parents").select("id").where("flag", "=", 9));
+    expect(rows).toEqual(["child-b"]);
+  });
+
+  it("applies the parent's liveness and required-field predicates inside the subquery", async () => {
+    const rows = await childrenOf((parents) => parents.selectFrom("parents").select("id"));
+    expect(rows).toEqual(["child-a", "child-b"]);
+  });
+});

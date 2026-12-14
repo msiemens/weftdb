@@ -91,12 +91,7 @@ export interface RelationshipDefinition {
   many: boolean;
 }
 
-/**
- * `foreignField` sentinel for a relationship that joins on the target's
- * `rowUid` rather than a declared field. `_weft_` is a reserved column
- * prefix (`assertDistinctSqlNames`), so no declared field name can equal
- * this value.
- */
+/** §2.6 protocol identity as a relationship's join field. */
 export const ROW_UID_LINK = "_weft_row_uid" as const;
 export type RowUidLink = typeof ROW_UID_LINK;
 
@@ -269,7 +264,7 @@ export const S = {
     foreignField,
     many: false,
   }),
-  /** Pass as `foreignField` to `hasOne`/`hasMany` to join on the target's protocol identity. */
+  /** §2.6 */
   rowUid: ROW_UID_LINK,
 };
 
@@ -301,7 +296,7 @@ type ValidRelationship<
 }
   ? {
       readonly table: CheckedName<Target, DeclaredKeys<Collections> & string>;
-      readonly localField: CheckedName<Local, DeclaredKeys<Collections[Table]["fields"]> & string>;
+      readonly localField: CheckedName<Local, RowUidLink | (DeclaredKeys<Collections[Table]["fields"]> & string)>;
       readonly foreignField: CheckedName<
         Foreign,
         RowUidLink | (Target extends keyof Collections ? DeclaredKeys<Collections[Target]["fields"]> & string : string)
@@ -374,6 +369,14 @@ function assertResolvableRank(tableName: string, collection: CollectionDefinitio
   }
 }
 
+/** §2.6 */
+export function joinFieldFault(collection: CollectionDefinition, field: string): "undeclared" | "defaulted" | null {
+  if (field === ROW_UID_LINK) return null;
+  const definition = collection.fields[field];
+  if (definition === undefined || !Object.hasOwn(collection.fields, field)) return "undeclared";
+  return definition.default === undefined ? null : "defaulted";
+}
+
 function assertResolvableRelationship(
   collections: Record<string, CollectionDefinition>,
   tableName: string,
@@ -386,16 +389,23 @@ function assertResolvableRelationship(
     throw new Error(`${path} joins to ${JSON.stringify(relationship.table)}, which this schema does not define`);
   }
   const declaring = collections[tableName];
-  if (declaring === undefined || !Object.hasOwn(declaring.fields, relationship.localField)) {
-    throw new Error(
-      `${path} joins on ${tableName}.${JSON.stringify(relationship.localField)}, which ${tableName} does not declare`,
-    );
+  if (declaring === undefined) return;
+  assertJoinField(path, tableName, joinFieldFault(declaring, relationship.localField), relationship.localField);
+  assertJoinField(
+    path,
+    relationship.table,
+    joinFieldFault(target, relationship.foreignField),
+    relationship.foreignField,
+  );
+}
+
+function assertJoinField(path: string, table: string, fault: "undeclared" | "defaulted" | null, field: string): void {
+  if (fault === "undeclared") {
+    throw new Error(`${path} joins on ${table}.${JSON.stringify(field)}, which ${table} does not declare`);
   }
-  if (relationship.foreignField === ROW_UID_LINK) return;
-  if (!Object.hasOwn(target.fields, relationship.foreignField)) {
+  if (fault === "defaulted") {
     throw new Error(
-      `${path} joins on ${relationship.table}.${JSON.stringify(relationship.foreignField)}, which ` +
-        `${relationship.table} does not declare`,
+      `${path} joins on ${table}.${JSON.stringify(field)}, which declares a default; a join field cannot have one`,
     );
   }
 }

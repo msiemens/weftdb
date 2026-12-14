@@ -58,7 +58,10 @@ import { updateTasks } from "./generated/mutators.ts";
 
 export function TaskList(): ReactNode {
   const db = useWeftDatabase<AppSchema>();
-  const tasks = useWeft(useMemo(() => watchTasks(db.query, (statement) => statement.orderBy("title")), [db]));
+  const tasks = useWeft(
+    useMemo(() => watchTasks(db.query, { query: (statement) => statement.orderBy("title") }), [db]),
+  );
+  if (tasks === undefined) return <p>Loading</p>;
 
   return (
     <ul>
@@ -75,8 +78,8 @@ export function TaskList(): ReactNode {
 }
 ```
 
-Store identity is held by the query layer, keyed on the query context and the compiled statement's
-SQL and parameters, so a narrowing callback that compiles a fresh statement on every render still
+Store identity is held by the query layer, keyed on the query context and the compiled SQL and
+parameters of the statement and of each include, so a narrowing callback that compiles a fresh statement on every render still
 resolves to one store and one subscription. Two reads that saw no change return the same snapshot
 array, so `useWeft` cannot tear.
 

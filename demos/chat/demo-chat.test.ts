@@ -38,13 +38,13 @@ function open(name: string): Promise<ChatApp> {
 function watchMessages(app: ChatApp) {
   const store = messagesStore(app.db);
   const stop = store.subscribe(() => undefined);
-  return { rows: () => store.getSnapshot(), stop };
+  return { rows: () => store.getSnapshot() ?? [], stop };
 }
 
 function watchDevices(app: ChatApp) {
   const store = devicesStore(app.db);
   const stop = store.subscribe(() => undefined);
-  return { rows: () => store.getSnapshot(), stop };
+  return { rows: () => store.getSnapshot() ?? [], stop };
 }
 
 test("a message posted on one device arrives on the other, oldest first", async () => {

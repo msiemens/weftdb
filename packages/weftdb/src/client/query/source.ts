@@ -74,12 +74,12 @@ export interface ExternalStore<Snapshot> {
  * `watch`/`unwatch` are 1:1 with subscribe/unsubscribe and are ref-counted
  * by cache key.
  */
-const storesByContext = new WeakMap<QueryContext, Map<string, ExternalStore<readonly MaterializedRow[]>>>();
+const storesByContext = new WeakMap<QueryContext, Map<string, ExternalStore<readonly MaterializedRow[] | undefined>>>();
 
 export function useWeftQuerySnapshot(
   context: QueryContext,
   query: ReactiveSqlQuery,
-): ExternalStore<readonly MaterializedRow[]> {
+): ExternalStore<readonly MaterializedRow[] | undefined> {
   let byKey = storesByContext.get(context);
   if (byKey === undefined) {
     byKey = new Map();
@@ -88,14 +88,19 @@ export function useWeftQuerySnapshot(
   const existing = byKey.get(query.cacheKey);
   if (existing !== undefined) return existing;
 
-  const store: ExternalStore<readonly MaterializedRow[]> = {
+  const read = (): readonly MaterializedRow[] | undefined =>
+    context.select(query) === undefined
+      ? undefined
+      : context.engine.getSqlSnapshot(query, context.select, context.rows).rows;
+
+  const store: ExternalStore<readonly MaterializedRow[] | undefined> = {
     subscribe: (onStoreChange) => {
       let live = true;
       let lastRows: readonly MaterializedRow[] | undefined;
       // Both `watch` resolving and an engine recompute can fire against an
       // unchanged result; notify only when `getSnapshot` would actually differ.
       const notifyIfChanged = () => {
-        const rows = context.engine.getSqlSnapshot(query, context.select, context.rows).rows;
+        const rows = read();
         if (rows === lastRows) return;
         lastRows = rows;
         onStoreChange();
@@ -112,7 +117,7 @@ export function useWeftQuerySnapshot(
         context.unwatch(query);
       };
     },
-    getSnapshot: () => context.engine.getSqlSnapshot(query, context.select, context.rows).rows,
+    getSnapshot: read,
   };
   byKey.set(query.cacheKey, store);
   return store;
@@ -127,26 +132,26 @@ export function useWeftQuerySnapshot(
 const derivedStores = new WeakMap<object, WeakMap<object, unknown>>();
 
 export function mapExternalStore<From, To>(
-  store: ExternalStore<readonly From[]>,
+  store: ExternalStore<readonly From[] | undefined>,
   decode: (row: From) => To,
-): ExternalStore<readonly To[]> {
+): ExternalStore<readonly To[] | undefined> {
   let byDecode = derivedStores.get(store);
   if (byDecode === undefined) {
     byDecode = new WeakMap();
     derivedStores.set(store, byDecode);
   }
   const existing = byDecode.get(decode);
-  if (existing !== undefined) return existing as ExternalStore<readonly To[]>;
+  if (existing !== undefined) return existing as ExternalStore<readonly To[] | undefined>;
 
-  let lastInput: readonly From[] | null = null;
-  let lastOutput: readonly To[] = [];
-  const derived: ExternalStore<readonly To[]> = {
+  let lastInput: readonly From[] | undefined | null = null;
+  let lastOutput: readonly To[] | undefined;
+  const derived: ExternalStore<readonly To[] | undefined> = {
     subscribe: store.subscribe,
     getSnapshot: () => {
       const input = store.getSnapshot();
       if (input !== lastInput) {
         lastInput = input;
-        lastOutput = input.map(decode);
+        lastOutput = input?.map(decode);
       }
       return lastOutput;
     },
@@ -172,41 +177,6 @@ export function observedStore<T>(
       const next = read();
       if (cached === null || changed(cached.value, next)) cached = { value: next };
       return cached.value;
-    },
-  };
-}
-
-/**
- * Combines two stores for a relationship-joined hook. `combine` re-runs only
- * when an input snapshot reference changes.
- */
-export function combineExternalStores<A, B, To>(
-  a: ExternalStore<A>,
-  b: ExternalStore<B>,
-  combine: (a: A, b: B) => To,
-): ExternalStore<To> {
-  let lastA: A | undefined;
-  let lastB: B | undefined;
-  let lastOutput: To | undefined;
-  let initialized = false;
-  return {
-    subscribe: (onStoreChange) => {
-      const unsubscribeA = a.subscribe(onStoreChange);
-      const unsubscribeB = b.subscribe(onStoreChange);
-      return () => {
-        unsubscribeA();
-        unsubscribeB();
-      };
-    },
-    getSnapshot: () => {
-      const nextA = a.getSnapshot();
-      const nextB = b.getSnapshot();
-      if (initialized && nextA === lastA && nextB === lastB) return lastOutput as To;
-      lastA = nextA;
-      lastB = nextB;
-      lastOutput = combine(nextA, nextB);
-      initialized = true;
-      return lastOutput;
     },
   };
 }

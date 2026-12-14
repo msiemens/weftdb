@@ -85,8 +85,8 @@ export async function openTodoApp(window: WindowStorages, overrides?: DemoOpenOv
  * The list, in rank order. §7.11 injects the liveness filter, so a deleted row
  * leaves without this statement mentioning it.
  */
-export function todosStore(db: TodoDatabase): ExternalStore<readonly TodosRow[]> {
-  return watchTodos(db.query, (statement) => statement.orderBy("rank"));
+export function todosStore(db: TodoDatabase): ExternalStore<readonly TodosRow[] | undefined> {
+  return watchTodos(db.query, { query: (statement) => statement.orderBy("rank") });
 }
 
 /**
@@ -94,8 +94,8 @@ export function todosStore(db: TodoDatabase): ExternalStore<readonly TodosRow[]>
  * instead of a column on the row type, because `_weft_dirty` is protocol state
  * and the generated row is the application's schema.
  */
-export function dirtyTodosStore(db: TodoDatabase): ExternalStore<readonly TodosRow[]> {
-  return watchTodos(db.query, (statement) => statement.where("_weft_dirty", "!=", 0));
+export function dirtyTodosStore(db: TodoDatabase): ExternalStore<readonly TodosRow[] | undefined> {
+  return watchTodos(db.query, { query: (statement) => statement.where("_weft_dirty", "!=", 0) });
 }
 
 /** What the activity panel shows, and how much of it. Bound parameters of one statement. */
@@ -108,10 +108,10 @@ export const ACTIVITY_ROWS = 8;
  * The `where`, the ordering and the bound go down to SQLite in the storage
  * worker, so eight rows cross the port instead of every event the scope holds.
  */
-export function activityStore(db: TodoDatabase): ExternalStore<readonly TodoEventsRow[]> {
-  return watchTodoEvents(db.query, (statement) =>
-    statement.where("kind", "in", ACTIVITY_KINDS).orderBy("created", "desc").limit(ACTIVITY_ROWS),
-  );
+export function activityStore(db: TodoDatabase): ExternalStore<readonly TodoEventsRow[] | undefined> {
+  return watchTodoEvents(db.query, {
+    query: (statement) => statement.where("kind", "in", ACTIVITY_KINDS).orderBy("created", "desc").limit(ACTIVITY_ROWS),
+  });
 }
 
 /** Adds what only the client knows to a decoded row. */

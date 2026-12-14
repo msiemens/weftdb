@@ -5,7 +5,21 @@
  */
 
 export type { RowSource, QueryContext, ExternalStore } from "./source.ts";
-export { useWeftQuerySnapshot, mapExternalStore, combineExternalStores, observedStore } from "./source.ts";
+export { useWeftQuerySnapshot, mapExternalStore, observedStore } from "./source.ts";
+
+export type {
+  IncludedRow,
+  IncludeMap,
+  IncludeRelationship,
+  IncludeTable,
+  IncludeTables,
+  IncludeValue,
+  NarrowFor,
+  SchemaTypes,
+  StrictInclude,
+  WatchOptions,
+} from "./include.ts";
+export { watchWithIncludes } from "./include.ts";
 
 // Branded `FieldName`/`TableName` key `MaterializedRow` and `QueryKey`;
 // anything reading those shapes needs them beside the row types.

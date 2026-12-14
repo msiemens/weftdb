@@ -6,13 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { FieldName, RowUid, TableName } from "../../core/protocol/index.ts";
-import {
-  combineExternalStores,
-  mapExternalStore,
-  useWeftQuerySnapshot,
-  type ExternalStore,
-  type QueryContext,
-} from "./source.ts";
+import { mapExternalStore, useWeftQuerySnapshot, type ExternalStore, type QueryContext } from "./source.ts";
 import { LIVENESS_STATE_COLUMN } from "./kysely.ts";
 import {
   reactiveSqlQuery,
@@ -96,15 +90,26 @@ describe("useWeftQuerySnapshot", () => {
     const unsubscribe = store.subscribe(() => {});
 
     // `select` answering undefined is pending, not empty.
-    expect(store.getSnapshot()).toEqual([]);
+    expect(store.getSnapshot()).toBeUndefined();
 
     context.deliver([row("a", 1, "first")]);
     const first = store.getSnapshot();
-    expect(first.map((r) => r.fields.get("title" as FieldName))).toEqual(["first"]);
+    expect(first?.map((r) => r.fields.get("title" as FieldName))).toEqual(["first"]);
     expect(store.getSnapshot()).toBe(first);
 
     context.deliver([row("a", 1, "first"), row("b", 1, "second")]);
-    expect(store.getSnapshot().map((r) => String(r.rowUid))).toEqual(["a", "b"]);
+    expect(store.getSnapshot()?.map((r) => String(r.rowUid))).toEqual(["a", "b"]);
+    unsubscribe();
+  });
+
+  it("gives an empty list, not undefined, for a result with no rows", () => {
+    const context = new TestContext();
+    const store = useWeftQuerySnapshot(context, liveTodos);
+    const unsubscribe = store.subscribe(() => {});
+
+    context.deliver([]);
+
+    expect(store.getSnapshot()).toEqual([]);
     unsubscribe();
   });
 
@@ -118,7 +123,7 @@ describe("useWeftQuerySnapshot", () => {
     context.rows.set(`${TABLE}\0z`, row("z", 1, "someone else's"));
     context.engine.notify();
 
-    expect(store.getSnapshot().map((r) => String(r.rowUid))).toEqual(["a"]);
+    expect(store.getSnapshot()?.map((r) => String(r.rowUid))).toEqual(["a"]);
     unsubscribe();
   });
 
@@ -130,7 +135,7 @@ describe("useWeftQuerySnapshot", () => {
     const unsubscribe = store.subscribe(() => {
       notified = true;
     });
-    context.engine.notify();
+    context.deliver([row("a", 1, "first")]);
     return new Promise<void>((resolve) => {
       queueMicrotask(() => {
         expect(notified).toBe(true);
@@ -168,48 +173,5 @@ describe("mapExternalStore", () => {
     const second = mapped.getSnapshot();
     expect(second).not.toBe(first);
     expect(second).toEqual([10, 20]);
-  });
-});
-
-describe("combineExternalStores", () => {
-  function fakeStore<T>(value: () => T): ExternalStore<T> {
-    return { subscribe: () => () => {}, getSnapshot: value };
-  }
-
-  it("recombines only when at least one side's snapshot reference changes", () => {
-    const a: readonly number[] = [1];
-    let b: readonly string[] = ["x"];
-    let combineCalls = 0;
-    const combined = combineExternalStores(
-      fakeStore(() => a),
-      fakeStore(() => b),
-      (left, right) => {
-        combineCalls += 1;
-        return `${left.join(",")}/${right.join(",")}`;
-      },
-    );
-
-    const first = combined.getSnapshot();
-    expect(first).toBe(combined.getSnapshot());
-    expect(combineCalls).toBe(1);
-
-    b = ["y"];
-    const second = combined.getSnapshot();
-    expect(second).toBe("1/y");
-    expect(combineCalls).toBe(2);
-  });
-
-  it("unsubscribes both underlying stores", () => {
-    let unsubscribedA = false;
-    let unsubscribedB = false;
-    const combined = combineExternalStores(
-      { subscribe: () => () => (unsubscribedA = true), getSnapshot: () => 1 },
-      { subscribe: () => () => (unsubscribedB = true), getSnapshot: () => 2 },
-      (left, right) => left + right,
-    );
-    const unsubscribe = combined.subscribe(() => {});
-    unsubscribe();
-    expect(unsubscribedA).toBe(true);
-    expect(unsubscribedB).toBe(true);
   });
 });

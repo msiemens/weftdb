@@ -1,6 +1,5 @@
 /**
- * `generate` file set: `relationships.ts` only when the schema declares a
- * relationship, and cross-file imports matching the filenames `generate`
+ * `generate` file set and cross-file imports matching the filenames `generate`
  * emits. Typecheck of the emitted files together is `fixtures/generated/`,
  * via `pnpm typecheck`.
  */
@@ -29,25 +28,15 @@ const options = {
 };
 
 describe("generate", () => {
-  it("emits relationships.ts with the rest of the file set when a relationship is declared", () => {
-    const files = generate(withRelationship, options);
-    expect(Object.keys(files).sort()).toEqual([
-      "client.ts",
-      "database.ts",
-      "hooks.ts",
-      "mutators.ts",
-      "relationships.ts",
-    ]);
-  });
-
-  it("omits relationships.ts when the schema declares none", () => {
-    const files = generate(withoutRelationship, options);
-    expect(Object.keys(files).sort()).toEqual(["client.ts", "database.ts", "hooks.ts", "mutators.ts"]);
+  it("emits the same file set whether or not a relationship is declared", () => {
+    const four = ["client.ts", "database.ts", "hooks.ts", "mutators.ts"];
+    expect(Object.keys(generate(withRelationship, options)).sort()).toEqual(four);
+    expect(Object.keys(generate(withoutRelationship, options)).sort()).toEqual(four);
   });
 
   it("mutators.ts and hooks.ts import from the filenames generate() emits", () => {
     const files = generate(withRelationship, options);
     expect(files["mutators.ts"]).toContain('from "./client.ts"');
-    expect(files["hooks.ts"]).toContain('from "./relationships.ts"');
+    expect(files["hooks.ts"]).toContain('from "./database.ts"');
   });
 });

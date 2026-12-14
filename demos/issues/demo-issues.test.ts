@@ -14,12 +14,10 @@ import {
   addProject,
   commentsStore,
   issuesStore,
-  issues_projectRelation,
   moveIssue,
   nextStatus,
   openIssueApp,
   projectsStore,
-  projects_issuesRelation,
   removeIssue,
   setIssueBody,
   setIssueStatus,
@@ -46,19 +44,19 @@ function open(name: string): Promise<IssueApp> {
 function watchProjects(app: IssueApp) {
   const store = projectsStore(app.db);
   const stop = store.subscribe(() => undefined);
-  return { rows: () => store.getSnapshot(), stop };
+  return { rows: () => store.getSnapshot() ?? [], stop };
 }
 
 function watchIssues(app: IssueApp) {
   const store = issuesStore(app.db);
   const stop = store.subscribe(() => undefined);
-  return { rows: () => store.getSnapshot(), stop };
+  return { rows: () => store.getSnapshot() ?? [], stop };
 }
 
 function watchThread(app: IssueApp, issueId: string) {
   const store = commentsStore(app.db, issueId);
   const stop = store.subscribe(() => undefined);
-  return { rows: () => store.getSnapshot(), stop };
+  return { rows: () => store.getSnapshot() ?? [], stop };
 }
 
 test("an issue filed on one device reaches the other and keeps its project", async () => {
@@ -79,8 +77,7 @@ test("an issue filed on one device reaches the other and keeps its project", asy
   await eventually(() => projectsB.rows().length === 1, "the project never reached the second device");
 
   // The `hasOne` resolves on the receiving device against rows it now holds.
-  const owner = issues_projectRelation(projectsB.rows())(issuesB.rows()[0]);
-  expect(owner?.name).toBe("Loom firmware");
+  await eventually(() => issuesB.rows()[0]?.project?.name === "Loom firmware", "the project never joined the issue");
 
   projectsA.stop();
   issuesA.stop();
@@ -102,8 +99,7 @@ test("a project counts the issues its hasMany resolves to", async () => {
     await eventually(() => issues.rows().some((row) => row.title === title), `${title} was never written`);
   }
 
-  const owned = projects_issuesRelation(issues.rows())(project);
-  expect(owned).toHaveLength(3);
+  await eventually(() => projects.rows()[0]?.issues.length === 3, "the project never gained its three issues");
 
   // A second project's issues do not leak into the first's count.
   await addProject(a.db, a.identity, "Other", projects.rows());
@@ -112,8 +108,11 @@ test("a project counts the issues its hasMany resolves to", async () => {
   await addIssue(a.db, a.identity, { projectId: other.id, title: "elsewhere" }, issues.rows());
   await eventually(() => issues.rows().length === 4, "the fourth issue was never written");
 
-  expect(projects_issuesRelation(issues.rows())(project)).toHaveLength(3);
-  expect(projects_issuesRelation(issues.rows())(other)).toHaveLength(1);
+  await eventually(
+    () => projects.rows().find((row) => row.id === project.id)?.issues.length === 3,
+    "the first project's count changed",
+  );
+  await eventually(() => projects.rows().find((row) => row.id === other.id)?.issues.length === 1, "the other count");
 
   projects.stop();
   issues.stop();
@@ -305,6 +304,41 @@ test("a move inside a filtered list respaces around the issues the filter hides"
   issues.stop();
 });
 
+test("an issue's comments reach the other device through its include, and leave other issues untouched", async () => {
+  const a = await open("tab-a");
+  const b = await open("tab-b");
+  const projects = watchProjects(a);
+  const issuesA = watchIssues(a);
+  const issuesB = watchIssues(b);
+
+  await addProject(a.db, a.identity, "Loom firmware", projects.rows());
+  await eventually(() => projects.rows().length === 1, "the project was never written");
+  const project = projects.rows()[0];
+  for (const title of ["first issue", "second issue"]) {
+    await addIssue(a.db, a.identity, { projectId: project.id, title }, issuesA.rows());
+    await eventually(() => issuesA.rows().some((row) => row.title === title), `${title} was never written`);
+  }
+  await eventually(
+    () => issuesB.rows().length === 2 && issuesB.rows().every((row) => row.project?.name === "Loom firmware"),
+    "the issues never reached the second device with their project",
+  );
+  const first = issuesA.rows().find((row) => row.title === "first issue")!;
+  const second = () => issuesB.rows().find((row) => row.title === "second issue")!;
+  const untouched = second();
+
+  await addComment(a.db, a.identity, first.id, "on the first", first.comments);
+
+  await eventually(
+    () => issuesB.rows().find((row) => row.title === "first issue")?.comments.length === 1,
+    "the comment never joined its issue on the second device",
+  );
+  expect(second().comments).toBe(untouched.comments);
+
+  projects.stop();
+  issuesA.stop();
+  issuesB.stop();
+});
+
 test("a deleted issue leaves both devices and its project's count", async () => {
   const a = await open("tab-a");
   const b = await open("tab-b");
@@ -321,7 +355,7 @@ test("a deleted issue leaves both devices and its project's count", async () => 
   await removeIssue(a.db, issuesA.rows()[0].rowUid);
 
   await eventually(() => issuesB.rows().length === 0, "the delete never reached the second device");
-  expect(projects_issuesRelation(issuesA.rows())(project)).toHaveLength(0);
+  await eventually(() => projects.rows()[0]?.issues.length === 0, "the project's count never dropped");
 
   projects.stop();
   issuesA.stop();

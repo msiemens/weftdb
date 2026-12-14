@@ -39,8 +39,7 @@ the flag but does not need it, looking in the working directory for `weft.schema
 ## Generated Files
 
 `weft generate` writes `database.ts`, `client.ts`, `mutators.ts`, `hooks.ts` and `client.sql` into
-`--out`, which defaults to `weft-generated`, plus `relationships.ts` when a collection declares a
-relationship. Every file written prints a line to stdout.
+`--out`, which defaults to `weft-generated`. Every file written prints a line to stdout.
 
 ## Client DDL
 

@@ -231,11 +231,18 @@ test("doctor reports a join a JSON schema declares against a field or table that
             local: { table: "issues", localField: "idd", foreignField: "project_id", many: true },
             foreign: { table: "issues", localField: "id", foreignField: "projct_id", many: true },
             fine: { table: "issues", localField: "id", foreignField: "project_id", many: true },
+            fromRowUid: { table: "issues", localField: "_weft_row_uid", foreignField: "project_id", many: true },
+            toRowUid: { table: "issues", localField: "id", foreignField: "_weft_row_uid", many: false },
+            defaulted: { table: "issues", localField: "id", foreignField: "owner_id", many: true },
           },
         },
         issues: {
           kind: "collection",
-          fields: { ...BASE_FIELDS, project_id: { type: "string", merge: "lww", nullable: false } },
+          fields: {
+            ...BASE_FIELDS,
+            project_id: { type: "string", merge: "lww", nullable: false },
+            owner_id: { type: "string", merge: "lww", nullable: false, default: "" },
+          },
           relationships: {},
         },
       },
@@ -251,6 +258,7 @@ test("doctor reports a join a JSON schema declares against a field or table that
       "weft doctor: warning: projects.absent references missing table nowhere",
       "weft doctor: warning: projects.local references missing field projects.idd",
       "weft doctor: warning: projects.foreign references missing field issues.projct_id",
+      "weft doctor: warning: projects.defaulted joins on issues.owner_id, which declares a default",
     ],
   );
   assert.ok(!run.stdout.includes("weft doctor: ok"), run.stdout);

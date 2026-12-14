@@ -1,6 +1,6 @@
 /**
- * Schema emitters: client DDL, Kysely `Database` types, relationship join
- * helpers, the client binding, and additive-evolution lint. `runtime.ts`
+ * Schema emitters: client DDL, Kysely `Database` types, the client binding,
+ * and additive-evolution lint. `runtime.ts`
  * builds the `SchemaDescriptor`; `mutators.ts`/`hooks.ts` emit the mutation
  * and read surfaces; `generate.ts` writes one file set. Relay DDL is protocol
  * structure (`relay/persistence/ddl.ts`); it takes no application schema.
@@ -34,11 +34,9 @@
 import {
   fieldStorage,
   identityOf,
-  ROW_UID_LINK,
   type CollectionDefinition,
   type FieldDefinition,
   type RankFieldOptions,
-  type RelationshipDefinition,
   type SchemaDefinition,
 } from "./dsl.ts";
 import { stableStringify, type WireValue } from "../shared/codec/json-value.ts";
@@ -50,7 +48,6 @@ import {
   propertyName,
   quoteIdent,
   tsType,
-  typeName,
   usesTemporalInstant,
   writeTsType,
 } from "./shared.ts";
@@ -263,43 +260,6 @@ function typeFields(collection: CollectionDefinition): string {
   return [...domain, ...internal].join("\n");
 }
 
-// Relationship helpers: schema-structural, no protocol coupling.
-
-/**
- * Exported because `hooks.ts` generates a joined hook per relationship and
- * must refuse the same name collisions `generateRelationshipHelpers` would.
- */
-export function assertDistinctRelationshipNames(schema: SchemaDefinition): void {
-  const claimed = new Map<string, string>();
-  for (const [tableName, collection] of Object.entries(schema.collections)) {
-    for (const relationshipName of Object.keys(collection.relationships)) {
-      const path = `${tableName}.${relationshipName}`;
-      for (const generated of [
-        `${tableName}_${relationshipName}Relation`,
-        typeName(`${tableName}_${relationshipName}`, "Result"),
-      ]) {
-        const existing = claimed.get(generated);
-        if (existing !== undefined && existing !== path) {
-          throw new Error(
-            `relationships ${JSON.stringify(existing)} and ${JSON.stringify(path)} generate the same name ` +
-              `(${generated}); rename one of them so the generated code can tell them apart`,
-          );
-        }
-        claimed.set(generated, path);
-      }
-    }
-  }
-}
-
-function joinedFieldType(schema: SchemaDefinition, table: string, field: string): string {
-  if (field === ROW_UID_LINK) return "{ readonly rowUid: RowUid }";
-  const collection = schema.collections[table];
-  if (collection === undefined || !Object.hasOwn(collection.fields, field)) {
-    return "Readonly<Record<string, unknown>>";
-  }
-  return `Pick<Database[${JSON.stringify(table)}], ${JSON.stringify(field)}>`;
-}
-
 /**
  * Application entry bound to this schema. Emitted so `SchemaShape` stays in
  * `WeftClient`'s return type: a hand-written `configureClient` would
@@ -366,109 +326,6 @@ export interface ClientBindingOptions {
   readonly runtimeModule: string;
   /** The module exporting the `SchemaDefinition` as `schema`. */
   readonly schemaModule: string;
-}
-
-export interface RelationshipHelperOptions {
-  /**
-   * Import specifier for the client package, e.g. `"weft/client"` (for
-   * `RowUid`). Required only when a relationship links on `S.rowUid`.
-   */
-  readonly clientModule?: string;
-}
-
-/** In-memory join index builders: `O(1)` lookup per source row once built. */
-export function generateRelationshipHelpers(schema: SchemaDefinition, options: RelationshipHelperOptions = {}): string {
-  assertDistinctRelationshipNames(schema);
-  let joinsMany = false;
-  let joinsRowUid = false;
-  const helpers = Object.entries(schema.collections)
-    .flatMap(([tableName, collection]) =>
-      Object.entries(collection.relationships).map(([relationshipName, relationship]) =>
-        generateOneRelationshipHelper(schema, tableName, relationshipName, relationship, (many) => {
-          joinsMany = joinsMany || many;
-          joinsRowUid = joinsRowUid || relationship.foreignField === ROW_UID_LINK;
-        }),
-      ),
-    )
-    .join("\n\n");
-  if (helpers.length === 0) return "export {};\n";
-  const header: string[] = [];
-  if (joinsRowUid) {
-    if (options.clientModule === undefined) {
-      throw new Error("a relationship links on S.rowUid; generateRelationshipHelpers needs options.clientModule");
-    }
-    header.push(`import type { RowUid } from ${JSON.stringify(options.clientModule)};`, "");
-  }
-  // `generate.ts` writes `generateDatabaseTypes` to `database.ts`, an ordinary
-  // source file, so the specifier names it with its extension the way
-  // NodeNext resolution requires.
-  if (helpers.includes("Database[")) header.push('import type { Database } from "./database.ts";', "");
-  if (joinsMany) {
-    header.push(
-      "// Shared empty array so unmatched source rows keep referential equality.",
-      "const weftNoRows: readonly never[] = [];",
-      "",
-    );
-  }
-  return `${header.join("\n")}${header.length === 0 ? "" : "\n"}${helpers}\n`;
-}
-
-function generateOneRelationshipHelper(
-  schema: SchemaDefinition,
-  tableName: string,
-  relationshipName: string,
-  relationship: RelationshipDefinition,
-  noteMany: (many: boolean) => void,
-): string {
-  const target = schema.collections[relationship.table];
-  const row = target === undefined ? "unknown" : `Database[${JSON.stringify(relationship.table)}]`;
-  const helper = `${tableName}_${relationshipName}Relation`;
-  const result = typeName(`${tableName}_${relationshipName}`, "Result");
-  const targetBound = joinedFieldType(schema, relationship.table, relationship.foreignField);
-  const sourceBound = joinedFieldType(schema, tableName, relationship.localField);
-  // §2.6 protocol identity: the decoded row exposes it as `rowUid`, not the
-  // raw `_weft_row_uid` column `joinedFieldType`'s bound types against.
-  const foreign = JSON.stringify(relationship.foreignField === ROW_UID_LINK ? "rowUid" : relationship.foreignField);
-  const local = JSON.stringify(relationship.localField);
-  const signature = [
-    `export function ${helper}<Target extends ${targetBound}>(`,
-    "  targets: readonly Target[],",
-    `): (source: ${sourceBound}) => ${result}<Target> {`,
-  ];
-  if (!relationship.many) {
-    noteMany(false);
-    return [
-      `/** The \`${relationship.table}\` row \`${tableName}.${relationshipName}\` joins to. */`,
-      `export type ${result}<Target = ${row}> = Target | undefined;`,
-      "",
-      `/** Build the lookup for the \`${tableName}.${relationshipName}\` relation. */`,
-      ...signature,
-      "  const index = new Map<string, Target>();",
-      "  for (const target of targets) {",
-      `    const key = String(target[${foreign}]);`,
-      "    if (!index.has(key)) index.set(key, target);",
-      "  }",
-      `  return (source) => index.get(String(source[${local}]));`,
-      "}",
-    ].join("\n");
-  }
-  noteMany(true);
-  return [
-    `/** The \`${relationship.table}\` rows \`${tableName}.${relationshipName}\` joins to. */`,
-    `export type ${result}<Target = ${row}> = readonly Target[];`,
-    "",
-    `/** Build the lookup for the \`${tableName}.${relationshipName}\` relation. */`,
-    ...signature,
-    "  const index = new Map<string, Target[]>();",
-    "  for (const target of targets) {",
-    `    const key = String(target[${foreign}]);`,
-    "    const bucket = index.get(key);",
-    "    if (bucket === undefined) index.set(key, [target]);",
-    "    else bucket.push(target);",
-    "  }",
-    `  return (source) => index.get(String(source[${local}])) ?? weftNoRows;`,
-    "}",
-  ].join("\n");
 }
 
 // ===========================================================================

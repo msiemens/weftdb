@@ -33,6 +33,8 @@ import {
 } from "./store.ts";
 import { DEMO } from "./scope.ts";
 
+const NO_TODOS: readonly TodosRow[] = [];
+
 export function App({ app }: { readonly app: TodoApp }): ReactNode {
   const { db, identity } = app;
 
@@ -43,8 +45,8 @@ export function App({ app }: { readonly app: TodoApp }): ReactNode {
   const unsent = useWeft(useMemo(() => dirtyTodosStore(db), [db]));
   const status = useWeftStatus();
 
-  const dirty = useMemo(() => new Set(unsent.map((row) => String(row.rowUid))), [unsent]);
-  const todos = useMemo(() => rows.map((row) => todoView(row, dirty)), [rows, dirty]);
+  const dirty = useMemo(() => new Set(unsent?.map((row) => String(row.rowUid))), [unsent]);
+  const todos = useMemo(() => (rows ?? NO_TODOS).map((row) => todoView(row, dirty)), [rows, dirty]);
 
   // The seed decides once per scope and waits on a sync to do it, so it reads
   // the count from a watch of its own instead of from this render. Depending
@@ -53,7 +55,7 @@ export function App({ app }: { readonly app: TodoApp }): ReactNode {
   useEffect(() => {
     const store = todosStore(db);
     const stop = store.subscribe(() => undefined);
-    void seedTodos(app, window.localStorage, () => store.getSnapshot().length).finally(stop);
+    void seedTodos(app, window.localStorage, () => store.getSnapshot()?.length ?? 0).finally(stop);
   }, [app, db]);
 
   return (
@@ -63,21 +65,21 @@ export function App({ app }: { readonly app: TodoApp }): ReactNode {
       {/* Composer, rows and empty state are one surface. It is a single list,
           and the styling reads it that way. */}
       <section className="list">
-        <Composer db={db} identity={identity} rows={rows} />
+        <Composer db={db} identity={identity} rows={rows ?? NO_TODOS} />
         <ol className="todos">
           {todos.map((todo, index) => (
             <TodoItem
               key={String(todo.rowUid)}
               db={db}
               identity={identity}
-              rows={rows}
+              rows={rows ?? NO_TODOS}
               todo={todo}
               index={index}
               total={todos.length}
             />
           ))}
         </ol>
-        {todos.length === 0 ? <p className="empty">Nothing on the list. Add something.</p> : null}
+        {rows?.length === 0 ? <p className="empty">Nothing on the list. Add something.</p> : null}
       </section>
       <Activity db={db} />
       <Guide />
@@ -365,7 +367,7 @@ function Notes({ db, todo }: { readonly db: TodoDatabase; readonly todo: TodoVie
 
 function Activity({ db }: { readonly db: TodoDatabase }): ReactNode {
   const entries = useWeft(useMemo(() => activityStore(db), [db]));
-  if (entries.length === 0) return null;
+  if (entries === undefined || entries.length === 0) return null;
 
   return (
     <section className="activity">
