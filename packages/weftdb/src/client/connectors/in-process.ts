@@ -34,6 +34,7 @@ export function inProcess(options: InProcessOptions): Connector {
       core: createClientProtocol({ authoring: schema }),
       store: options.store,
       transport: prepared.transport,
+      ...(openOptions.online === undefined ? {} : { online: openOptions.online }),
       timers: options.timers ?? platformTimers(),
       nowMs,
       ...(openOptions.onError === undefined ? {} : { onError: openOptions.onError }),

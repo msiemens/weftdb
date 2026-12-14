@@ -753,7 +753,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           command.clientId,
           hydrated,
           // §6.1/§6.2: this device's own clock, which may be skewed from `nowMs`.
-          { kind: "restart", nowMs: clientNowMs(world, command.clientId) },
+          { kind: "restart", online: true, nowMs: clientNowMs(world, command.clientId) },
           `rs:${key}:${world.nowMs}`,
           [
             `restart_client ${key}: rehydrated from durable rev ${String(durable.revision)}; ephemeral state and timers lost; in-flight responses retained (§8.11)`,
@@ -815,7 +815,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
           command.clientId,
           hydrated,
           // §6.1/§6.2: this device's own clock, which may be skewed from `nowMs`.
-          { kind: "restart", nowMs: clientNowMs(world, command.clientId) },
+          { kind: "restart", online: true, nowMs: clientNowMs(world, command.clientId) },
           `rb:${key}:${ckey}`,
           [
             `rollback_client ${key} to ${ckey}: durable rev ${String(fromRev)} -> ${String(checkpoint.state.durable.revision)}; transmission history is NOT restored evidence (§2.5, §8.34)`,

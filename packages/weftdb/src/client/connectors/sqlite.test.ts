@@ -515,6 +515,35 @@ describe("sqlite() connector: `query` touched by an in-process caller", () => {
   });
 });
 
+describe("sqlite() connector: `online: false`", () => {
+  it("sends nothing to the relay until setOnline(true)", async () => {
+    const id = freshIdentity();
+    const sent: unknown[] = [];
+    const relay: RelayTransport = () => ({
+      send: (envelope) => {
+        sent.push(envelope);
+        return Promise.resolve();
+      },
+      subscribe: () => () => {},
+    });
+    const client = configureClient<Shape>({
+      schema: () => schemaFor(id),
+      storage: sqlite({ executor: memoryExecutor(), definition, relay }),
+      namespace: `test-${id.scopeId}`,
+    });
+    const db = await client.open(id.scopeId, { online: false });
+
+    await db.create("notes", { title: "offline", pinned: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent).toEqual([]);
+
+    await db.setOnline(true);
+    await vi.waitFor(() => expect(sent.length).toBeGreaterThan(0));
+
+    await db.close();
+  });
+});
+
 describe("reportDevModeSchemaDrift (§7.3 dev-mode signal)", () => {
   function captureSchemaMessages(): { readonly messages: string[]; readonly restore: () => void } {
     const messages: string[] = [];

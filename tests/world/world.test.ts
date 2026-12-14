@@ -3283,6 +3283,7 @@ describe("client recovery scenarios (scripted)", () => {
     // §3.13 steps 1-2: a restart with unresolved intent begins the scan.
     const scanning = clientCore.step(withIntent, {
       kind: "restart",
+      online: true,
       nowMs: base.nowMs,
     }).state;
     assert.ok(scanning.ephemeral.statusScan !== null, "the scan did not begin");

@@ -112,6 +112,7 @@ export interface OpenOptions {
    * that threw. A mutation that does not become durable throws `MutationError`.
    */
   readonly onError?: (error: Error) => void;
+  readonly online?: boolean;
   /**
    * When true, this database exposes `debug` for inspect and the envelope
    * log. Leave unset in production so the field stays absent.

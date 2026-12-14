@@ -301,6 +301,8 @@ export interface ClientRuntimeDependencies<DomainTx = unknown> {
   /** Reconnect probe, when the transport has one. */
   readonly connection?: ConnectionSupervisor;
 
+  readonly online?: boolean;
+
   readonly reconnect?: ReconnectPolicy;
 
   /**
@@ -417,6 +419,8 @@ export class ClientRuntime<DomainTx = unknown> {
 
   private reconnectAttempt = 0;
 
+  private online: boolean;
+
   /**
    * Open client transaction, if any. While set, durable commits wait, then
    * reload and re-step (§5.9 revalidation). Network and ephemeral-only
@@ -435,7 +439,9 @@ export class ClientRuntime<DomainTx = unknown> {
   private writesWaiting = 0;
   private readonly writeWaiters: Array<() => void> = [];
 
-  constructor(readonly deps: ClientRuntimeDependencies<DomainTx>) {}
+  constructor(readonly deps: ClientRuntimeDependencies<DomainTx>) {
+    this.online = deps.online ?? true;
+  }
 
   get clientTransactionOpen(): boolean {
     return this.clientTxn !== null;
@@ -481,7 +487,7 @@ export class ClientRuntime<DomainTx = unknown> {
       this.onEnvelope(envelope);
     });
 
-    await this.submit((nowMs) => ({ kind: "restart", nowMs }));
+    await this.submit((nowMs) => ({ kind: "restart", online: this.online, nowMs }));
   }
 
   /**
@@ -521,6 +527,7 @@ export class ClientRuntime<DomainTx = unknown> {
     // application had just taken offline. The caller who said offline is the
     // one who says online, so an armed dial is retired here.
     if (!online) this.deps.timers.cancel(RECONNECT_TIMER_ID);
+    this.online = online;
     return this.submit((nowMs) =>
       online ? { kind: "transport_online", nowMs } : { kind: "transport_offline", nowMs },
     ).then(() => undefined);

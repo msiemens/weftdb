@@ -647,7 +647,7 @@ export type ClientEvent =
     }
   | { readonly kind: "timer_fired"; readonly timerId: TimerId; readonly nowMs: number }
   | { readonly kind: "durable_local_state_changed"; readonly nowMs: number }
-  | { readonly kind: "restart"; readonly nowMs: number }
+  | { readonly kind: "restart"; readonly online: boolean; readonly nowMs: number }
   | {
       /**
        * §7.13. One local mutation: the application's domain change and the

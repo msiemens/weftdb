@@ -340,7 +340,7 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
           // because a restore can bring back a stale "never sent".
           const fresh: ClientState = {
             durable: state.durable,
-            ephemeral: emptyEphemeralState(),
+            ephemeral: { ...emptyEphemeralState(), online: event.online },
           };
           return continueWith(noTransition(beginStatusScan(fresh)), event.nowMs);
         }

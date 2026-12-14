@@ -128,6 +128,7 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
         },
         encodeRowUid: schema.encodeRowUid,
         ...(supervisor === null ? {} : { connection: supervisor }),
+        ...(openOptions.online === undefined ? {} : { online: openOptions.online }),
         timers: options.timers ?? platformTimers(),
         nowMs,
         ...(openOptions.onError === undefined ? {} : { onError: openOptions.onError }),
