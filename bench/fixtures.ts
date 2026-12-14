@@ -36,6 +36,7 @@ import {
   RelayRuntime,
   type AuthContext,
   type AuthenticatedInboundEnvelope,
+  type Authenticator,
   type LinearizableStore,
   type RelayResponseSink,
 } from "../packages/weftdb/src/relay/index.ts";
@@ -256,6 +257,14 @@ export function liveRows(db: BenchDatabase): number {
   return count;
 }
 
+export function waitForRowCount(db: BenchDatabase, count: number, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<void> {
+  return waitUntil(
+    () => liveRows(db) === count,
+    () => `a bench device's row cache never reached ${count} rows (holds ${liveRows(db)})`,
+    timeoutMs,
+  );
+}
+
 export function fieldOf(db: BenchDatabase, rowUid: string, field: string): unknown {
   return db.query.rows.get(`${TODOS}\0${rowUid}`)?.fields.get(field as FieldName) ?? null;
 }
@@ -322,6 +331,19 @@ function benchTokens(devices: number): ReadonlyMap<string, AuthContext> {
   );
 }
 
+export function benchScope(index: number): string {
+  return `${SCOPE}-${index}`;
+}
+
+function benchScopeTokens(scopes: number): ReadonlyMap<string, AuthContext> {
+  return new Map(
+    Array.from({ length: scopes }, (_unused, index) => [
+      benchToken(index),
+      authContext(`scope-device-${index}`, [benchScope(index)]),
+    ]),
+  );
+}
+
 export interface BenchRelay extends AsyncDisposable {
   readonly url: string;
   readonly socketUrl: string;
@@ -330,8 +352,7 @@ export interface BenchRelay extends AsyncDisposable {
 
 const PORT_ATTEMPTS = 8;
 
-export async function startBenchRelay(devices: number, store?: LinearizableStore): Promise<BenchRelay> {
-  const authenticator = staticTokenAuthenticator(benchTokens(devices));
+async function startRelayWith(authenticator: Authenticator<string>, store?: LinearizableStore): Promise<BenchRelay> {
   for (let attempt = 0; attempt < PORT_ATTEMPTS; attempt += 1) {
     const relay = await startRelay({
       host: "127.0.0.1",
@@ -354,6 +375,15 @@ export async function startBenchRelay(devices: number, store?: LinearizableStore
     await relay.close();
   }
   throw new Error(`no usable loopback port after ${PORT_ATTEMPTS} attempts`);
+}
+
+export async function startBenchRelay(devices: number, store?: LinearizableStore): Promise<BenchRelay> {
+  return startRelayWith(staticTokenAuthenticator(benchTokens(devices)), store);
+}
+
+/** One relay, `scopes` scopes, one token per scope, each authorized for only its own scope. */
+export async function startBenchScopeRelay(scopes: number): Promise<BenchRelay> {
+  return startRelayWith(staticTokenAuthenticator(benchScopeTokens(scopes)));
 }
 
 async function reachable(url: string): Promise<boolean> {

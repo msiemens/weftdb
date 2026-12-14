@@ -11,6 +11,7 @@ import {
   startInProcessRelay,
   tempDirectory,
   todoFields,
+  waitForRowCount,
   waitForSettled,
   type InProcessRelay,
   type TempDirectory,
@@ -92,6 +93,7 @@ async function editCase(config: BenchConfig, rows: number, directory: TempDirect
       copyOf(directory, source.path, devices),
       source.relay,
     );
+    await waitForRowCount(client.db, rows);
     const first = [...client.db.query.rows.values()].find((row) => String(row.tableName) === TODOS);
     if (first === undefined) throw new Error("the persisted device holds no todo row");
     const start = performance.now();

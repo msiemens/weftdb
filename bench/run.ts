@@ -40,6 +40,7 @@ import { persistence } from "./cases/persistence.ts";
 import { relayDurable } from "./cases/relay-durable.ts";
 import { relayThroughput } from "./cases/relay-throughput.ts";
 import { snapshot } from "./cases/snapshot.ts";
+import { sustainedLoad } from "./cases/sustained-load.ts";
 import { syncLatency } from "./cases/sync-latency.ts";
 import { workerBoundary } from "./cases/worker-boundary.ts";
 import { renderMarkdown } from "./report.ts";
@@ -57,6 +58,7 @@ const GROUPS: readonly BenchGroup[] = [
   relayThroughput,
   relayDurable,
   convergence,
+  sustainedLoad,
 ];
 
 // Op counts are multiples of the seven a create emits, so a size names a whole
