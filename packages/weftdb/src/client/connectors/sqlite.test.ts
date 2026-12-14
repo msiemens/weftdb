@@ -12,25 +12,16 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { ChangeSet, ChangedRow } from "../api.ts";
-import type {
-  FieldName,
-  FieldRecord,
-  RelaySeq,
-  Revision,
-  RowUid,
-  ScopeId,
-  TableName,
-} from "../../core/protocol/index.ts";
-import type { ClientDurableState } from "../../core/client/index.ts";
+import type { FieldName, Revision, RowUid, ScopeId, TableName } from "../../core/protocol/index.ts";
 import { asyncSqlExecutor, type AsyncSqlExecutor, type SqlStatement } from "../../shared/sql/executor.ts";
 import { openSqliteExecutor } from "../../relay/storage/node-sqlite.ts";
 import { buildSchemaDescriptor } from "../../codegen/runtime.ts";
-import { defineSchema, identityOf, S } from "../../codegen/dsl.ts";
+import { defineSchema, S } from "../../codegen/dsl.ts";
 import { installFrameworkSchema, reconcileClientSchema } from "../persistence/sqlite.ts";
 import { initialDurableState } from "../bootstrap.ts";
 import { reactiveSqlQuery, type ReactiveSqlQuery } from "../query/index.ts";
 import { LIVENESS_STATE_COLUMN } from "../query/index.ts";
-import { RowCache, reportDevModeSchemaDrift, sqlite } from "./sqlite.ts";
+import { RowCache, reportHiddenRows, sqlite } from "./sqlite.ts";
 import { configureClient } from "../open.ts";
 import { setWeftLogger, type WeftLogEvent } from "../log.ts";
 import type { RelayTransport } from "../transport/relay.ts";
@@ -544,7 +535,7 @@ describe("sqlite() connector: `online: false`", () => {
   });
 });
 
-describe("reportDevModeSchemaDrift (§7.3 dev-mode signal)", () => {
+describe("reportHiddenRows (§7.11)", () => {
   function captureSchemaMessages(): { readonly messages: string[]; readonly restore: () => void } {
     const messages: string[] = [];
     setWeftLogger((event: WeftLogEvent) => {
@@ -566,17 +557,15 @@ describe("reportDevModeSchemaDrift (§7.3 dev-mode signal)", () => {
 
     const capture = captureSchemaMessages();
     try {
-      await reportDevModeSchemaDrift(executor, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+      await reportHiddenRows(executor, schema);
     } finally {
       capture.restore();
     }
 
-    expect(
-      capture.messages.some((m) => m.startsWith("notes:") && m.includes("1 row(s) hidden") && m.includes("title")),
-    ).toBe(true);
+    expect(capture.messages).toEqual(["notes: 1 row(s) are hidden because a required field has no value: title"]);
   });
 
-  it("prints nothing for a scope with no drift and no hidden rows", async () => {
+  it("prints nothing for a scope with no hidden rows", async () => {
     const executor = memoryExecutor();
     await installFrameworkSchema(executor);
     await reconcileClientSchema(executor, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
@@ -584,90 +573,11 @@ describe("reportDevModeSchemaDrift (§7.3 dev-mode signal)", () => {
 
     const capture = captureSchemaMessages();
     try {
-      await reportDevModeSchemaDrift(executor, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
+      await reportHiddenRows(executor, schema);
     } finally {
       capture.restore();
     }
 
     expect(capture.messages).toEqual([]);
-  });
-
-  it("reports a row held under an identity no field declares, and nothing once retired names it", async () => {
-    const executor = memoryExecutor();
-    await installFrameworkSchema(executor);
-    await reconcileClientSchema(executor, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
-
-    const oldIdentity = identityOf("status", { type: "string", merge: "lww", nullable: false }) as FieldName;
-    const base = initialDurableState({ scopeId: "scope-1" as ScopeId });
-    const record: FieldRecord = {
-      table: NOTES,
-      rowUid: "note-1" as RowUid,
-      field: oldIdentity,
-      scopeId: "scope-1" as ScopeId,
-      value: new TextEncoder().encode(JSON.stringify("archived")),
-      hlc: { wallMs: 1, logicalCounter: 0, writerId: base.writerId },
-      relaySeq: 0 as RelaySeq,
-    };
-    const withDrift: ClientDurableState = { ...base, shadow: { ...base.shadow, fields: { k1: record } } };
-
-    const capture = captureSchemaMessages();
-    try {
-      await reportDevModeSchemaDrift(executor, schema, withDrift);
-    } finally {
-      capture.restore();
-    }
-    expect(capture.messages.some((m) => m.includes('"status~string"') && m.includes("1 row(s) hold"))).toBe(true);
-
-    const retiredDefinition = defineSchema({
-      notes: S.collection({ title: S.string(), pinned: S.boolean() }, {}, { retired: ["status~string"] }),
-      tags: S.collection({ label: S.string() }),
-    });
-    const retiredSchema = buildSchemaDescriptor(retiredDefinition, { scopeId: "scope-1" as ScopeId });
-    const secondCapture = captureSchemaMessages();
-    try {
-      await reportDevModeSchemaDrift(executor, retiredSchema, withDrift);
-    } finally {
-      secondCapture.restore();
-    }
-    expect(secondCapture.messages.some((m) => m.includes("status~string"))).toBe(false);
-  });
-
-  it("reports a shadow value under an undeclared table as a removed collection, and nothing once retired names it", async () => {
-    const executor = memoryExecutor();
-    await installFrameworkSchema(executor);
-    await reconcileClientSchema(executor, definition, schema, initialDurableState({ scopeId: "scope-1" as ScopeId }));
-
-    const base = initialDurableState({ scopeId: "scope-1" as ScopeId });
-    const record: FieldRecord = {
-      table: "archive" as TableName,
-      rowUid: "row-1" as RowUid,
-      field: "title~string" as FieldName,
-      scopeId: "scope-1" as ScopeId,
-      value: new TextEncoder().encode(JSON.stringify("gone")),
-      hlc: { wallMs: 1, logicalCounter: 0, writerId: base.writerId },
-      relaySeq: 0 as RelaySeq,
-    };
-    const withDrift: ClientDurableState = { ...base, shadow: { ...base.shadow, fields: { k1: record } } };
-
-    const capture = captureSchemaMessages();
-    try {
-      await reportDevModeSchemaDrift(executor, schema, withDrift);
-    } finally {
-      capture.restore();
-    }
-    expect(
-      capture.messages.some(
-        (m) => m.startsWith("archive:") && m.includes("collection removed") && m.includes("1 row(s)"),
-      ),
-    ).toBe(true);
-
-    const retiredSchema = { ...schema, retired: ["archive"] };
-    const secondCapture = captureSchemaMessages();
-    try {
-      await reportDevModeSchemaDrift(executor, retiredSchema, withDrift);
-    } finally {
-      secondCapture.restore();
-    }
-    expect(secondCapture.messages.some((m) => m.includes("archive"))).toBe(false);
   });
 });

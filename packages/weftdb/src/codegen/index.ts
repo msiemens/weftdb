@@ -486,13 +486,7 @@ export function lintAdditiveEvolution(baseline: SchemaDefinition, current: Schem
   for (const tableName of [...tableNames].sort()) {
     const before = baseline.collections[tableName];
     const after = current.collections[tableName];
-    if (after === undefined) {
-      if (before !== undefined && !current.retired.includes(tableName)) {
-        findings.push(`${tableName}: table removed; add it to the schema's retired if the drop was deliberate`);
-      }
-      continue;
-    }
-    if (before === undefined) continue;
+    if (before === undefined || after === undefined) continue;
     findings.push(...lintTableEvolution(tableName, before, after));
   }
   return findings;
@@ -502,66 +496,79 @@ function lintTableEvolution(tableName: string, before: CollectionDefinition, aft
   const findings: string[] = [];
   if (before.kind !== after.kind) {
     findings.push(
-      `${tableName}: kind changed from ${before.kind} to ${after.kind}; undetectable to a device still authoring under the old mode`,
+      `${tableName}: changed from ${before.kind} to ${after.kind}; older versions still treat it as a ${before.kind}`,
     );
   }
   const beforeByIdentity = identityMap(before);
   const afterByIdentity = identityMap(after);
-  const retired = new Set(after.retired);
+  const afterByWireName = new Map([...afterByIdentity.values()].map((entry) => [wireNameOf(entry), entry]));
 
-  for (const [identity, beforeField] of beforeByIdentity) {
-    const afterField = afterByIdentity.get(identity);
-    if (afterField === undefined) {
-      if (!retired.has(identity)) {
-        findings.push(`${tableName}.${identity}: removed; add it to ${tableName}'s retired if the drop was deliberate`);
+  for (const [identity, beforeEntry] of beforeByIdentity) {
+    const beforeField = beforeEntry.field;
+    const afterEntry = afterByIdentity.get(identity);
+    if (afterEntry === undefined) {
+      const retyped = afterByWireName.get(wireNameOf(beforeEntry));
+      if (retyped !== undefined) {
+        findings.push(
+          `${tableName}.${retyped.name}: type changed from ${beforeField.type} to ${retyped.field.type}; ` +
+            "it is a new field, and values written under the old type are not converted",
+        );
       }
       continue;
     }
+    const path = `${tableName}.${afterEntry.name}`;
+    const afterField = afterEntry.field;
     if (beforeField.merge !== afterField.merge) {
       findings.push(
-        `${tableName}.${identity}: merge changed from ${beforeField.merge} to ${afterField.merge}; undetectable ` +
-          "to a device still authoring under the old mode",
+        `${path}: merge changed from ${beforeField.merge} to ${afterField.merge}; older versions still merge it as ${beforeField.merge}`,
       );
     }
-    if (beforeField.nullable !== afterField.nullable) {
-      findings.push(
-        `${tableName}.${identity}: nullable changed from ${String(beforeField.nullable)} to ${String(afterField.nullable)}`,
-      );
+    if (beforeField.nullable && !afterField.nullable) {
+      findings.push(`${path}: became required; rows where it is null are hidden`);
+    }
+    if (!beforeField.nullable && afterField.nullable) {
+      findings.push(`${path}: became nullable; older versions hide rows where it is null`);
     }
     if (!sameDefault(beforeField.default, afterField.default)) {
       findings.push(
-        `${tableName}.${identity}: default changed from ${describeDefault(beforeField.default)} to ${describeDefault(afterField.default)}`,
+        `${path}: default changed from ${describeDefault(beforeField.default)} to ${describeDefault(afterField.default)}; ` +
+          "older versions still show the old default for rows without a value",
       );
     }
-    if (beforeField.type !== afterField.type) {
-      if (beforeField.type === "enum") findings.push(`${tableName}.${identity}: enum widened to string`);
-      else findings.push(`${tableName}.${identity}: string narrowed to enum; older builds keep writing any string`);
-    } else {
-      const beforeValues = beforeField.values ?? [];
-      const afterValues = afterField.values ?? [];
-      const removedValues = beforeValues.filter((value) => !afterValues.includes(value));
-      const addedValues = afterValues.filter((value) => !beforeValues.includes(value));
-      if (removedValues.length > 0)
-        findings.push(`${tableName}.${identity}: enum values removed: ${removedValues.join(", ")}`);
-      if (addedValues.length > 0)
-        findings.push(`${tableName}.${identity}: enum values added: ${addedValues.join(", ")}`);
+    if (beforeField.type === "string" && afterField.type === "enum") {
+      findings.push(`${path}: changed from string to enum; older versions can still write any string`);
+    }
+    const beforeValues = beforeField.type === "enum" ? (beforeField.values ?? []) : [];
+    const afterValues = afterField.type === "enum" ? (afterField.values ?? []) : [];
+    const removedValues = beforeValues.filter((value) => !afterValues.includes(value));
+    if (afterField.type === "enum" && removedValues.length > 0) {
+      findings.push(`${path}: enum values removed (${removedValues.join(", ")}); older versions can still write them`);
     }
   }
 
-  for (const [identity, afterField] of afterByIdentity) {
+  for (const [identity, afterEntry] of afterByIdentity) {
     if (beforeByIdentity.has(identity)) continue;
-    if (afterField.nullable || afterField.default !== undefined) continue;
+    if (afterEntry.field.nullable || afterEntry.field.default !== undefined) continue;
     findings.push(
-      `${tableName}.${identity}: new field is non-nullable with no default; an existing row will be hidden until backfilled (§7.11)`,
+      `${tableName}.${afterEntry.name}: new field is non-nullable with no default; existing rows are hidden until they get a value for it`,
     );
   }
   return findings;
 }
 
-function identityMap(collection: CollectionDefinition): Map<string, FieldDefinition> {
-  const map = new Map<string, FieldDefinition>();
-  for (const [fieldName, field] of Object.entries(collection.fields)) map.set(identityOf(fieldName, field), field);
+interface NamedField {
+  readonly name: string;
+  readonly field: FieldDefinition;
+}
+
+function identityMap(collection: CollectionDefinition): Map<string, NamedField> {
+  const map = new Map<string, NamedField>();
+  for (const [name, field] of Object.entries(collection.fields)) map.set(identityOf(name, field), { name, field });
   return map;
+}
+
+function wireNameOf(entry: NamedField): string {
+  return entry.field.wire ?? entry.name;
 }
 
 function describeDefault(value: WireValue | undefined): string {

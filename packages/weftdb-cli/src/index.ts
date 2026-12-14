@@ -142,15 +142,15 @@ async function runDoctor(args: readonly string[]): Promise<void> {
   say(`schema ${schemaPath}`);
   say(`collections ${String(Object.keys(schema.collections).length)}`);
 
-  for (const warning of relationshipWarnings(schema)) say(`warning: ${warning}`);
+  const warnings = relationshipWarnings(schema);
+  for (const warning of warnings) say(`warning: ${warning}`);
 
   const against = optionalArg(args, "--against");
-  if (against !== undefined) {
-    const baseline = await loadAgainstSchema(against, schemaPath);
-    for (const finding of lintAdditiveEvolution(baseline, schema)) say(`evolution: ${finding}`);
-  }
+  const findings =
+    against === undefined ? [] : lintAdditiveEvolution(await loadAgainstSchema(against, schemaPath), schema);
+  for (const finding of findings) say(`evolution: ${finding}`);
 
-  say("ok");
+  if (warnings.length === 0 && findings.length === 0) say("ok");
 }
 
 /**
@@ -245,12 +245,8 @@ function isSchemaLike(value: unknown): boolean {
 export function validateSchema(value: unknown): LoadedSchema {
   const errors: string[] = [];
   if (!isRecord(value)) return { ok: false, errors: ["schema must be an object"] };
-  const retired = value["retired"];
-  if (retired !== undefined && (!Array.isArray(retired) || retired.some((v) => typeof v !== "string"))) {
-    errors.push("retired must be an array of strings");
-  }
   const collections = value["collections"];
-  if (!isRecord(collections)) return { ok: false, errors: [...errors, "collections must be an object"] };
+  if (!isRecord(collections)) return { ok: false, errors: ["collections must be an object"] };
 
   const validatedCollections: Record<string, CollectionDefinition> = {};
   for (const [name, collection] of Object.entries(collections)) {
@@ -278,23 +274,10 @@ export function validateSchema(value: unknown): LoadedSchema {
     for (const [relationshipName, relationship] of Object.entries(relationships)) {
       errors.push(...relationshipErrors(`${name}.${relationshipName}`, relationship));
     }
-    const collectionRetired = collection["retired"];
-    if (
-      collectionRetired !== undefined &&
-      (!Array.isArray(collectionRetired) || collectionRetired.some((v) => typeof v !== "string"))
-    ) {
-      errors.push(`${name}.retired must be an array of strings`);
-    }
-    validatedCollections[name] = {
-      ...(collection as unknown as CollectionDefinition),
-      retired: Array.isArray(collectionRetired) ? (collectionRetired as readonly string[]) : [],
-    };
+    validatedCollections[name] = collection as unknown as CollectionDefinition;
   }
   if (errors.length > 0) return { ok: false, errors };
-  const validated: SchemaDefinition = {
-    collections: validatedCollections,
-    retired: Array.isArray(retired) ? (retired as readonly string[]) : [],
-  };
+  const validated: SchemaDefinition = { collections: validatedCollections };
   try {
     assertSchemaDefinition(validated);
   } catch (error) {

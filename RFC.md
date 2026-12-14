@@ -347,7 +347,7 @@ The client schema determines tables, fields, value types, relations, merge decla
 
 A synchronized field's wire identity is `name~codec`: `name` is the field's declared `wire` name, or its local name when none is declared; `codec` is one of `string`, `number`, `boolean`, `json`, `date`. An enum field's codec token is `string`, so an enum and a `string` field of the same name share one identity — narrowing to an enum or widening to `string` is not a wire change. Declaring `wire` keeps identity across a local rename (§7.3).
 
-A collection's `retired`, and the schema's own top-level `retired`, name identities and collections a schema once declared and no longer does; bytes an older device still holds may name one of these without anything currently declared claiming them. Nullable, default, enum values, merge mode, index, `jsonType`, rank scope, relationships, and collection kind are not identity. A rename that does not declare `wire`, or a change of codec token, is a new identity: the relay and an unrelated client see it as an unrelated field (§7.3).
+Removing a field or a collection from a schema is not declared anywhere. Bytes an older device still holds may name an identity or collection nothing currently declared claims, and a client materializes none of them; a schema that declares that identity again materializes what those devices wrote. Nullable, default, enum values, merge mode, index, `jsonType`, rank scope, relationships, and collection kind are not identity. A rename that does not declare `wire`, or a change of codec token, is a new identity: the relay and an unrelated client see it as an unrelated field (§7.3).
 
 ---
 

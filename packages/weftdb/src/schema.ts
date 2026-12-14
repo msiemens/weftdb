@@ -9,7 +9,6 @@ export {
   S,
   defineSchema,
   type CollectionDefinition,
-  type DefineSchemaOptions,
   type FieldDefinition,
   type RelationshipDefinition,
   type SchemaDefinition,

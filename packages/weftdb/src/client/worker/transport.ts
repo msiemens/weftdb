@@ -29,7 +29,7 @@ import type {
   ClientTxnCommitResult,
   ClientTxnPreviewRow,
 } from "../runtime.ts";
-import type { DebugSnapshot, DebugUndeclaredValue, DebugWireEvent } from "../debug.ts";
+import type { DebugSnapshot, DebugWireEvent } from "../debug.ts";
 
 /** Error name for schema artifact hash mismatch in `hydrate` rejection. */
 export const ARTIFACT_MISMATCH_ERROR_NAME = "ArtifactMismatch";
@@ -193,11 +193,6 @@ interface WireLogRequest {
   readonly type: "wireLog";
 }
 
-/** `WeftDebug.undeclared`, forwarded to the runtime that owns state. */
-interface UndeclaredRequest {
-  readonly type: "undeclared";
-}
-
 export type WorkerRequestBody =
   | AuthRequest
   | HydrateRequest
@@ -218,8 +213,7 @@ export type WorkerRequestBody =
   | TransactCommitRequest
   | TransactRollbackRequest
   | InspectRequest
-  | WireLogRequest
-  | UndeclaredRequest;
+  | WireLogRequest;
 
 /** Request body plus the correlation id `WorkerPortTransport` assigns. */
 export type WorkerRequest = WorkerRequestBody & { readonly id: number };
@@ -259,7 +253,6 @@ export type WorkerResponseValue =
   | readonly RowUid[]
   | DebugSnapshot
   | readonly DebugWireEvent[]
-  | readonly DebugUndeclaredValue[]
   | null;
 
 export type WorkerResponse =

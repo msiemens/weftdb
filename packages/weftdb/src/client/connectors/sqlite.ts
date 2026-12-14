@@ -36,11 +36,10 @@ import { createClientProtocol, type ClientSyncConfig } from "../../core/client/i
 import { diffChanges } from "../change-set.ts";
 import { localHost } from "../status.ts";
 import type { Connector } from "../host.ts";
-import { createLocalDebug, prepareDebugTransport, summarizeUndeclaredDrift } from "../debug.ts";
+import { createLocalDebug, prepareDebugTransport } from "../debug.ts";
 import { reportWeftDebug } from "../log.ts";
 import { acquireRuntimeLock } from "../storage/runtime-lock.ts";
 import { createSerialQueue, type SerialQueue } from "../shared/serial-queue.ts";
-import type { ClientDurableState } from "../../core/client/index.ts";
 
 const REV_COLUMN = "_weft_rev";
 const ROW_UID_COLUMN = "_weft_row_uid";
@@ -111,7 +110,7 @@ export function sqlite(options: SqliteConnectorOptions): Connector {
         transport,
         beforeStart: async (durable) => {
           await reconcileClientSchema(options.executor, options.definition, generated, durable);
-          if (openOptions.debug === true) await reportDevModeSchemaDrift(options.executor, generated, durable);
+          if (openOptions.debug === true) await reportHiddenRows(options.executor, generated);
         },
         // §7.13: without this, protocol state commits and domain columns stay empty.
         domain: {
@@ -259,16 +258,8 @@ function decodeRow(
   };
 }
 
-/**
- * Per §7.3, reports identity drift and per-table row count per required column.
- * Runs after `reconcileClientSchema` to help diagnose schema mismatches.
- */
-export async function reportDevModeSchemaDrift(
-  executor: AsyncSqlExecutor,
-  schema: SchemaDescriptor,
-  durable: ClientDurableState,
-): Promise<void> {
-  for (const line of summarizeUndeclaredDrift(schema, durable)) reportWeftDebug("schema", line);
+/** Per §7.11, reports each table's rows hidden for a required field without a value. */
+export async function reportHiddenRows(executor: AsyncSqlExecutor, schema: SchemaDescriptor): Promise<void> {
   for (const table of schema.tables) {
     const required = requiredColumns(table);
     if (required.length === 0) continue;
@@ -283,8 +274,8 @@ export async function reportDevModeSchemaDrift(
     }
     reportWeftDebug(
       "schema",
-      `${String(table.table)}: ${String(hidden)} row(s) hidden by the row-hiding predicate (§7.11); ` +
-        `field(s) responsible: ${responsible.join(", ")}`,
+      `${String(table.table)}: ${String(hidden)} row(s) are hidden because a required field has no value: ` +
+        responsible.join(", "),
     );
   }
 }

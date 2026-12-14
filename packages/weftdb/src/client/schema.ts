@@ -73,8 +73,6 @@ export interface TableDescriptor {
   readonly table: TableName;
   readonly kind: "collection" | "log";
   readonly fields: readonly FieldDescriptor[];
-  /** §7.3 field identities retired from this collection. */
-  readonly retired: readonly string[];
 }
 
 /**
@@ -88,8 +86,6 @@ export interface SchemaDescriptor extends ClientAuthoringConfig {
   readonly scopeId: ScopeId;
   readonly artifactHash: SchemaArtifactHash;
   readonly tables: readonly TableDescriptor[];
-  /** §7.3 retired collection names. */
-  readonly retired: readonly string[];
 }
 
 /** §7.3 maps (table, wire identity) to field descriptor. */

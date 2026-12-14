@@ -150,59 +150,63 @@ const EVOLUTION_CASES: readonly EvolutionCase[] = [
     expected: [],
   },
   {
-    name: "a merge change is reported as undetectable",
+    name: "a merge change is reported",
     baseline: defineSchema({ items: S.collection({ note: S.string({ merge: "lww" }) }) }),
     current: defineSchema({ items: S.collection({ note: S.string({ merge: "diff3" }) }) }),
-    expected: [
-      "items.note~string: merge changed from lww to diff3; undetectable to a device still authoring under the old mode",
-    ],
+    expected: ["items.note: merge changed from lww to diff3; older versions still merge it as lww"],
   },
   {
-    name: "enum widened to string keeps the same identity (codec token `string` for both), no values listed",
+    name: "enum widened to string keeps the same identity and needs nothing",
     baseline: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
     current: defineSchema({ items: S.collection({ status: S.string() }) }),
-    expected: ["items.status~string: enum widened to string"],
-  },
-  {
-    name: "string narrowed to enum keeps the same identity, older builds keep writing any string",
-    baseline: defineSchema({ items: S.collection({ status: S.string() }) }),
-    current: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
-    expected: ["items.status~string: string narrowed to enum; older builds keep writing any string"],
-  },
-  {
-    name: "enum values changed while staying an enum are split into removed and added",
-    baseline: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
-    current: defineSchema({ items: S.collection({ status: S.enum(["b", "c"]) }) }),
-    expected: ["items.status~string: enum values removed: a", "items.status~string: enum values added: c"],
-  },
-  {
-    name: "a collection kind change is reported as undetectable, like a merge change",
-    baseline: defineSchema({ items: S.collection({ title: S.string() }) }),
-    current: defineSchema({ items: S.log({ title: S.string() }) }),
-    expected: [
-      "items: kind changed from collection to log; undetectable to a device still authoring under the old mode",
-    ],
-  },
-  {
-    name: "a codec change is a new identity: the old one needs retired, the new one is a fresh field",
-    baseline: defineSchema({ items: S.collection({ count: S.string() }) }),
-    current: defineSchema({ items: S.collection({ count: S.number() }) }),
-    expected: [
-      "items.count~string: removed; add it to items's retired if the drop was deliberate",
-      "items.count~number: new field is non-nullable with no default; an existing row will be hidden until backfilled (§7.11)",
-    ],
-  },
-  {
-    name: "a removal retired by name is free",
-    baseline: defineSchema({ items: S.collection({ keep: S.string(), old: S.string() }) }),
-    current: defineSchema({ items: S.collection({ keep: S.string() }, {}, { retired: ["old~string"] }) }),
     expected: [],
   },
   {
-    name: "a removal not retired is reported",
+    name: "string narrowed to enum keeps the same identity, older versions keep writing any string",
+    baseline: defineSchema({ items: S.collection({ status: S.string() }) }),
+    current: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
+    expected: ["items.status: changed from string to enum; older versions can still write any string"],
+  },
+  {
+    name: "removed enum values are reported and added ones are not",
+    baseline: defineSchema({ items: S.collection({ status: S.enum(["a", "b"]) }) }),
+    current: defineSchema({ items: S.collection({ status: S.enum(["b", "c"]) }) }),
+    expected: ["items.status: enum values removed (a); older versions can still write them"],
+  },
+  {
+    name: "a collection kind change is reported",
+    baseline: defineSchema({ items: S.collection({ title: S.string() }) }),
+    current: defineSchema({ items: S.log({ title: S.string() }) }),
+    expected: ["items: changed from collection to log; older versions still treat it as a collection"],
+  },
+  {
+    name: "a type change under the same name is a new field",
+    baseline: defineSchema({ items: S.collection({ count: S.string() }) }),
+    current: defineSchema({ items: S.collection({ count: S.number() }) }),
+    expected: [
+      "items.count: type changed from string to number; it is a new field, and values written under the old type are not converted",
+      "items.count: new field is non-nullable with no default; existing rows are hidden until they get a value for it",
+    ],
+  },
+  {
+    name: "a type change under the same wire name is a new field, named by its local name",
+    baseline: defineSchema({ items: S.collection({ count: S.string() }) }),
+    current: defineSchema({ items: S.collection({ total: S.number({ wire: "count", nullable: true }) }) }),
+    expected: [
+      "items.total: type changed from string to number; it is a new field, and values written under the old type are not converted",
+    ],
+  },
+  {
+    name: "a removed field is not reported",
     baseline: defineSchema({ items: S.collection({ keep: S.string(), old: S.string() }) }),
     current: defineSchema({ items: S.collection({ keep: S.string() }) }),
-    expected: ["items.old~string: removed; add it to items's retired if the drop was deliberate"],
+    expected: [],
+  },
+  {
+    name: "a removed field beside an added one is not guessed to be a rename",
+    baseline: defineSchema({ items: S.collection({ old: S.string() }) }),
+    current: defineSchema({ items: S.collection({ fresh: S.string({ nullable: true }) }) }),
+    expected: [],
   },
   {
     name: "non-nullable without a default is legal on a collection the baseline lacks",
@@ -212,26 +216,27 @@ const EVOLUTION_CASES: readonly EvolutionCase[] = [
   },
   {
     name: "nullable and default changes are reported",
-    baseline: defineSchema({ items: S.collection({ flag: S.boolean(), count: S.number({ default: 1 }) }) }),
+    baseline: defineSchema({
+      items: S.collection({ flag: S.boolean(), note: S.string({ nullable: true }), count: S.number({ default: 1 }) }),
+    }),
     current: defineSchema({
-      items: S.collection({ flag: S.boolean({ nullable: true }), count: S.number({ default: 2 }) }),
+      items: S.collection({
+        flag: S.boolean({ nullable: true }),
+        note: S.string(),
+        count: S.number({ default: 2 }),
+      }),
     }),
     expected: [
-      "items.flag~boolean: nullable changed from false to true",
-      "items.count~number: default changed from 1 to 2",
+      "items.flag: became nullable; older versions hide rows where it is null",
+      "items.note: became required; rows where it is null are hidden",
+      "items.count: default changed from 1 to 2; older versions still show the old default for rows without a value",
     ],
   },
   {
-    name: "a table removal retired by name is free",
-    baseline: defineSchema({ gone: S.collection({ x: S.string() }) }),
-    current: defineSchema({}, { retired: ["gone"] }),
-    expected: [],
-  },
-  {
-    name: "a table removal not retired is reported",
+    name: "a removed collection is not reported",
     baseline: defineSchema({ gone: S.collection({ x: S.string() }) }),
     current: defineSchema({}),
-    expected: ["gone: table removed; add it to the schema's retired if the drop was deliberate"],
+    expected: [],
   },
 ];
 
@@ -289,20 +294,6 @@ test("two fields that resolve to the same identity are refused, wire collisions 
       todos: S.collection({ a: S.string({ wire: "shared" }), b: S.string({ wire: "shared" }) }),
     }),
   ).toThrow(/todos\.a and todos\.b both resolve to the identity "shared~string"/u);
-});
-
-test("a retired identity a collection still declares is refused", () => {
-  expect(() =>
-    defineSchema({
-      todos: S.collection({ title: S.string() }, {}, { retired: ["title~string"] }),
-    }),
-  ).toThrow(/todos\.retired names "title~string", which todos\.title still declares/u);
-});
-
-test("a top-level retired name still declared as a collection is refused", () => {
-  expect(() => defineSchema({ todos: S.collection({ title: S.string() }) }, { retired: ["todos"] })).toThrow(
-    /retired names "todos", which this schema still declares as a collection/u,
-  );
 });
 
 test("an index name that is already a table, or already another index, is refused before the DDL runs", () => {

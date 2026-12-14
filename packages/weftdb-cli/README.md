@@ -62,10 +62,10 @@ Reports the schema's path and collection count. It checks field types, merge mod
 `jsonType`, and the reserved `_weft_` prefix, and warns where a relationship names a table or field
 the schema does not declare.
 
-`--against <schema module | git ref:path>` lints the schema against a baseline: a field renamed
-without `wire`, a codec change, a merge or collection-kind change, an enum value change, a removal
-not named by `retired`, and a new non-nullable field with no default on a collection the baseline
-already had. Findings print as `evolution:` lines and never change the exit code. A `git ref:path`
+`--against <schema module | git ref:path>` lints the schema against a baseline: a type change, a
+merge or collection-kind change, a string narrowed to an enum, removed enum values, a nullability or
+default change, and a new non-nullable field with no default on a collection the baseline already
+had. Removed fields and collections are not reported. Findings print as `evolution:` lines and never change the exit code. A `git ref:path`
 baseline is loaded with `git show` into a file beside `--schema` and removed again; it is never
 written back to the working tree.
 

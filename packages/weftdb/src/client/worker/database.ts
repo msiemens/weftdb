@@ -230,8 +230,6 @@ export class SharedDatabase {
         return this.#requireDebug().inspect();
       case "wireLog":
         return this.#requireDebug().wireLog();
-      case "undeclared":
-        return this.#requireDebug().undeclared();
     }
   }
 

@@ -24,7 +24,7 @@ import {
 } from "../api.ts";
 import { WeftOpenError } from "../open.ts";
 import type { DatabaseHost } from "../host.ts";
-import type { WeftDebug, DebugSnapshot, DebugUndeclaredValue, DebugWireEvent } from "../debug.ts";
+import type { WeftDebug, DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import { SubscriptionEngine, type LocalRow, type ReactiveSqlQuery, type RowSelect } from "../query/index.ts";
 import type { CompiledQuery, MaterializedRow, QueryContext } from "../query/index.ts";
 import type {
@@ -410,10 +410,6 @@ export class WorkerMirror implements DatabaseHost, QueryContext {
           this.#wireListeners.delete(listener);
         },
       };
-    },
-    undeclared: async () => {
-      const value = await this.#transport.request({ type: "undeclared" });
-      return value as readonly DebugUndeclaredValue[];
     },
   };
 }

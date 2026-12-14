@@ -10,7 +10,6 @@
 import type {
   ActiveCarrier,
   CarrierKind,
-  ClientDurableState,
   ClientState,
   HeldIntent,
   PendingTransaction,
@@ -21,8 +20,6 @@ import type {
 import { authoringPaused, currentAttempt, transmissionPaused } from "../core/client/index.ts";
 import { reportWeftDebug } from "./log.ts";
 import { isRecoverable, recoverSafe } from "../core/client/migration.ts";
-import { parseIdentity } from "../codegen/dsl.ts";
-import { codecForToken } from "../codegen/runtime.ts";
 import type {
   AttemptHash,
   AttemptNo,
@@ -70,30 +67,7 @@ export interface WeftDebug {
   observeInspect(listener: (snapshot: DebugSnapshot) => void): Subscription;
   wireLog(): Promise<readonly DebugWireEvent[]>;
   observeWire(listener: (event: DebugWireEvent) => void): Subscription;
-  /** Per §7.3, shadow values held under an identity no currently declared field claims. */
-  undeclared(): Promise<readonly DebugUndeclaredValue[]>;
 }
-
-/**
- * One shadow value under an identity no declared field claims, and not named
- * by that table's `retired`. Decoded through the identity's own codec
- * suffix, since no `FieldDescriptor` exists to decode it with.
- */
-export type DebugUndeclaredValue =
-  | {
-      readonly table: TableName;
-      readonly rowUid: RowUid;
-      readonly identity: FieldName;
-      readonly kind: "decoded";
-      readonly value: unknown;
-    }
-  | {
-      readonly table: TableName;
-      readonly rowUid: RowUid;
-      readonly identity: FieldName;
-      readonly kind: "opaque";
-      readonly byteLength: number;
-    };
 
 export interface DebugSnapshot {
   readonly atMs: number;
@@ -199,7 +173,8 @@ export interface DebugQuarantine {
 export interface DebugFieldDiff {
   readonly table: TableName;
   readonly rowUid: RowUid;
-  readonly field: FieldName;
+  readonly field: string | null;
+  readonly identity: FieldName;
   readonly overlay: unknown;
   readonly shadow: unknown;
   readonly shadowHlc: Hlc | null;
@@ -240,7 +215,8 @@ export interface DebugWireRecord {
   readonly kind: string;
   readonly table: TableName;
   readonly rowUid: RowUid;
-  readonly field: FieldName | null;
+  readonly field: string | null;
+  readonly identity: FieldName | null;
   readonly hlc: Hlc | null;
   /** The relay's sequence for this record. Null on a push, which has none yet. */
   readonly relaySeq: RelaySeq | null;
@@ -356,7 +332,7 @@ export function summarizeEnvelope(
     requestId: envelope.requestId,
     sessionId: envelope.kind === "session_envelope" ? envelope.sessionId : null,
     summary: bodySummary(envelope.body),
-    records: schema === undefined ? [] : bodyRecords(envelope.body, codecLookup(schema)),
+    records: schema === undefined ? [] : bodyRecords(envelope.body, fieldLookup(schema)),
   };
 }
 
@@ -425,53 +401,56 @@ function bodySummary(body: EnvelopeBody): DebugWireEvent["summary"] {
   }
 }
 
-function bodyRecords(body: EnvelopeBody, codecs: CodecLookup): readonly DebugWireRecord[] {
+function bodyRecords(body: EnvelopeBody, fields: FieldLookup): readonly DebugWireRecord[] {
   switch (body.kind) {
     case "push":
-      return body.attempt.kind === "mutation" ? body.attempt.ops.map((op) => pushRecord(op, codecs)) : [];
+      return body.attempt.kind === "mutation" ? body.attempt.ops.map((op) => pushRecord(op, fields)) : [];
     case "pull":
       return "disposition" in body
-        ? [...body.fieldChanges.map((change) => fieldRecord(change, codecs)), ...body.rowChanges.map(rowRecord)]
+        ? [...body.fieldChanges.map((change) => fieldRecord(change, fields)), ...body.rowChanges.map(rowRecord)]
         : [];
     case "snapshot":
       return "fields" in body
-        ? [...body.fields.map((change) => fieldRecord(change, codecs)), ...body.rows.map(rowRecord)]
+        ? [...body.fields.map((change) => fieldRecord(change, fields)), ...body.rows.map(rowRecord)]
         : [];
     default:
       return [];
   }
 }
 
-function pushRecord(op: MutationOp, codecs: CodecLookup): DebugWireRecord {
+function pushRecord(op: MutationOp, fields: FieldLookup): DebugWireRecord {
   const address = { table: op.table, rowUid: op.rowUid, hlc: op.hlc, relaySeq: null };
+  const noField = { field: null, identity: null };
   switch (op.kind) {
     case "create":
-      return { ...address, kind: "create", field: null, liveness: "live", value: null };
+      return { ...address, ...noField, kind: "create", liveness: "live", value: null };
     case "set":
       return {
         ...address,
         kind: "set",
-        field: op.field,
+        field: fieldName(fields, op.table, op.field),
+        identity: op.field,
         liveness: null,
-        value: renderValue(decodeField(codecs, op.table, op.field, op.value)),
+        value: renderValue(decodeField(fields, op.table, op.field, op.value)),
       };
     case "delete":
-      return { ...address, kind: "delete", field: null, liveness: "deleted", value: null };
+      return { ...address, ...noField, kind: "delete", liveness: "deleted", value: null };
     case "restore":
-      return { ...address, kind: "restore", field: null, liveness: "live", value: null };
+      return { ...address, ...noField, kind: "restore", liveness: "live", value: null };
   }
 }
 
-function fieldRecord(record: FieldRecord, codecs: CodecLookup): DebugWireRecord {
+function fieldRecord(record: FieldRecord, fields: FieldLookup): DebugWireRecord {
   return {
     kind: "field",
     table: record.table,
     rowUid: record.rowUid,
-    field: record.field,
+    field: fieldName(fields, record.table, record.field),
+    identity: record.field,
     hlc: record.hlc,
     relaySeq: record.relaySeq,
     liveness: null,
-    value: renderValue(decodeField(codecs, record.table, record.field, record.value)),
+    value: renderValue(decodeField(fields, record.table, record.field, record.value)),
   };
 }
 
@@ -481,6 +460,7 @@ function rowRecord(record: RowRecord): DebugWireRecord {
     table: record.table,
     rowUid: record.rowUid,
     field: null,
+    identity: null,
     hlc: record.liveness.hlc,
     relaySeq: record.relaySeq,
     liveness: record.liveness.state,
@@ -639,7 +619,7 @@ function projectQuarantine(intent: QuarantinedIntent, durable: ClientState["dura
 }
 
 function projectOverlayDiff(state: ClientState, schema: SchemaDescriptor): DebugFieldDiff[] {
-  const codecs = codecLookup(schema);
+  const fields = fieldLookup(schema);
   const diffs: DebugFieldDiff[] = [];
   for (const entry of Object.values(state.durable.overlay.fields)) {
     const key = `${entry.table}\0${entry.rowUid}\0${entry.field}`;
@@ -648,9 +628,10 @@ function projectOverlayDiff(state: ClientState, schema: SchemaDescriptor): Debug
     diffs.push({
       table: entry.table,
       rowUid: entry.rowUid,
-      field: entry.field,
-      overlay: decodeField(codecs, entry.table, entry.field, entry.value),
-      shadow: shadow === undefined ? undefined : decodeField(codecs, entry.table, entry.field, shadow.value),
+      field: fieldName(fields, entry.table, entry.field),
+      identity: entry.field,
+      overlay: decodeField(fields, entry.table, entry.field, entry.value),
+      shadow: shadow === undefined ? undefined : decodeField(fields, entry.table, entry.field, shadow.value),
       shadowHlc: shadow?.hlc ?? null,
     });
   }
@@ -679,23 +660,35 @@ function projectOverlayRows(state: ClientState): DebugRowLiveness[] {
   return rows;
 }
 
-type CodecLookup = ReadonlyMap<string, (bytes: CanonicalBytes) => unknown>;
-
-function codecLookup(schema: SchemaDescriptor): CodecLookup {
-  const codecs = new Map<string, (bytes: CanonicalBytes) => unknown>();
-  for (const table of schema.tables) {
-    for (const field of table.fields) {
-      codecs.set(`${table.table}\0${field.field}`, (bytes) => field.codec.decode(bytes));
-    }
-  }
-  return codecs;
+interface DeclaredField {
+  readonly name: string;
+  readonly decode: (bytes: CanonicalBytes) => unknown;
 }
 
-function decodeField(codecs: CodecLookup, table: TableName, field: FieldName, bytes: CanonicalBytes): unknown {
-  const decode = codecs.get(`${table}\0${field}`);
-  if (decode === undefined) return undefined;
+type FieldLookup = ReadonlyMap<string, DeclaredField>;
+
+function fieldLookup(schema: SchemaDescriptor): FieldLookup {
+  const fields = new Map<string, DeclaredField>();
+  for (const table of schema.tables) {
+    for (const field of table.fields) {
+      fields.set(`${table.table}\0${field.field}`, {
+        name: field.column,
+        decode: (bytes) => field.codec.decode(bytes),
+      });
+    }
+  }
+  return fields;
+}
+
+function fieldName(fields: FieldLookup, table: TableName, identity: FieldName): string | null {
+  return fields.get(`${table}\0${identity}`)?.name ?? null;
+}
+
+function decodeField(fields: FieldLookup, table: TableName, identity: FieldName, bytes: CanonicalBytes): unknown {
+  const declared = fields.get(`${table}\0${identity}`);
+  if (declared === undefined) return undefined;
   try {
-    return decode(bytes);
+    return declared.decode(bytes);
   } catch {
     return undefined;
   }
@@ -706,100 +699,7 @@ function compareFieldDiff(left: DebugFieldDiff, right: DebugFieldDiff): number {
   if (table !== 0) return table;
   const row = left.rowUid.localeCompare(right.rowUid);
   if (row !== 0) return row;
-  return left.field.localeCompare(right.field);
-}
-
-// ===========================================================================
-// §7.3 undeclared shadow values and the dev-mode drift signal
-// ===========================================================================
-
-/** `table` -> every identity a currently declared field or that table's `retired` names. */
-function knownIdentitiesByTable(schema: SchemaDescriptor): ReadonlyMap<string, ReadonlySet<string>> {
-  const known = new Map<string, ReadonlySet<string>>();
-  for (const table of schema.tables) {
-    known.set(String(table.table), new Set([...table.fields.map((field) => String(field.field)), ...table.retired]));
-  }
-  return known;
-}
-
-/**
- * Per §7.3, shadow values held under an identity no field of a currently
- * declared table claims and that table's `retired` does not name, and all
- * shadow values under a table outside the schema.
- */
-export function undeclaredShadowValues(
-  schema: SchemaDescriptor,
-  durable: ClientDurableState,
-): readonly DebugUndeclaredValue[] {
-  const known = knownIdentitiesByTable(schema);
-  const found: DebugUndeclaredValue[] = [];
-  for (const entry of Object.values(durable.shadow.fields)) {
-    const declared = known.get(String(entry.table));
-    const inScope =
-      declared === undefined ? !schema.retired.includes(String(entry.table)) : !declared.has(String(entry.field));
-    if (!inScope) continue;
-    const base = { table: entry.table, rowUid: entry.rowUid, identity: entry.field };
-    const codec = parseIdentity(String(entry.field))?.codec ?? "json";
-    try {
-      found.push({ ...base, kind: "decoded", value: codecForToken(codec).decode(entry.value) });
-    } catch {
-      found.push({ ...base, kind: "opaque", byteLength: entry.value.length });
-    }
-  }
-  return found;
-}
-
-/**
- * Per §7.3, returns one line per undeclared identity a still-declared table's
- * shadow holds, naming the row count and cause. A codec change under the same
- * wire name reads as a distinct identity. For a table outside the schema,
- * one line names the collection.
- */
-export function summarizeUndeclaredDrift(schema: SchemaDescriptor, durable: ClientDurableState): readonly string[] {
-  const known = knownIdentitiesByTable(schema);
-  const currentCodecByWire = new Map<string, ReadonlyMap<string, string>>();
-  for (const table of schema.tables) {
-    const byWire = new Map<string, string>();
-    for (const field of table.fields) {
-      const parsed = parseIdentity(String(field.field));
-      if (parsed !== undefined) byWire.set(parsed.wire, parsed.codec);
-    }
-    currentCodecByWire.set(String(table.table), byWire);
-  }
-
-  const identityCounts = new Map<string, { readonly table: TableName; readonly identity: FieldName; count: number }>();
-  const tableCounts = new Map<string, { readonly table: TableName; count: number }>();
-  for (const entry of undeclaredShadowValues(schema, durable)) {
-    if (!known.has(String(entry.table))) {
-      const group = tableCounts.get(String(entry.table));
-      if (group === undefined) tableCounts.set(String(entry.table), { table: entry.table, count: 1 });
-      else group.count += 1;
-      continue;
-    }
-    const key = `${entry.table}\0${entry.identity}`;
-    const group = identityCounts.get(key);
-    if (group === undefined) identityCounts.set(key, { table: entry.table, identity: entry.identity, count: 1 });
-    else group.count += 1;
-  }
-
-  const lines: string[] = [];
-  for (const { table, count } of tableCounts.values()) {
-    lines.push(
-      `${String(table)}: ${String(count)} row(s) hold a value under a collection removed; add it to the schema's retired if the drop was deliberate`,
-    );
-  }
-  for (const { table, identity, count } of identityCounts.values()) {
-    const parsed = parseIdentity(String(identity));
-    const currentCodec = parsed === undefined ? undefined : currentCodecByWire.get(String(table))?.get(parsed.wire);
-    const cause =
-      currentCodec === undefined
-        ? "changed the type, or renamed without `wire`; add `retired` if the drop was deliberate"
-        : `changed the type from \`${parsed?.codec}\` to \`${currentCodec}\``;
-    lines.push(
-      `${String(table)}: ${String(count)} row(s) hold a value under identity ${JSON.stringify(String(identity))}, which no field declares (${cause})`,
-    );
-  }
-  return lines;
+  return left.identity.localeCompare(right.identity);
 }
 
 // ===========================================================================
@@ -834,10 +734,5 @@ export function createLocalDebug<DomainTx>(
     },
     wireLog: async () => log.events(),
     observeWire: (listener) => log.subscribe(listener),
-    undeclared: async () => {
-      const state = runtime.state;
-      if (state === null) throw new Error("this database is not started");
-      return undeclaredShadowValues(schema, state.durable);
-    },
   };
 }

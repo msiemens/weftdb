@@ -4,22 +4,10 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type {
-  ClientEnvelope,
-  FieldRecord,
-  RelayEnvelope,
-  RelaySeq,
-  RowUid,
-  ScopeId,
-  TableName,
-} from "../core/protocol/index.ts";
-import type { ClientDurableState } from "../core/client/index.ts";
+import type { ClientEnvelope, RelayEnvelope } from "../core/protocol/index.ts";
 import type { ConnectionSupervisor, MessageTransport } from "../shared/transport.ts";
 import type { SchemaDescriptor } from "./schema.ts";
-import { summarizeEnvelope, tapTransport, undeclaredShadowValues, WireLog } from "./debug.ts";
-import { buildSchemaDescriptor } from "../codegen/runtime.ts";
-import { defineSchema, S } from "../codegen/dsl.ts";
-import { initialDurableState } from "./bootstrap.ts";
+import { summarizeEnvelope, tapTransport, WireLog } from "./debug.ts";
 
 describe("WireLog", () => {
   it("keeps the newest events when the ring is full", () => {
@@ -98,6 +86,7 @@ describe("summarizeEnvelope", () => {
         table: "notes",
         rowUid: "row-1",
         field: null,
+        identity: null,
         hlc: "h1",
         relaySeq: null,
         liveness: "live",
@@ -108,6 +97,7 @@ describe("summarizeEnvelope", () => {
         table: "notes",
         rowUid: "row-1",
         field: "title",
+        identity: "title~string",
         hlc: "h2",
         relaySeq: null,
         liveness: null,
@@ -118,6 +108,7 @@ describe("summarizeEnvelope", () => {
         table: "notes",
         rowUid: "row-2",
         field: null,
+        identity: null,
         hlc: "h3",
         relaySeq: null,
         liveness: "deleted",
@@ -134,16 +125,29 @@ describe("summarizeEnvelope", () => {
         table: "notes",
         rowUid: "row-1",
         field: "title",
+        identity: "title~string",
         hlc: "h2",
         relaySeq: 11,
         liveness: null,
         value: '"Buy milk"',
       },
       {
+        kind: "field",
+        table: "notes",
+        rowUid: "row-1",
+        field: null,
+        identity: "subtitle~string",
+        hlc: "h4",
+        relaySeq: 11,
+        liveness: null,
+        value: null,
+      },
+      {
         kind: "row",
         table: "notes",
         rowUid: "row-2",
         field: null,
+        identity: null,
         hlc: "h3",
         relaySeq: 12,
         liveness: "deleted",
@@ -185,43 +189,6 @@ describe("tapTransport", () => {
     tapped.onDisconnect(() => (disconnects += 1));
     inner.disconnect();
     expect(disconnects).toBe(1);
-  });
-});
-
-describe("undeclaredShadowValues (§7.3)", () => {
-  it("decodes what it can, reports byte length for what it cannot, and excludes a retired identity", () => {
-    const definition = defineSchema({
-      items: S.collection({ title: S.string() }, {}, { retired: ["oldStatus~string"] }),
-    });
-    const schema = buildSchemaDescriptor(definition, { scopeId: "scope-1" as ScopeId });
-    const base = initialDurableState({ scopeId: "scope-1" as ScopeId });
-
-    const record = (field: string, value: Uint8Array): FieldRecord => ({
-      table: "items" as TableName,
-      rowUid: "row-1" as RowUid,
-      field: field as FieldRecord["field"],
-      scopeId: "scope-1" as ScopeId,
-      value,
-      hlc: { wallMs: 1, logicalCounter: 0, writerId: base.writerId },
-      relaySeq: 0 as RelaySeq,
-    });
-    const encoder = new TextEncoder();
-    const durable: ClientDurableState = {
-      ...base,
-      shadow: {
-        ...base.shadow,
-        fields: {
-          decodable: record("count~number", encoder.encode("5")),
-          garbled: record("broken~number", encoder.encode("not json")),
-          onRetired: record("oldStatus~string", encoder.encode(JSON.stringify("gone"))),
-        },
-      },
-    };
-
-    expect(undeclaredShadowValues(schema, durable)).toEqual([
-      { table: "items", rowUid: "row-1", identity: "count~number", kind: "decoded", value: 5 },
-      { table: "items", rowUid: "row-1", identity: "broken~number", kind: "opaque", byteLength: 8 },
-    ]);
   });
 });
 
@@ -328,7 +295,7 @@ function mutationOut(): ClientEnvelope {
             mode: "lww",
             table: "notes",
             rowUid: "row-1",
-            field: "title",
+            field: "title~string",
             value: text("Buy milk"),
             hlc: "h2",
           },
@@ -357,9 +324,18 @@ function pullIn(): RelayEnvelope {
           scopeId: "scope",
           table: "notes",
           rowUid: "row-1",
-          field: "title",
+          field: "title~string",
           value: text("Buy milk"),
           hlc: "h2",
+          relaySeq: 11,
+        },
+        {
+          scopeId: "scope",
+          table: "notes",
+          rowUid: "row-1",
+          field: "subtitle~string",
+          value: text("from another version"),
+          hlc: "h4",
           relaySeq: 11,
         },
       ],
@@ -388,7 +364,7 @@ function schema(): SchemaDescriptor {
         kind: "collection",
         fields: [
           {
-            field: "title",
+            field: "title~string",
             merge: "lww",
             column: "title",
             codec: {

@@ -5,11 +5,11 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { FieldName, RowUid, TableName } from "../../core/protocol/index.ts";
+import type { RowUid, TableName } from "../../core/protocol/index.ts";
 import type { SchemaArtifactHash } from "../schema.ts";
 import { MutationError, type ChangeSet, type IntentHandle, type QuarantineEntry } from "../api.ts";
 import { WeftOpenError } from "../open.ts";
-import type { DebugSnapshot, DebugUndeclaredValue, DebugWireEvent } from "../debug.ts";
+import type { DebugSnapshot, DebugWireEvent } from "../debug.ts";
 import type { CompiledQuery } from "../query/index.ts";
 import type { LocalRow } from "../query/index.ts";
 import { reactiveSqlQuery } from "../query/index.ts";
@@ -626,7 +626,7 @@ describe("router, database, and mirror", () => {
     tab.dispose();
   });
 
-  it("forwards inspect, wireLog, undeclared, and wire pushes when the host has debug", async () => {
+  it("forwards inspect, wireLog, and wire pushes when the host has debug", async () => {
     const snapshot = { atMs: 1 } as DebugSnapshot;
     const event: DebugWireEvent = {
       atMs: 2,
@@ -639,15 +639,6 @@ describe("router, database, and mirror", () => {
       records: [],
     };
     const wireListeners = new Set<(e: DebugWireEvent) => void>();
-    const undeclaredValues: readonly DebugUndeclaredValue[] = [
-      {
-        table: "items" as TableName,
-        rowUid: "row-1" as RowUid,
-        identity: "oldstatus~string" as FieldName,
-        kind: "decoded",
-        value: "archived",
-      },
-    ];
     const fixture = buildRouter();
     fixture.host.debug = {
       inspect: async () => snapshot,
@@ -661,7 +652,6 @@ describe("router, database, and mirror", () => {
           },
         };
       },
-      undeclared: async () => undeclaredValues,
     };
 
     const tab = connectTab(fixture.router);
@@ -669,7 +659,6 @@ describe("router, database, and mirror", () => {
     expect(tab.debug).toBeDefined();
     await expect(tab.debug!.inspect()).resolves.toEqual(snapshot);
     await expect(tab.debug!.wireLog()).resolves.toEqual([event]);
-    await expect(tab.debug!.undeclared()).resolves.toEqual(undeclaredValues);
 
     const received: DebugWireEvent[] = [];
     const sub = tab.debug!.observeWire((e) => received.push(e));

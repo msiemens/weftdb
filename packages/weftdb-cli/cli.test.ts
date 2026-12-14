@@ -75,22 +75,6 @@ test("a JSON schema loads with its collections", async (t) => {
   assert.deepEqual(loaded.ok ? Object.keys(loaded.schema.collections) : [], ["tasks"]);
 });
 
-test("a JSON schema with no retired array loads with one anyway, empty", async (t) => {
-  const path = await schemaFile(t, {
-    collections: {
-      tasks: {
-        kind: "collection",
-        relationships: {},
-        fields: { ...BASE_FIELDS, title: { type: "string", merge: "lww", nullable: false } },
-      },
-    },
-  });
-
-  const loaded = await loadSchema(path);
-  assert.equal(loaded.ok, true, loaded.ok ? "" : loaded.errors.join());
-  assert.deepEqual(loaded.ok ? loaded.schema.retired : undefined, []);
-});
-
 test("loading reports a missing schema instead of throwing", async () => {
   const missing = await loadSchema(join(tmpdir(), "weft-does-not-exist.json"));
   assert.equal(missing.ok, false);
@@ -269,6 +253,14 @@ test("doctor reports a join a JSON schema declares against a field or table that
       "weft doctor: warning: projects.foreign references missing field issues.projct_id",
     ],
   );
+  assert.ok(!run.stdout.includes("weft doctor: ok"), run.stdout);
+});
+
+test("doctor reports ok only for a schema with nothing to report", async () => {
+  const run = await weft(["doctor", "--schema", TODO_SCHEMA, "--against", TODO_SCHEMA]);
+
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stdout.trimEnd().split("\n").at(-1), "weft doctor: ok");
 });
 
 test("doctor --against <schema module> lints the two schemas for additive evolution", async (t) => {
@@ -301,9 +293,7 @@ test("doctor --against <schema module> lints the two schemas for additive evolut
   assert.equal(run.code, 0, run.stderr);
   assert.deepEqual(
     run.stdout.split("\n").filter((line) => line.includes("evolution:")),
-    [
-      "weft doctor: evolution: tasks.title~string: merge changed from lww to diff3; undetectable to a device still authoring under the old mode",
-    ],
+    ["weft doctor: evolution: tasks.title: merge changed from lww to diff3; older versions still merge it as lww"],
   );
 });
 
@@ -331,7 +321,6 @@ test("doctor --against <git ref>:<path> loads the baseline from git history", as
   await run("add", "schema.json");
   await run("-c", "commit.gpgsign=false", "commit", "-q", "-m", "baseline");
 
-  // Evolve drop `title` without retiring it, add required `body` with no default.
   await writeFile(
     schemaPath,
     JSON.stringify({
@@ -351,10 +340,10 @@ test("doctor --against <git ref>:<path> loads the baseline from git history", as
   assert.deepEqual(
     doctorRun.stdout.split("\n").filter((line) => line.includes("evolution:")),
     [
-      "weft doctor: evolution: tasks.title~string: removed; add it to tasks's retired if the drop was deliberate",
-      "weft doctor: evolution: tasks.body~string: new field is non-nullable with no default; an existing row will be hidden until backfilled (§7.11)",
+      "weft doctor: evolution: tasks.body: new field is non-nullable with no default; existing rows are hidden until they get a value for it",
     ],
   );
+  assert.ok(!doctorRun.stdout.includes("weft doctor: ok"), doctorRun.stdout);
 });
 
 test("doctor --against <git ref>:<path> resolves a .ts baseline's imports from beside the current schema", async (t) => {
@@ -378,7 +367,6 @@ test("doctor --against <git ref>:<path> resolves a .ts baseline's imports from b
   await run("add", "schema.ts");
   await run("-c", "commit.gpgsign=false", "commit", "-q", "-m", "baseline");
 
-  // Evolve lww to diff3, reported undetectable by lintAdditiveEvolution.
   await writeFile(
     schemaPath,
     [
@@ -394,9 +382,7 @@ test("doctor --against <git ref>:<path> resolves a .ts baseline's imports from b
   assert.equal(doctorRun.code, 0, doctorRun.stderr);
   assert.deepEqual(
     doctorRun.stdout.split("\n").filter((line) => line.includes("evolution:")),
-    [
-      "weft doctor: evolution: tasks.title~string: merge changed from lww to diff3; undetectable to a device still authoring under the old mode",
-    ],
+    ["weft doctor: evolution: tasks.title: merge changed from lww to diff3; older versions still merge it as lww"],
   );
 });
 

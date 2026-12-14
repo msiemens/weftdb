@@ -428,31 +428,6 @@ describe("artifactHash §7.3 full definition", () => {
       buildSchemaDescriptor(baseline, { scopeId: "scope-hash" as ScopeId }).artifactHash,
     );
   });
-
-  it("changes when a collection's retired list changes", () => {
-    const retired = defineSchema({
-      notes: S.collection(
-        { title: S.string(), tag: S.string({ nullable: true }) },
-        {},
-        { retired: ["subtitle~string"] },
-      ),
-    });
-    expect(buildSchemaDescriptor(retired, { scopeId: "scope-hash" as ScopeId }).artifactHash).not.toBe(
-      buildSchemaDescriptor(baseline, { scopeId: "scope-hash" as ScopeId }).artifactHash,
-    );
-  });
-
-  it("changes when the schema's own retired list (dropped collections) changes", () => {
-    const retired = defineSchema(
-      {
-        notes: S.collection({ title: S.string(), tag: S.string({ nullable: true }) }),
-      },
-      { retired: ["archive"] },
-    );
-    expect(buildSchemaDescriptor(retired, { scopeId: "scope-hash" as ScopeId }).artifactHash).not.toBe(
-      buildSchemaDescriptor(baseline, { scopeId: "scope-hash" as ScopeId }).artifactHash,
-    );
-  });
 });
 
 describe("diff3JsonMergeResolver §7.3 production wrapping", () => {

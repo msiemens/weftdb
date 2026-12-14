@@ -82,12 +82,6 @@ export interface CollectionDefinition {
   kind: "collection" | "log";
   fields: Record<string, FieldDefinition>;
   relationships: Record<string, RelationshipDefinition>;
-  /** §7.3 field identities retired from this collection. */
-  retired: readonly string[];
-}
-
-export interface CollectionOptions {
-  readonly retired?: readonly string[];
 }
 
 export interface RelationshipDefinition {
@@ -121,12 +115,6 @@ export type RelationshipTo<
 
 export interface SchemaDefinition {
   collections: Record<string, CollectionDefinition>;
-  /** §7.3 identities absent from `collections` on this schema. */
-  retired: readonly string[];
-}
-
-export interface DefineSchemaOptions {
-  readonly retired?: readonly string[];
 }
 
 /** Field definition with literal `type` and `nullable`. */
@@ -239,7 +227,6 @@ export const S = {
   >(
     fields: Fields,
     relationships: Relationships = {} as Relationships,
-    options: CollectionOptions = {},
   ): CollectionDefinition & {
     readonly fields: Fields;
     readonly relationships: Relationships;
@@ -247,7 +234,6 @@ export const S = {
     kind: "collection",
     fields,
     relationships,
-    retired: options.retired ?? [],
   }),
   log: <
     const Fields extends Record<string, FieldDefinition>,
@@ -255,7 +241,6 @@ export const S = {
   >(
     fields: Fields,
     relationships: Relationships = {} as Relationships,
-    options: CollectionOptions = {},
   ): CollectionDefinition & {
     readonly fields: Fields;
     readonly relationships: Relationships;
@@ -263,7 +248,6 @@ export const S = {
     kind: "log",
     fields,
     relationships,
-    retired: options.retired ?? [],
   }),
   hasMany: <const Table extends string, const LocalField extends string, const ForeignField extends string>(
     table: Table,
@@ -329,17 +313,15 @@ type CheckedName<Declared, Allowed extends string> = string extends Declared ? D
 
 export function defineSchema<const Collections extends Record<string, CollectionDefinition>>(
   collections: Collections & NoInfer<ValidRelationships<Collections>>,
-  options: DefineSchemaOptions = {},
 ): SchemaDefinition & { readonly collections: Collections } {
-  const retired = options.retired ?? [];
-  assertSchemaDefinition({ collections, retired });
+  assertSchemaDefinition({ collections });
   for (const [tableName, collection] of Object.entries(collections)) {
     for (const [relationshipName, relationship] of Object.entries(collection.relationships)) {
       assertResolvableRelationship(collections, tableName, relationshipName, relationship);
     }
     assertResolvableRank(tableName, collection);
   }
-  return { collections, retired };
+  return { collections };
 }
 
 /**
@@ -357,18 +339,9 @@ export function assertSchemaDefinition(schema: SchemaDefinition): void {
   }
   assertDistinctSqlNames(schema.collections);
   assertDistinctIdentities(schema.collections);
-  for (const tableName of schema.retired) {
-    if (Object.hasOwn(schema.collections, tableName)) {
-      throw new Error(`retired names ${JSON.stringify(tableName)}, which this schema still declares as a collection`);
-    }
-  }
 }
 
-/**
- * Per §7.3, identities (`wire ?? localName` plus codec token) must be unique
- * within a collection. An identity a collection retires must not also be one
- * it currently declares.
- */
+/** Per §7.3, identities (`wire ?? localName` plus codec token) must be unique within a collection. */
 function assertDistinctIdentities(collections: Readonly<Record<string, CollectionDefinition>>): void {
   for (const [tableName, collection] of Object.entries(collections)) {
     const identities = new Map<string, string>();
@@ -382,14 +355,6 @@ function assertDistinctIdentities(collections: Readonly<Record<string, Collectio
         );
       }
       identities.set(identity, fieldName);
-    }
-    for (const identity of collection.retired) {
-      const claimed = identities.get(identity);
-      if (claimed !== undefined) {
-        throw new Error(
-          `${tableName}.retired names ${JSON.stringify(identity)}, which ${tableName}.${claimed} still declares`,
-        );
-      }
     }
   }
 }

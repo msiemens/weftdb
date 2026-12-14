@@ -3400,7 +3400,7 @@ An enum field's codec token is `string`: an enum and a `string` field of the sam
 
 Declaring `wire` keeps identity across a local rename: identity follows `wire`, so the application-visible field name may change without moving what synchronizes with a device that has not upgraded.
 
-A collection declares `retired`, and the schema declares its own top-level `retired`: the identities a collection once synchronized and no longer does, and the collections the schema once declared and no longer does. Bytes an older device still holds may name a retired identity or collection; nothing currently declared claims them.
+Removing a field or a collection from a schema is not declared anywhere. Bytes an older device still holds may name an identity or collection nothing currently declared claims; a client materializes none of them. A schema that declares that identity again materializes what those devices wrote under it.
 
 None of the following changes wire identity:
 

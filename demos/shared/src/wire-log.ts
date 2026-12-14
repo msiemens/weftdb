@@ -60,7 +60,8 @@ function shortenRowUid(value: string): string {
 
 function formatRecord(record: DebugWireRecord): string {
   const row = shortenRowUid(record.rowUid);
-  const address = record.field === null ? `${record.table}/${row}` : `${record.table}/${row}.${record.field}`;
+  const field = record.field ?? record.identity;
+  const address = field === null ? `${record.table}/${row}` : `${record.table}/${row}.${field}`;
   const value = record.value === null ? "" : ` = ${shortenValue(record.value)}`;
   const liveness = record.liveness === null ? "" : ` ${record.liveness}`;
   const seq = record.relaySeq === null ? "" : ` @${record.relaySeq}`;

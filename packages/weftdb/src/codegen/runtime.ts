@@ -146,7 +146,6 @@ export function buildSchemaDescriptor(
   const tables: GeneratedTableDescriptor[] = Object.entries(schema.collections).map(([tableName, collection]) => ({
     table: tableName as TableDescriptor["table"],
     kind: collection.kind,
-    retired: collection.retired,
     fields: Object.entries(collection.fields).map(([fieldName, field]) => ({
       field: identityOf(fieldName, field) as FieldDescriptor["field"],
       merge: field.merge,
@@ -163,7 +162,6 @@ export function buildSchemaDescriptor(
     scopeId: options.scopeId,
     artifactHash: artifactHashOf(schema),
     tables,
-    retired: schema.retired,
     clientRetryLimit: options.clientRetryLimit ?? DEFAULT_CLIENT_RETRY_LIMIT,
     heldIntentLimitBytes: options.heldIntentLimitBytes ?? DEFAULT_HELD_INTENT_LIMIT_BYTES,
     resolveMerge: diff3JsonMergeResolver(),
