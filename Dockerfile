@@ -11,7 +11,7 @@ RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages ./packages
 RUN pnpm install --frozen-lockfile --ignore-scripts
-COPY tsconfig.json vite.config.ts ./
+COPY tsconfig.json tsconfig.base.json vite.config.ts ./
 RUN pnpm build:server
 # Distroless has no shell to mkdir with at runtime, so the data directory is created here and
 # copied in with the right ownership.
