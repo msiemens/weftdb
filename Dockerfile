@@ -4,7 +4,7 @@
 # the runtime stage carries no package manager, no node_modules and no source tree — just
 # Node and dist/server.mjs, on a distroless base that runs as a non-root user with no shell.
 
-FROM node:22-bookworm-slim AS build
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS build
 WORKDIR /src
 ENV CI=1
 RUN corepack enable
