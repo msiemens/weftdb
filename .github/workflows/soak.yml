@@ -42,6 +42,9 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Generate artifacts
+        run: pnpm codegen
+
       - name: Draw histories until the budget runs out
         env:
           MINUTES: ${{ inputs.minutes || '30' }}
