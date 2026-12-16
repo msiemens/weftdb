@@ -1850,7 +1850,7 @@ function lastHandshakeResponse(world: WorldState) {
   for (let i = world.network.length - 1; i >= 0; i -= 1) {
     const m = world.network[i];
     if (m.direction !== "relay_to_client") continue;
-    if (m.envelope.kind !== "handshake_envelope") continue;
+    if (m.envelope.kind !== "handshake_envelope" || m.envelope.body.kind !== "handshake") continue;
     return m.envelope.body;
   }
   return null;

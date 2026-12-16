@@ -130,6 +130,7 @@ function handshakeEnvelope(requestId: RequestId): {
 function handshakeBody(sent: readonly RelayEnvelope[]): HandshakeResponse {
   const envelope = sent[sent.length - 1];
   assert.ok(envelope !== undefined && envelope.kind === "handshake_envelope", "expected a handshake response");
+  assert.ok(envelope.body.kind === "handshake", "expected the handshake to be accepted");
   return envelope.body;
 }
 

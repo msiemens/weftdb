@@ -38,6 +38,7 @@ function projectStatus<T>(runtime: ClientRuntime<T>, schema: SchemaDescriptor): 
     started: runtime.started,
     online: ephemeral.online,
     sessionEstablished: ephemeral.sessionId !== null,
+    scopeForbidden: ephemeral.scopeRefusedAtMs !== null,
     outstandingPhases: phases,
     pendingIntentCount: pending,
     heldIntentCount: held.count,
@@ -63,7 +64,8 @@ function projectStatus<T>(runtime: ClientRuntime<T>, schema: SchemaDescriptor): 
  * recover unaided.
  */
 export function projectHealth(status: SyncStatus): SyncHealth {
-  const reasons: ("resync_required" | "blocked_clock" | "quarantined" | "held_intent_limit")[] = [];
+  const reasons: ("resync_required" | "blocked_clock" | "quarantined" | "held_intent_limit" | "scope_forbidden")[] = [];
+  if (status.scopeForbidden) reasons.push("scope_forbidden");
   if (status.resyncRequired) reasons.push("resync_required");
   if (status.blockedClock) reasons.push("blocked_clock");
   if (status.quarantinedCount > 0) reasons.push("quarantined");

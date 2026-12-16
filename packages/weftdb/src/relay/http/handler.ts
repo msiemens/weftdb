@@ -63,6 +63,13 @@ export function responseOutcome(envelope: RelayEnvelope): string {
   }
 }
 
+export function refusalDetail(envelope: RelayEnvelope): string | null {
+  if (envelope.kind === "handshake_envelope")
+    return envelope.body.kind === "handshake_refused" ? envelope.body.detail : null;
+  if (envelope.kind === "session_envelope" && envelope.body.kind === "push_protocol_error") return envelope.body.detail;
+  return null;
+}
+
 function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 }
@@ -150,7 +157,9 @@ export function createRelayHttpHandler(
       logger.warn("no_response", { clientId, kind: envelope.kind, scope: envelopeScope(envelope) });
       return jsonResponse({ error: "no_response" }, 502);
     }
-    logger.info("response_sent", { clientId, kind: reply.kind, outcome: responseOutcome(reply) });
+    const outcome = responseOutcome(reply);
+    if (outcome === "scope_forbidden") logger.warn("scope_forbidden", { clientId, detail: refusalDetail(reply) });
+    logger.info("response_sent", { clientId, kind: reply.kind, outcome });
     return jsonResponse(toWireJson(reply));
   };
 }

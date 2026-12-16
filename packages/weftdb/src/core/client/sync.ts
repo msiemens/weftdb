@@ -513,6 +513,10 @@ export function planNextRequest(
     if (!free("handshake")) {
       return { kind: "idle", reason: "a handshake is already outstanding" };
     }
+    // §5.1. A refused scope is asked for again once per poll interval.
+    if (ephemeral.scopeRefusedAtMs !== null && nowMs - ephemeral.scopeRefusedAtMs < config.pollIntervalMs) {
+      return { kind: "idle", reason: "the relay refused this scope" };
+    }
     return {
       kind: "request",
       carrier: { ...base, kind: "handshake" },

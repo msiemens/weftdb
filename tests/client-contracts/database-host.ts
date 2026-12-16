@@ -113,6 +113,7 @@ function fakeStatus(overrides: Partial<SyncStatus> = {}): SyncStatus {
     started: false,
     online: true,
     sessionEstablished: true,
+    scopeForbidden: false,
     outstandingPhases: [],
     pendingIntentCount: 0,
     heldIntentCount: 0,

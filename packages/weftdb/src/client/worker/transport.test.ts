@@ -13,6 +13,7 @@ function fakeStatus(): SyncStatus {
     started: true,
     online: true,
     sessionEstablished: false,
+    scopeForbidden: false,
     outstandingPhases: [],
     pendingIntentCount: 0,
     heldIntentCount: 0,

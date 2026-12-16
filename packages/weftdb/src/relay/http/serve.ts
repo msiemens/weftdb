@@ -18,7 +18,7 @@ import type { LinearizableStore } from "../persistence/index.ts";
 import { RelayRuntime, type Authenticator, type SessionIdMinter } from "../runtime.ts";
 import { authContext, createRelayHttpHandler, staticTokenAuthenticator } from "./handler.ts";
 import { RelaySocketHub } from "../socket/hub.ts";
-import { jwtAuthenticator, type JwtAlgorithm, type JwtAuthenticatorOptions } from "../auth/jwt.ts";
+import { claimsToAuthContext, jwtAuthenticator, type JwtAlgorithm, type JwtAuthenticatorOptions } from "../auth/jwt.ts";
 import { emptyRelayState } from "../persistence/state.ts";
 import { InMemoryLinearizableStore } from "../persistence/in-memory.ts";
 import { installRelaySchema, SqliteRelayStore } from "../persistence/sqlite.ts";
@@ -403,8 +403,12 @@ function jwtConfigFromEnv(env: Readonly<Record<string, string | undefined>>, err
     .filter((value) => value.length > 0);
   const secret = emptyToUndefined(env["WEFT_JWT_SECRET"]?.trim());
   const publicKey = emptyToUndefined(env["WEFT_JWT_PUBLIC_KEY"]?.trim());
-  if (algorithms.length === 0 && secret === undefined && publicKey === undefined) return { kind: "absent" };
+  const subjectScopesRaw = env["WEFT_JWT_SUBJECT_SCOPES"]?.trim() ?? "";
+  if (algorithms.length === 0 && secret === undefined && publicKey === undefined && subjectScopesRaw.length === 0) {
+    return { kind: "absent" };
+  }
   const errorsBefore = errors.length;
+  const subjectScopes = subjectScopesFromEnv(subjectScopesRaw, errors);
 
   if (algorithms.length === 0) {
     errors.push("WEFT_JWT_ALGORITHMS is required when a JWT key is set, e.g. RS256 or HS256");
@@ -449,8 +453,37 @@ function jwtConfigFromEnv(env: Readonly<Record<string, string | undefined>>, err
       algorithms: algorithms as JwtAlgorithm[],
       ...(issuer === undefined || issuer.length === 0 ? {} : { issuer }),
       ...(audience === undefined || audience.length === 0 ? {} : { audience }),
+      ...(subjectScopes.size === 0
+        ? {}
+        : {
+            context: (claims) =>
+              (claims.sub === undefined ? undefined : subjectScopes.get(claims.sub)) ?? claimsToAuthContext(claims),
+          }),
     },
   };
+}
+
+/** `subject:scope1|scope2` entries separated by commas, the subject half of `WEFT_TOKENS`. */
+function subjectScopesFromEnv(raw: string, errors: string[]): ReadonlyMap<string, AuthContext> {
+  const contexts = new Map<string, AuthContext>();
+  for (const entry of raw
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0)) {
+    const [subject, scopeList] = splitLimited(entry, ":", 2);
+    if (!subject || scopeList === undefined) {
+      errors.push(`WEFT_JWT_SUBJECT_SCOPES entry is not subject:scope1|scope2: ${entry}`);
+      continue;
+    }
+    contexts.set(
+      subject,
+      authContext(
+        subject,
+        scopeList.split("|").filter((value) => value.length > 0),
+      ),
+    );
+  }
+  return contexts;
 }
 
 const ALLOWED_JWT_ALGORITHMS: readonly JwtAlgorithm[] = [
@@ -490,6 +523,13 @@ export async function resolveTokenSource(
   if (secretPath !== undefined && secretPath.length > 0) {
     resolved = { ...resolved, WEFT_JWT_SECRET: (await readTokenFile(secretPath)).trim() };
   }
+  const subjectScopesPath = env["WEFT_JWT_SUBJECT_SCOPES_FILE"]?.trim();
+  if (subjectScopesPath !== undefined && subjectScopesPath.length > 0) {
+    resolved = {
+      ...resolved,
+      WEFT_JWT_SUBJECT_SCOPES: (await readTokenFile(subjectScopesPath)).replaceAll(/\s+/gu, ","),
+    };
+  }
   return resolved;
 }
 
@@ -524,6 +564,8 @@ const FLAGS: Readonly<Record<string, string>> = {
   "jwt-public-key-file": "WEFT_JWT_PUBLIC_KEY_FILE",
   "jwt-issuer": "WEFT_JWT_ISSUER",
   "jwt-audience": "WEFT_JWT_AUDIENCE",
+  "jwt-subject-scopes": "WEFT_JWT_SUBJECT_SCOPES",
+  "jwt-subject-scopes-file": "WEFT_JWT_SUBJECT_SCOPES_FILE",
   "keepalive-ms": "WEFT_KEEPALIVE_MS",
   "gc-interval-ms": "WEFT_GC_INTERVAL_MS",
 };
@@ -544,6 +586,9 @@ Authentication accepts listed tokens or verified signed tokens, not both.
   --jwt-public-key <pem>        for RS*/ES*, or --jwt-public-key-file <path>
   --jwt-issuer <value>          required 'iss', if set
   --jwt-audience <value>        required 'aud', if set
+  --jwt-subject-scopes <list>   subject:scope1|scope2, separated by commas; a listed
+                                subject gets these scopes, any other the token's own
+  --jwt-subject-scopes-file <path>  the same, read from a mounted file
 
 Tombstone GC runs periodically for every scope the store currently knows about.
 

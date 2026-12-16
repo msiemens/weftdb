@@ -2345,6 +2345,8 @@ A response for:
 
 is discarded before payload interpretation.
 
+The relay checks that the credential authorizes the scope a request names before it reads anything of that scope. It answers a session request it refuses with `scope_forbidden`. It answers a handshake it refuses with a handshake refusal, `scope_forbidden`, which opens no session. The client admits the refusal by request id like any handshake response, records the refusal, and sends its next handshake for that scope no sooner than one poll interval later. A handshake the relay accepts clears the refusal.
+
 ### 5.2 Closing a carrier does not cancel a request
 
 Carrier closure is purely a client response-admission rule.

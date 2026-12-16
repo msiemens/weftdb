@@ -1,8 +1,9 @@
+import { createHmac } from "node:crypto";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { describe, expect, it } from "vitest";
 
-import { createRequestListener, serveOptionsFromEnv } from "./serve.ts";
+import { createRequestListener, envFromArgv, resolveTokenSource, serveOptionsFromEnv } from "./serve.ts";
 import type { LogFields, LogLevel, Logger } from "../log.ts";
 
 function envWithTokens(tokens: string): Record<string, string | undefined> {
@@ -114,6 +115,59 @@ describe("serveOptionsFromEnv JWT errors", () => {
       WEFT_PORT: "not-a-port",
     });
     expect(result.ok ? [] : result.errors).toEqual(["WEFT_PORT is not a port: not-a-port"]);
+  });
+});
+
+describe("serveOptionsFromEnv WEFT_JWT_SUBJECT_SCOPES", () => {
+  const secret = "s".repeat(32);
+
+  function token(claims: Readonly<Record<string, unknown>>): string {
+    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const unsigned = `${encode({ alg: "HS256", typ: "JWT" })}.${encode(claims)}`;
+    return `${unsigned}.${createHmac("sha256", secret).update(unsigned).digest("base64url")}`;
+  }
+
+  async function scopesOf(env: Record<string, string>, claims: Readonly<Record<string, unknown>>) {
+    const result = serveOptionsFromEnv({ WEFT_JWT_ALGORITHMS: "HS256", WEFT_JWT_SECRET: secret, ...env });
+    if (!result.ok) throw new Error(result.errors.join("; "));
+    const auth = await result.options.authenticator.authenticate(token(claims));
+    return [...auth.authorizedScopes].sort();
+  }
+
+  const exp = Math.floor(Date.now() / 1000) + 600;
+
+  it("gives a listed subject its listed scopes, whatever the token claims", async () => {
+    const env = { WEFT_JWT_SUBJECT_SCOPES: "user-1:quirl|shared, user-2:other" };
+    expect(await scopesOf(env, { sub: "user-1", exp })).toEqual(["quirl", "shared"]);
+    expect(await scopesOf(env, { sub: "user-1", exp, scope: "elsewhere" })).toEqual(["quirl", "shared"]);
+  });
+
+  it("gives an unlisted subject the scopes its token claims", async () => {
+    const env = { WEFT_JWT_SUBJECT_SCOPES: "user-1:quirl" };
+    expect(await scopesOf(env, { sub: "user-3", exp, scope: "mine" })).toEqual(["mine"]);
+    expect(await scopesOf(env, { sub: "user-3", exp })).toEqual([]);
+  });
+
+  it("refuses an entry without a subject or scope list", () => {
+    const result = serveOptionsFromEnv({
+      WEFT_JWT_ALGORITHMS: "HS256",
+      WEFT_JWT_SECRET: secret,
+      WEFT_JWT_SUBJECT_SCOPES: "user-1",
+    });
+    expect(result.ok ? [] : result.errors).toEqual([
+      "WEFT_JWT_SUBJECT_SCOPES entry is not subject:scope1|scope2: user-1",
+    ]);
+  });
+
+  it("is read from --jwt-subject-scopes and from a file, one entry per line", async () => {
+    expect(envFromArgv(["--jwt-subject-scopes", "user-1:quirl"])).toEqual({ WEFT_JWT_SUBJECT_SCOPES: "user-1:quirl" });
+    const resolved = await resolveTokenSource(
+      { WEFT_JWT_SUBJECT_SCOPES_FILE: "/mounted" },
+      async () => "user-1:quirl\nuser-2:other\n",
+    );
+    expect(
+      await scopesOf({ WEFT_JWT_SUBJECT_SCOPES: resolved["WEFT_JWT_SUBJECT_SCOPES"] ?? "" }, { sub: "user-2", exp }),
+    ).toEqual(["other"]);
   });
 });
 

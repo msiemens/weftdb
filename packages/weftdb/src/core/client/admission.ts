@@ -113,6 +113,13 @@ export function receiveEnvelope(state: ClientState, envelope: RelayEnvelope, ctx
     // phase are the whole of its admission.
     const carrier = carrierOf(state.ephemeral, "handshake");
     if (carrier === null || carrier.requestId !== envelope.requestId) return unchanged;
+    if (envelope.body.kind === "handshake_refused") {
+      const closed = closeCarrier(state, "handshake");
+      return noTransition({
+        durable: closed.durable,
+        ephemeral: { ...closed.ephemeral, scopeRefusedAtMs: ctx.nowMs },
+      });
+    }
     return admitHandshake(state, envelope.body);
   }
 
@@ -743,6 +750,7 @@ function admitHandshake(state: ClientState, response: HandshakeResponse): Client
         ...state.ephemeral,
         sessionId: response.sessionId,
         carriers: {},
+        scopeRefusedAtMs: null,
         serverEpoch,
         statusScan: nextScan,
         // Relay-reported head: lets the loop ask whether there is anything to fetch.

@@ -174,7 +174,7 @@ export function buildMutationFixture(model: WorldModel<DemoMutation>, initial: W
   let sessionId: SessionId | null = null;
   for (const message of after.network) {
     if (message.direction !== "relay_to_client") continue;
-    if (message.envelope.kind !== "handshake_envelope") continue;
+    if (message.envelope.kind !== "handshake_envelope" || message.envelope.body.kind !== "handshake") continue;
     sessionId = message.envelope.body.sessionId;
   }
   if (sessionId === null) {

@@ -268,6 +268,7 @@ const BASE_STATUS: SyncStatus = {
   started: true,
   online: true,
   sessionEstablished: true,
+  scopeForbidden: false,
   outstandingPhases: [],
   pendingIntentCount: 0,
   heldIntentCount: 0,

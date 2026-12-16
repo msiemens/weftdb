@@ -588,6 +588,8 @@ export interface EphemeralState {
    * runtime is driven. A wake firing does not itself refresh evidence.
    */
   readonly lastPullAtMs: number | null;
+  /** §5.1. When the relay last refused a handshake for this scope; null once one succeeds. */
+  readonly scopeRefusedAtMs: number | null;
   /**
    * §5.1 "every request gets a fresh request_id". A monotone counter, so
    * the core stays a deterministic function of its state and a failing

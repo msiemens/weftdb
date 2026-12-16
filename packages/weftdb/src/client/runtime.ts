@@ -25,7 +25,7 @@ import type {
   LocalMutationOp,
   QuarantineDecision,
 } from "../core/client/index.ts";
-import { MutationError } from "./api.ts";
+import { MutationError, ScopeForbiddenError } from "./api.ts";
 import { isRevisionConflict, type AtomicStore, type DomainTransaction } from "./persistence/index.ts";
 import { reportWeftFailure } from "./log.ts";
 import type { ConnectionSupervisor, MessageTransport } from "../shared/transport.ts";
@@ -868,6 +868,21 @@ export class ClientRuntime<DomainTx = unknown> {
       if (this.current !== null && !this.current.ephemeral.online) {
         this.fire((nowMs) => ({ kind: "transport_online", nowMs }), "transport_online");
       }
+    }
+    if (envelope.kind === "handshake_envelope" && envelope.body.kind === "handshake_refused") {
+      const detail = envelope.body.detail;
+      const alreadyRefused = this.current?.ephemeral.scopeRefusedAtMs !== null;
+      void this.submit((nowMs) => ({ kind: "receive", envelope, nowMs })).then(
+        () => {
+          if (!alreadyRefused && this.current?.ephemeral.scopeRefusedAtMs !== null) {
+            this.report(new ScopeForbiddenError(detail), "handshake");
+          }
+        },
+        (error: unknown) => {
+          if (!(error instanceof RuntimeStoppedError)) this.report(error, "receive");
+        },
+      );
+      return;
     }
     this.fire((nowMs) => ({ kind: "receive", envelope, nowMs }), "receive");
   }

@@ -178,6 +178,7 @@ export function emptyEphemeralState(): EphemeralState {
     advanceNotified: false,
     pullRequested: false,
     lastPullAtMs: null,
+    scopeRefusedAtMs: null,
     nextRequestSeq: 0,
     lastRequestKind: null,
     serverEpoch: null,

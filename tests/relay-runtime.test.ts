@@ -349,6 +349,7 @@ function sessionBody(envelope: RelayEnvelope) {
 
 function handshakeBody(envelope: RelayEnvelope) {
   if (envelope.kind !== "handshake_envelope") throw new Error(`expected a handshake reply, got ${envelope.kind}`);
+  if (envelope.body.kind !== "handshake") throw new Error(`the handshake was refused: ${envelope.body.disposition}`);
   return envelope.body;
 }
 
@@ -661,13 +662,14 @@ describe("authentication", () => {
     };
     await relay.deliver(handshakeEnvelope({ scopeId: UNHELD_SCOPE }), sink);
 
-    // A handshake naming an unauthorized scope is answered with nothing at
-    // all, because a reply would disclose whether that scope exists.
-    expect(collected).toEqual([]);
+    const detail = `${SUBJECT} is not authorized for scope ${UNHELD_SCOPE}`;
+    expect(collected.map((reply) => (reply.kind === "handshake_envelope" ? reply.body : reply))).toEqual([
+      { kind: "handshake_refused", disposition: "scope_forbidden", detail },
+    ]);
     expect(await relay.state()).toEqual(emptyRelayState());
 
     const forbidden = sessionBody(await relay.send(sessionEnvelope(pullBody(), UNHELD_SCOPE)));
-    expect(forbidden).toEqual({ kind: "push_protocol_error", disposition: "scope_forbidden", detail: null });
+    expect(forbidden).toEqual({ kind: "push_protocol_error", disposition: "scope_forbidden", detail });
     expect(await relay.state()).toEqual(emptyRelayState());
   });
 });

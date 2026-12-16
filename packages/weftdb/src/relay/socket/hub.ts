@@ -21,7 +21,7 @@ import type { ClientId, RelayEnvelope, ScopeId } from "../../core/protocol/index
 import { envelopeScope, type Authenticator, type RelayResponseSink, type RelayRuntime } from "../runtime.ts";
 import { AuthenticationError } from "../auth/jwt.ts";
 import { decodeClientEnvelope, type ValidatedClientEnvelope } from "../envelope.ts";
-import { responseOutcome } from "../http/handler.ts";
+import { refusalDetail, responseOutcome } from "../http/handler.ts";
 import { toWireJson } from "../../shared/codec/envelope-json.ts";
 import { describeError, stderrLogger, type Logger } from "../log.ts";
 import { FragmentAccumulator } from "./fragment.ts";
@@ -352,7 +352,10 @@ export class RelaySocketHub {
     const sink: RelayResponseSink = {
       send: async (clientId, sent) => {
         if (clientId !== connection.id) return;
-        this.#logger.debug("response_sent", { clientId, kind: sent.kind, outcome: responseOutcome(sent) });
+        const outcome = responseOutcome(sent);
+        if (outcome === "scope_forbidden")
+          this.#logger.warn("scope_forbidden", { clientId, detail: refusalDetail(sent) });
+        this.#logger.debug("response_sent", { clientId, kind: sent.kind, outcome });
         this.#writeEnvelope(connection, sent);
       },
     };

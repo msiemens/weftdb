@@ -577,6 +577,7 @@ export function handshakeEnvelope(scopeId: string = SCOPE): ClientEnvelope {
 export async function handshake(exchange: EnvelopeExchange, scopeId: string = SCOPE): Promise<HandshakeResponse> {
   const reply = await exchange(handshakeEnvelope(scopeId));
   if (reply.kind !== "handshake_envelope") throw new Error("the relay answered a handshake with something else");
+  if (reply.body.kind !== "handshake") throw new Error(`the relay refused the handshake: ${reply.body.disposition}`);
   return reply.body;
 }
 

@@ -97,21 +97,30 @@ export function createRelayProtocol(config: RelayConfig): RelayProtocol {
           // relay must not disclose or mutate a scope the subject does not
           // hold.
           if (!event.auth.authorizedScopes.has(scopeId)) {
-            if (envelope.kind === "handshake_envelope") return unchanged(state);
+            const detail = `${event.auth.subject} is not authorized for scope ${scopeId}`;
             return {
               state,
               effects: [
-                send(event.clientId, {
-                  kind: "session_envelope",
-                  scopeId,
-                  sessionId: envelope.sessionId,
-                  requestId: envelope.requestId,
-                  body: {
-                    kind: "push_protocol_error",
-                    disposition: "scope_forbidden",
-                    detail: null,
-                  } satisfies SessionRelayBody,
-                }),
+                send(
+                  event.clientId,
+                  envelope.kind === "handshake_envelope"
+                    ? {
+                        kind: "handshake_envelope",
+                        requestId: envelope.requestId,
+                        body: { kind: "handshake_refused", disposition: "scope_forbidden", detail },
+                      }
+                    : {
+                        kind: "session_envelope",
+                        scopeId,
+                        sessionId: envelope.sessionId,
+                        requestId: envelope.requestId,
+                        body: {
+                          kind: "push_protocol_error",
+                          disposition: "scope_forbidden",
+                          detail,
+                        } satisfies SessionRelayBody,
+                      },
+                ),
               ],
               changedRelayState: false,
             };

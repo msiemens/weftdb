@@ -762,6 +762,7 @@ describe("transport failure, deadlines and reconnection", () => {
     const inbound: RelayEnvelope = {
       kind: "handshake_envelope",
       requestId: "r9" as RequestId,
+      body: { kind: "handshake" },
     } as RelayEnvelope;
     h.transport.listener?.(inbound);
     await h.runtime.wake();

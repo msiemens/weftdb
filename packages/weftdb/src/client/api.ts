@@ -232,6 +232,13 @@ export class MutationError extends Error {
   }
 }
 
+export class ScopeForbiddenError extends Error {
+  constructor(readonly detail: string | null) {
+    super(`the relay refused the scope: ${detail ?? "the credential does not cover it"}`);
+    this.name = "ScopeForbiddenError";
+  }
+}
+
 /** Default `transact` duration bound. Must stay below the worker request deadline (20s). */
 export const DEFAULT_CLIENT_TRANSACTION_MS = 10_000;
 
@@ -476,6 +483,8 @@ export interface SyncStatus {
   readonly online: boolean;
   /** §5.1. False when no session is established; a handshake is then next. */
   readonly sessionEstablished: boolean;
+  /** §5.1. The relay refused the last handshake because the credential does not cover this scope. */
+  readonly scopeForbidden: boolean;
   /** §5.1. Protocol phases with a request outstanding, one per kind. */
   readonly outstandingPhases: readonly CarrierKind[];
 
@@ -580,7 +589,9 @@ export type SyncHealth =
   | { readonly kind: "idle" }
   | {
       readonly kind: "attention";
-      readonly reasons: readonly ("resync_required" | "blocked_clock" | "quarantined" | "held_intent_limit")[];
+      readonly reasons: readonly (
+        "resync_required" | "blocked_clock" | "quarantined" | "held_intent_limit" | "scope_forbidden"
+      )[];
     };
 
 // ===========================================================================

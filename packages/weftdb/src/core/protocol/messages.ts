@@ -108,6 +108,13 @@ export interface HandshakeResponse {
   };
 }
 
+/** §5.1. The credential does not authorize the scope the handshake names; no session is opened. */
+export interface HandshakeRefusal {
+  readonly kind: "handshake_refused";
+  readonly disposition: "scope_forbidden";
+  readonly detail: string | null;
+}
+
 interface RowCreationOp extends RowAddress {
   readonly creatorRowSeq: CreatorRowSeq;
   readonly hlc: Hlc;
@@ -437,7 +444,7 @@ export type ClientEnvelope = HandshakeClientEnvelope | SessionClientEnvelope;
 interface HandshakeRelayEnvelope {
   readonly kind: "handshake_envelope";
   readonly requestId: RequestId;
-  readonly body: HandshakeResponse;
+  readonly body: HandshakeResponse | HandshakeRefusal;
 }
 
 interface SessionRelayEnvelope {

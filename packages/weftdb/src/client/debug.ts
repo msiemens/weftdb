@@ -360,6 +360,7 @@ function bodySummary(body: EnvelopeBody): DebugWireEvent["summary"] {
         attemptNo: body.attemptNo,
       };
     case "push_protocol_error":
+    case "handshake_refused":
       return { disposition: body.disposition };
     case "pull":
       // The cut the response is for, and how much came back in it. The
