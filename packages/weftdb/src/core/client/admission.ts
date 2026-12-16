@@ -32,7 +32,7 @@ import {
   applySnapshotShadow,
   finalizeTerminals,
   observeReceiptHlcs,
-  quarantineOf,
+  removeIntent,
   settleRemovedIntent,
   slotStillOpen,
 } from "./shadow.ts";
@@ -512,19 +512,15 @@ function admitTxnStatus(
       });
       return notifying({ durable, ephemeral: advanced.ephemeral });
     }
-    const pendingTransactions = { ...state.durable.pendingTransactions };
-    delete pendingTransactions[id];
-    const quarantine = {
-      ...state.durable.quarantine,
-      [id]: quarantineOf(txn, "writer_diverged", null),
+    const bound: ClientDurableState = {
+      ...state.durable,
+      pendingTransactions: {
+        ...state.durable.pendingTransactions,
+        [id]: { ...txn, slotState: slotStateFor(body.receipt) },
+      },
     };
     return notifying({
-      durable: settleRemovedIntent({
-        ...state.durable,
-        revision: bumpRevision(state.durable.revision),
-        pendingTransactions,
-        quarantine,
-      }),
+      durable: removeIntent(bound, id, "writer_diverged", null),
       ephemeral: advanced.ephemeral,
     });
   }

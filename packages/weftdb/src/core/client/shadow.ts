@@ -24,6 +24,7 @@ import { without } from "../shared/index.ts";
 import {
   bodyFieldKeys,
   bodyRowKeys,
+  bumpRevision,
   currentAttempt,
   fieldKeyOf,
   isSettled,
@@ -365,6 +366,44 @@ function withdrawnRecord(txn: PendingTransaction, reason: QuarantinedIntent["rea
   };
 }
 
+/** §2.3 / §3.19. Withdraw the intent and keep an open slot for its abort; quarantine any other record. */
+function closeOutIntent(
+  writer: Pick<ClientDurableState, "writerId">,
+  pending: Record<string, PendingTransaction>,
+  quarantine: Record<string, QuarantinedIntent>,
+  id: string,
+  txn: PendingTransaction,
+  reason: QuarantinedIntent["reason"],
+  classification: RecoveryClassification | null,
+): void {
+  if (slotStillOpen(writer, txn)) {
+    pending[id] = withdrawnRecord(txn, reason);
+    return;
+  }
+  quarantine[id] = quarantineOf(txn, reason, classification);
+  delete pending[id];
+}
+
+/** §2.3 / §3.19, §2.13. `closeOutIntent` for one record, then its dependents. */
+export function removeIntent(
+  durable: ClientDurableState,
+  id: string,
+  reason: QuarantinedIntent["reason"],
+  classification: RecoveryClassification | null,
+): ClientDurableState {
+  const txn = durable.pendingTransactions[id];
+  if (txn === undefined) return durable;
+  const pending = { ...durable.pendingTransactions };
+  const quarantine = { ...durable.quarantine };
+  closeOutIntent(durable, pending, quarantine, id, txn, reason, classification);
+  return settleRemovedIntent({
+    ...durable,
+    revision: bumpRevision(durable.revision),
+    pendingTransactions: pending,
+    quarantine,
+  });
+}
+
 /**
  * §5.5: finalize a terminal transaction against the existing relay shadow,
  * with no readback. Sound because of §5.4 completeness: a candidate that
@@ -647,12 +686,7 @@ export function quarantineDanglingDependents(durable: ClientDurableState): Clien
     if (dangling.length === 0) break;
     const next = { ...pending };
     for (const [id, txn] of dangling) {
-      if (slotStillOpen(durable, txn)) {
-        next[id] = withdrawnRecord(txn, "lineage_uncertain");
-      } else {
-        quarantine[id] = quarantineOf(txn, "lineage_uncertain", null);
-        delete next[id];
-      }
+      closeOutIntent(durable, next, quarantine, id, txn, "lineage_uncertain", null);
     }
     pending = next;
     changed = true;

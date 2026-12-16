@@ -273,6 +273,8 @@ until 41 becomes terminal.
 
 Transactions from different writers may commit in any order.
 
+A client never drops the record of a slot above `processed_txn_seq` while it keeps pushing under that writer. Any decision that gives up the intent, whatever its reason, withdraws it and keeps the slot until a §3.19 abort terminalizes it. This includes a slot the client learns the relay holds `RETRYABLE` at an attempt this copy never prepared (§3.9, §3.17 step 3): the intent is withdrawn, the slot is bound to the receipt's attempt, and the abort chains from it. Only §3.17 and §3.18, which abandon the writer's whole sequence, and a slot the relay has already terminalized, remove a record outright.
+
 ### 2.4 Logical transactions and semantic attempts
 
 Each logical local transaction has a fresh:

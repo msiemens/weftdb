@@ -1578,16 +1578,25 @@ export function stepHistory<LocalMutation>(
                 );
               }
             } else if (disposition.kind === "writer_diverged") {
-              const correctlyQuarantined =
-                pendingAfter === undefined &&
-                quarantineAfter !== undefined &&
-                quarantineAfter.reason === "writer_diverged";
+              // §2.3 / §3.19: a slot of the client's current writer is open at
+              // the relay, so the intent is withdrawn and the record stays for
+              // its abort. Another writer's sequence is abandoned (§3.17).
+              const keepsSlot = String(txn.writerId) === String(clientBefore.durable.writerId);
+              const correctlyQuarantined = keepsSlot
+                ? pendingAfter !== undefined &&
+                  pendingAfter.withdrawnTo === "writer_diverged" &&
+                  quarantineAfter === undefined
+                : pendingAfter === undefined &&
+                  quarantineAfter !== undefined &&
+                  quarantineAfter.reason === "writer_diverged";
               if (!correctlyQuarantined) {
                 add(
                   "hist_status_scan_classification_exact [§3.12, §3.13, §3.14, §3.15, §3.18, §8.5, §8.34]",
-                  `txn ${id} under status '${response.disposition}' names its own txnId at an attempt never prepared locally, so it should be quarantined writer_diverged, but ${
+                  `txn ${id} under status '${response.disposition}' names its own txnId at an attempt never prepared locally, so it should be ${keepsSlot ? "withdrawn writer_diverged with its slot kept" : "quarantined writer_diverged"}, but ${
                     pendingAfter !== undefined
-                      ? "is still pending"
+                      ? keepsSlot
+                        ? `is pending withdrawnTo ${String(pendingAfter.withdrawnTo)}`
+                        : "is still pending"
                       : quarantineAfter === undefined
                         ? "was not quarantined"
                         : `is quarantined ${quarantineAfter.reason}`

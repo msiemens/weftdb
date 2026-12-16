@@ -261,7 +261,7 @@ describe("admitPushResponse: writer_retired (§3.7 / §3.10)", () => {
 });
 
 describe("admitTxnStatus: receipt for an attempt this copy never prepared", () => {
-  it("quarantines a retryable receipt for its own txnId as writer_diverged, rather than leaving the slot diverged forever", () => {
+  it("withdraws a retryable receipt for its own txnId as writer_diverged and keeps the slot for its abort", () => {
     const state = stateWithScan(pendingTxn());
     const result = receiveEnvelope(
       state,
@@ -290,8 +290,10 @@ describe("admitTxnStatus: receipt for an attempt this copy never prepared", () =
       { authoring: undefined, nowMs: 0 },
     );
 
-    expect(result.state.durable.pendingTransactions["t1"]).toBeUndefined();
-    expect(result.state.durable.quarantine["t1"]?.reason).toBe("writer_diverged");
+    const kept = result.state.durable.pendingTransactions["t1"];
+    expect(kept?.withdrawnTo).toBe("writer_diverged");
+    expect(kept?.slotState).toMatchObject({ kind: "retryable", latestEvaluatedAttemptNo: 7 });
+    expect(result.state.durable.quarantine["t1"]).toBeUndefined();
   });
 
   it("reconciles a terminal receipt for its own txnId directly, rather than leaving the slot diverged forever", () => {
