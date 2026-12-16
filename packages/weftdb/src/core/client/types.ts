@@ -596,13 +596,11 @@ export interface EphemeralState {
    * trace replays exactly. A clock or random source would make that
    * replay impossible.
    *
-   * §5.2 makes a local counter sufficient. A request id is a response-
-   * admission rule. Whether a transmitted request can still arrive is writer
-   * fencing (§3.13). Reuse across a restart or rollback costs only admitting
-   * a response that should have been dropped, and the session id changes
-   * across both.
+   * §5.1: unique only together with `incarnation`.
    */
   readonly nextRequestSeq: number;
+  /** §5.1. Distinct for every hydration, so a request id never repeats across a restart, rollback, or clone. */
+  readonly incarnation: string;
   /**
    * §5.6. Where the session is in the normal cycle
    *
@@ -773,7 +771,7 @@ export interface ClientProtocol {
    * is time-dependent: no session, no carrier, no scan (§2.5 persists no
    * transmission provenance; §5.7's resync obligation lives in `durable`).
    */
-  hydrate(durable: ClientDurableState): ClientState;
+  hydrate(durable: ClientDurableState, incarnation?: string): ClientState;
 
   /** One deterministic protocol-core transition. */
   step(state: ClientState, event: ClientEvent): ClientTransition;

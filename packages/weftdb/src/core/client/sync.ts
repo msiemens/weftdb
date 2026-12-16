@@ -231,7 +231,7 @@ export function migrationWarranted(durable: Pick<ClientDurableState, "pendingTra
 
 function nextRequestId(state: ClientState): RequestId {
   const { durable, ephemeral } = state;
-  return `req:${String(durable.clientId)}:${String(durable.revision)}:${ephemeral.nextRequestSeq}` as RequestId;
+  return `req:${String(durable.clientId)}:${ephemeral.incarnation}:${String(durable.revision)}:${ephemeral.nextRequestSeq}` as RequestId;
 }
 
 /**

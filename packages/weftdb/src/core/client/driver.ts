@@ -266,10 +266,10 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
   return {
     config,
 
-    hydrate(durable: ClientDurableState): ClientState {
+    hydrate(durable: ClientDurableState, incarnation?: string): ClientState {
       // Ephemeral state is derived solely from durable state: no session, no
       // carrier. §5.7's outstanding resync obligation survives in `durable`.
-      return { durable, ephemeral: emptyEphemeralState() };
+      return { durable, ephemeral: emptyEphemeralState(incarnation) };
     },
 
     step(state: ClientState, event: ClientEvent): ClientTransition {
@@ -340,7 +340,7 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
           // because a restore can bring back a stale "never sent".
           const fresh: ClientState = {
             durable: state.durable,
-            ephemeral: { ...emptyEphemeralState(), online: event.online },
+            ephemeral: { ...emptyEphemeralState(state.ephemeral.incarnation), online: event.online },
           };
           return continueWith(noTransition(beginStatusScan(fresh)), event.nowMs);
         }

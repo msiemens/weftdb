@@ -288,6 +288,12 @@ export function findWriter(relay: RelayState, scopeId: ScopeId, writerId: Writer
   return null;
 }
 
+/** §5.1. Each rehydration of a client is a new incarnation. */
+function nextIncarnation(current: string, key: string): string {
+  const n = Number(current.slice(current.lastIndexOf("#") + 1));
+  return `${key}#${Number.isInteger(n) ? n + 1 : 1}`;
+}
+
 /**
  * §2.8. Strict tuple order `(wall_ms, logical_counter, writer_id)`.
  * Delegated to `core/protocol/hlc` so relay adjudication and client tie
@@ -743,7 +749,10 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         // keeps durable state. In-flight responses for the pre-restart session
         // are retained so §8.11 carrier admission can reject them.
         const durable = world.clients[key].durable;
-        const hydrated = coreFor(command.clientId).hydrate(durable);
+        const hydrated = coreFor(command.clientId).hydrate(
+          durable,
+          nextIncarnation(world.clients[key].ephemeral.incarnation, key),
+        );
         return stepClient(
           {
             ...world,
@@ -804,7 +813,10 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         // state is rehydrated as after a restart. This creates §8.34: the
         // restored client can appear never to have sent an attempt that a
         // later version of the same database really did send.
-        const hydrated = coreFor(command.clientId).hydrate(inboxHeldIntents(checkpoint.state.durable));
+        const hydrated = coreFor(command.clientId).hydrate(
+          inboxHeldIntents(checkpoint.state.durable),
+          nextIncarnation(world.clients[key].ephemeral.incarnation, key),
+        );
         const fromRev = world.clients[key].durable.revision;
         return stepClient(
           {
@@ -842,7 +854,7 @@ export function createWorldModel<LocalMutation>(options: WorldModelOptions<Local
         // transport identity differs; no protocol decision may read
         // `durable.clientId` (§2.1).
         const source = world.clients[src];
-        const hydrated = coreFor(command.newClientId).hydrate(inboxHeldIntents(source.durable));
+        const hydrated = coreFor(command.newClientId).hydrate(inboxHeldIntents(source.durable), `${dst}#1`);
         const auth = hasEntry(world.authByClient, src)
           ? withEntry(world.authByClient, dst, world.authByClient[src])
           : world.authByClient;

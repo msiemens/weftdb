@@ -477,7 +477,7 @@ export class ClientRuntime<DomainTx = unknown> {
     if (this.running) return;
     const durable = await this.deps.store.load();
     await this.deps.beforeStart?.(durable);
-    this.current = this.deps.core.hydrate(durable);
+    this.current = this.deps.core.hydrate(durable, crypto.randomUUID());
     this.generation += 1;
     this.running = true;
     this.faultReason = undefined;

@@ -162,8 +162,9 @@ export function txnRowKeys(txn: PendingTransaction): ReadonlySet<string> {
 // Fresh protocol incarnation (`mutation.ts` §7.13, `migration.ts` §3.16/§3.17)
 // =====================================================================
 
-export function emptyEphemeralState(): EphemeralState {
+export function emptyEphemeralState(incarnation = ""): EphemeralState {
   return {
+    incarnation,
     sessionId: null,
     carriers: {},
     statusScan: null,

@@ -2325,6 +2325,8 @@ request_id
 
 ```
 
+A `request_id` is never reused, across a restart, a client-database rollback, or a clone. It therefore cannot be derived from durable state alone: each hydration of a client draws a fresh incarnation, and the `request_id` includes it. A handshake has no session yet, so its `request_id` is the whole of its admission; a reused one would admit the answer to a request sent by an earlier incarnation.
+
 The response echoes both.
 
 The client admits a response only when:
