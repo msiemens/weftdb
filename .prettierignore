@@ -3,9 +3,10 @@ node_modules/
 **/dist/
 docs/.astro/
 
-# Written by the code generator, not by hand. Formatting one makes the committed artifact differ
-# from what `generate()` emits, and the next regeneration reverts it.
+# Written by the code generator and by `pnpm bench`, not by hand. Formatting one makes the committed
+# file differ from what its generator emits, and the next run reverts it.
 **/generated/
+bench/RESULTS.md
 
 # Specification documents. Their line breaks are part of the text and must not be reflowed.
 RFC.md

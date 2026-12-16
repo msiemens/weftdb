@@ -88,12 +88,12 @@ new one.
 
 A test lives with what it tests:
 
-| Subject                                  | Where                                        |
-| ---------------------------------------- | -------------------------------------------- |
-| one module                               | beside it, `packages/weftdb/src/<module>/`   |
-| the library across modules               | `tests/`                                     |
-| a package other than `weftdb`            | that package, or its demo under `demos/`     |
-| a browser                                | `tests/e2e/playwright/`                      |
+| Subject                       | Where                                      |
+| ----------------------------- | ------------------------------------------ |
+| one module                    | beside it, `packages/weftdb/src/<module>/` |
+| the library across modules    | `tests/`                                   |
+| a package other than `weftdb` | that package, or its demo under `demos/`   |
+| a browser                     | `tests/e2e/playwright/`                    |
 
 `tests/world/` and `tests/quint/` hold harnesses, not tests. `src/` is what the package ships, so
 nothing but the library and its colocated unit tests belongs there.

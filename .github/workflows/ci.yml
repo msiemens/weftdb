@@ -37,6 +37,10 @@ jobs:
       - name: Generate Astro types
         run: pnpm --filter weft-docs exec astro sync
 
+      # No generated artifact is tracked; the demos, examples, fixtures and several tests import them.
+      - name: Generate artifacts
+        run: pnpm codegen
+
       # Ordered cheapest-first, and each one runs even if an earlier step failed: a red build
       # should report everything that is wrong in one go rather than one problem per push.
       - name: Formatting
