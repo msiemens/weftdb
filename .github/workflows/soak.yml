@@ -51,6 +51,7 @@ jobs:
           MINUTES: ${{ inputs.minutes || '30' }}
           WEFT_SOAK: ${{ inputs.soak || '4' }}
           WEFT_SOAK_DEPTH: ${{ inputs.depth || '1000' }}
+          ROUND_SECONDS: "1500"
         run: |
           budget=$(( MINUTES * 60 ))
           round=0
@@ -58,8 +59,16 @@ jobs:
             round=$(( round + 1 ))
             echo "── round ${round}, $(( (budget - SECONDS) / 60 )) minutes left"
             # A failure ends the job immediately: the counterexample and its seed are in the log
-            # above, and nothing is learned by drawing over a known failure.
-            pnpm exec vitest run tests/world/world.test.ts tests/*.test.ts --testTimeout=1200000 || exit 1
+            # above, and nothing is learned by drawing over a known failure. A synchronous loop
+            # never yields to vitest's own timeout, so the round as a whole is bounded too.
+            status=0
+            timeout -k 30 "$ROUND_SECONDS" pnpm exec vitest run tests/world/world.test.ts tests/*.test.ts \
+              --testTimeout=1200000 --reporter=verbose || status=$?
+            if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+              echo "round ${round} did not finish within ${ROUND_SECONDS}s; the hung test is the one after the last ✓ of its file above"
+              exit 1
+            fi
+            [ "$status" -eq 0 ] || exit 1
           done
           echo "completed ${round} rounds without a counterexample"
 
