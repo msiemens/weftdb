@@ -4,8 +4,9 @@ name: Soak
 # few hundred times against whatever fast-check happens to generate; this keeps drawing until the
 # budget runs out, which is how the histories nobody thought of get reached.
 #
-# Deliberately unseeded. `WEFT_PROPERTY_SEED` is pinned for mutation runs, where per-test coverage
-# needs a test to touch the same lines twice — pinning it here would defeat the entire point.
+# Deliberately unseeded: every round is a fresh process, so every property draws a new seed.
+# `WEFT_SOAK` and `WEFT_SOAK_DEPTH` are read by tests/world/world.test.ts; the other suites run at
+# their usual budget each round.
 on:
   schedule:
     # Mondays, early. Not on the hour: scheduled jobs queue behind everyone else's.
@@ -16,14 +17,14 @@ on:
         description: "How long to keep drawing new histories."
         required: false
         default: "30"
-      world_runs:
-        description: "Cases per generated-history property."
+      soak:
+        description: "Multiplier on every world property's run count (WEFT_SOAK)."
         required: false
-        default: "3000"
-      scenario_runs:
-        description: "Cases per scenario property."
+        default: "4"
+      depth:
+        description: "Maximum world trace length (WEFT_SOAK_DEPTH); 0 keeps the default lengths."
         required: false
-        default: "1500"
+        default: "1000"
 
 jobs:
   soak:
@@ -48,25 +49,27 @@ jobs:
       - name: Draw histories until the budget runs out
         env:
           MINUTES: ${{ inputs.minutes || '30' }}
-          WEFT_WORLD_RUNS: ${{ inputs.world_runs || '3000' }}
-          WEFT_SCENARIO_RUNS: ${{ inputs.scenario_runs || '1500' }}
-          WEFT_PROPERTY_RUNS: "5000"
+          WEFT_SOAK: ${{ inputs.soak || '4' }}
+          WEFT_SOAK_DEPTH: ${{ inputs.depth || '1000' }}
         run: |
           budget=$(( MINUTES * 60 ))
           round=0
           while [ "$SECONDS" -lt "$budget" ]; do
             round=$(( round + 1 ))
             echo "── round ${round}, $(( (budget - SECONDS) / 60 )) minutes left"
-            # Each round is a fresh process, so every property draws from a new seed. A failure
-            # ends the job immediately: the counterexample and its seed are in the log above, and
-            # nothing is learned by drawing over a known failure.
-            pnpm exec vitest run tests/world/world.test.ts tests/*.test.ts || exit 1
+            # A failure ends the job immediately: the counterexample and its seed are in the log
+            # above, and nothing is learned by drawing over a known failure.
+            pnpm exec vitest run tests/world/world.test.ts tests/*.test.ts --testTimeout=1200000 || exit 1
           done
           echo "completed ${round} rounds without a counterexample"
 
       - name: How to reproduce a failure
         if: ${{ failure() }}
+        env:
+          WEFT_SOAK: ${{ inputs.soak || '4' }}
+          WEFT_SOAK_DEPTH: ${{ inputs.depth || '1000' }}
         run: |
-          echo "fast-check prints the seed and the shrunk counterexample with the failure above."
-          echo "Replay it locally with:"
-          echo "  WEFT_PROPERTY_SEED=<seed> pnpm test"
+          echo "fast-check prints the seed, path and shrunk counterexample with the failure above."
+          echo "The adversarial world property replays with:"
+          echo "  WEFT_SEED=<seed> WEFT_SOAK=${WEFT_SOAK} WEFT_SOAK_DEPTH=${WEFT_SOAK_DEPTH} pnpm exec vitest run tests/world/world.test.ts"
+          echo "Any other property replays by passing the printed seed and path to its fc.assert options."

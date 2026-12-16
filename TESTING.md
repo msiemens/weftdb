@@ -10,30 +10,29 @@ Run the normal suite:
 pnpm test
 ```
 
-Run counts are tunable, and a failing case can be replayed by pinning its seed:
+The world properties can search longer and deeper, and the adversarial one can be replayed by
+pinning its seed. A replay needs the same `WEFT_SOAK` and `WEFT_SOAK_DEPTH` as the failing run:
 
 ```sh
-WEFT_WORLD_RUNS=3000 WEFT_SCENARIO_RUNS=1500 pnpm test
-WEFT_PROPERTY_SEED=1352270866 pnpm test
+WEFT_SOAK=4 WEFT_SOAK_DEPTH=1000 pnpm exec vitest run tests/world/world.test.ts
+WEFT_SEED=1352270866 pnpm exec vitest run tests/world/world.test.ts
 ```
 
 Every variable the suite reads, and what it tunes. None of them configures the library itself.
 
-| Variable                    | Default | Controls                                                                                                           |
-| --------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
-| `WEFT_PROPERTY_RUNS`        | `300`   | case count in `tests/facade.test.ts`                                                                               |
-| `WEFT_PROPERTY_RUNS`        | `1000`  | case count for suites importing `PROPERTY_RUNS` from `tests/property-model.ts`                                     |
-| `WEFT_SCENARIO_RUNS`        | `200`   | case count for suites importing `SCENARIO_RUNS` from `tests/property-model.ts`                                     |
-| `WEFT_WORLD_RUNS`           | `300`   | case count for suites importing `WORLD_RUNS` from `tests/property-model.ts`                                        |
-| `WEFT_PROPERTY_SEED`        | unset   | pins the fast-check global seed for suites built on `tests/property-model.ts`, so a counterexample can be replayed |
-| `WEFT_CODEGEN_RUNS`         | `40`    | case count in `tests/property-codegen.test.ts`                                                                     |
-| `WEFT_CRASH_RUNS`           | `15`    | case count in `tests/property-crash.test.ts`                                                                       |
-| `WEFT_RENDER_RUNS`          | `25`    | case count in `tests/property-render.test.ts`                                                                      |
-| `WEFT_SOCKET_RUNS`          | `40`    | case count in `tests/property-socket.test.ts`                                                                      |
-| `WEFT_SOCKET_RUNS`          | `12`    | case count in `tests/property-ws-subscribe.test.ts`                                                                |
-| `WEFT_SQLITE_PROPERTY_RUNS` | `25`    | case count in `tests/sqlite-adapter.test.ts`                                                                       |
-| `WEFT_TLC`                  | `tlc`   | path to the TLA+ model checker binary `tests/trace-validation.test.ts` runs; the test skips if it is not on `PATH` |
-| `WEFT_KEEP_TRACES`          | unset   | set to `1` to keep the generated TLA+ trace modules after `tests/trace-validation.test.ts` runs                    |
+| Variable              | Default | Controls                                                                                       |
+| --------------------- | ------- | ---------------------------------------------------------------------------------------------- |
+| `WEFT_SOAK`           | `1`     | multiplier on every property's run count in `tests/world/world.test.ts`                        |
+| `WEFT_SOAK_DEPTH`     | `0`     | raises every world property's maximum trace length to at least this; `0` leaves them unchanged |
+| `WEFT_SEED`           | unset   | pins the seed of the adversarial world property in `tests/world/world.test.ts`                 |
+| `WEFT_QUINT_SEEDS`    | `1,2`   | comma-separated Quint simulator seeds `tests/quint/quint-replay.test.ts` replays               |
+| `WEFT_QUINT_TRACES`   | `1`     | traces generated per Quint seed                                                                |
+| `WEFT_QUINT_STEPS`    | `60`    | maximum steps per Quint trace                                                                  |
+| `WEFT_QUINT_REQUIRED` | unset   | set to `1` or `true` to fail instead of skip when the `quint` binary is not on `PATH`          |
+
+The CI soak (`.github/workflows/soak.yml`) runs `tests/world/world.test.ts` and `tests/*.test.ts`
+in fresh processes until its budget runs out, with `WEFT_SOAK=4` and `WEFT_SOAK_DEPTH=1000` unless
+a manual run sets otherwise.
 
 ## Property Model
 
