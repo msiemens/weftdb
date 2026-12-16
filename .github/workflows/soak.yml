@@ -62,9 +62,10 @@ jobs:
           mkdir -p corpus
           previous=$(gh run list --workflow soak.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
           if [ -n "$previous" ] && gh run download "$previous" --name fuzz-corpus --dir corpus; then
-            echo "restored the fuzz corpus of run ${previous}"
+            cells=$(jq '.entries | length' corpus/fuzz-corpus.json)
+            echo "Fuzz corpus restored from run ${previous}: ${cells} cells." | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            echo "no earlier fuzz corpus; the fuzzer starts from the initial world"
+            echo "No earlier fuzz corpus; the fuzzer starts from the initial world." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Draw histories until the budget runs out
@@ -78,6 +79,11 @@ jobs:
           randomized="tests/world/world.test.ts tests/codec-fidelity.test.ts tests/materialize-fuzz.test.ts tests/materialize-projection.test.ts tests/reconcile-commutation.test.ts"
           budget=$(( MINUTES * 60 ))
           round=0
+          {
+            echo ""
+            echo "| Round | Campaign | Seed | Steps | Cells | Edges | Max retryable | Depth p50 / p90 | Cells per retryable bin |"
+            echo "| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
           while [ "$SECONDS" -lt "$budget" ]; do
             round=$(( round + 1 ))
             echo "── round ${round}, $(( (budget - SECONDS) / 60 )) minutes left"
@@ -99,6 +105,12 @@ jobs:
             status=0
             timeout -k 30 $(( FUZZ_SECONDS + 600 )) pnpm fuzz "$FUZZ_SECONDS" "$seed" --campaign "$campaign" \
               --corpus corpus/fuzz-corpus.json || status=$?
+            if [ -f fuzz-report.json ]; then
+              jq -r --arg round "$round" \
+                '"| \($round) | \(.campaign) | \(.seed) | \(.stats.steps) | \(.stats.cells) | \(.stats.edges) | \(.stats.maxRetryable) | \(.diagnostics.depths.p50) / \(.diagnostics.depths.p90) | \([.diagnostics.retryableBins[] | "\(.retryable):\(.cells)"] | join(" ")) |"' \
+                fuzz-report.json >> "$GITHUB_STEP_SUMMARY"
+              rm fuzz-report.json
+            fi
             if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
               echo "round ${round}: shrinking the fuzz violation (seed ${seed}, campaign ${campaign}) did not finish"
               exit 1
