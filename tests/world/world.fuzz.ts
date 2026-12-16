@@ -59,7 +59,6 @@ import {
   pathOf,
   rng,
   shrinkViolation,
-  tableOf,
   type WalkEntry,
 } from "./world.harness.ts";
 import { initialHistory, type WorldHistoryFailure } from "./world.history.ts";
@@ -919,7 +918,7 @@ function main(argv: readonly string[]): void {
   console.log(
     `\nshrunk violation ${result.draws.length} -> ${shrunk.length} draws, ` +
       `reproduced through runDraws at step ${replayed.firstFailureAt}\n` +
-      `${formatRun(replayed)}\n\nDRAWS: ${JSON.stringify(shrunk)}\n\nTABLE:\n${tableOf(shrunk)}`,
+      `${formatRun(replayed)}\n\nDRAWS: ${JSON.stringify(shrunk)}`,
   );
   process.exitCode = 1;
 }

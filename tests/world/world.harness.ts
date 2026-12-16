@@ -292,13 +292,3 @@ export function shrinkViolation(
     draws,
   );
 }
-
-/** Shrunk trace as a paste-ready `[pick, a, b, c]` table for `world.fuzz.trace.ts`. */
-export function tableOf(draws: readonly Draw[]): string {
-  const cells = draws.map((d) => `[${d.pick}, ${d.a}, ${d.b}, ${d.c}]`);
-  const lines: string[] = [];
-  for (let i = 0; i < cells.length; i += 4) {
-    lines.push(`  ${cells.slice(i, i + 4).join(", ")},`);
-  }
-  return lines.join("\n");
-}

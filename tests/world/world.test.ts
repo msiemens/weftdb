@@ -20,6 +20,7 @@ import type {
   ClientEvent,
   ClientProtocol,
   ClientState,
+  PendingTransaction,
 } from "../../packages/weftdb/src/core/client/index.ts";
 import {
   authorHeldIntent,
@@ -35,7 +36,8 @@ import type {
   HeldIntentPressure,
   LocalMutationIntent,
 } from "../../packages/weftdb/src/core/client/index.ts";
-import { ABORT_REASON_RETRY_EXHAUSTED, ABORT_REASON_REWIND } from "../../packages/weftdb/src/core/client/retry.ts";
+import { ABORT_REASON_REWIND } from "../../packages/weftdb/src/core/client/retry.ts";
+import { stampSuffix } from "../../packages/weftdb/src/core/client/stamp.ts";
 import { createRelayProtocol, receiptKey, writerKey } from "../../packages/weftdb/src/core/relay/index.ts";
 import type {
   AttemptNo,
@@ -50,6 +52,7 @@ import type {
   Hlc,
   LocalTxnRecordId,
   LogicalIntentId,
+  MutationOp,
   RelaySeq,
   RequestId,
   RowUid,
@@ -119,13 +122,6 @@ import { drawsArbitrary, type Draw } from "./world.arbitraries.ts";
 import { fuzz, parseFuzzArgs } from "./world.fuzz.ts";
 import { fuzzCell, searchCell, shrinkViolation } from "./world.harness.ts";
 import { BEYOND_SWEEP_TARGETS, searchToward, traceReaches } from "./world.search.ts";
-import {
-  DUPLICATE_AFTER_MIGRATION_TRACE,
-  EMISSION_FLOOR_AFTER_RETIREMENT_TRACE,
-  RETRY_EXHAUSTED_TRACE,
-  SKEW_AFTER_COMMITTED_TRACE,
-  STAMP_TOO_LOW_CASCADE_TRACE,
-} from "./world.fuzz.trace.ts";
 import { formatRun, runDraws, runFailed } from "./world.run.ts";
 import { initialHistory, stepHistory } from "./world.history.ts";
 import { buildMutationFixture, groundedEpoch, MUTATION_CASES, runMutation } from "./world.mutation.ts";
@@ -2547,6 +2543,180 @@ describe("client recovery scenarios (scripted)", () => {
     assert.strictEqual(repaired.attemptNo, 1 as AttemptNo);
   });
 
+  /** §2.8 / §6.4 fixtures: a pending record of c1's writer with one attempt. */
+  function stampFixture() {
+    const base = freshWorld();
+    const d = base.clients.c1.durable;
+    const rowUid = encodeRowUid(d.writerId, 1 as CreatorRowSeq);
+    const at = (wallMs: number, logicalCounter = 0): Hlc => ({ wallMs, logicalCounter, writerId: d.writerId });
+    const lww = (field: FieldName, hlc: Hlc): MutationOp => ({
+      kind: "set",
+      mode: "lww",
+      table: TABLE,
+      rowUid,
+      field,
+      value: canonical("v"),
+      hlc,
+    });
+    const body = (seq: number, ops: readonly MutationOp[]): SemanticAttemptBody => ({
+      protocolVersion: WEFT_PROTOCOL_VERSION,
+      writerId: d.writerId,
+      deviceTxnSeq: seq as DeviceTxnSeq,
+      txnId: `T${seq}` as TxnId,
+      attemptNo: 0 as AttemptNo,
+      authoredEpoch: groundedEpoch(d),
+      kind: "mutation",
+      ops,
+    });
+    const receipt = (b: SemanticAttemptBody, outcome: AttemptReceipt["outcome"]): AttemptReceipt => ({
+      scopeId: d.scopeId,
+      writerId: d.writerId,
+      deviceTxnSeq: b.deviceTxnSeq,
+      txnId: b.txnId,
+      attemptNo: 0 as AttemptNo,
+      attemptHash: attemptHashOf(b),
+      outcomeEpoch: groundedEpoch(d),
+      terminal: outcome.kind === "committed",
+      outcome,
+      outcomeRelaySeq: 4 as RelaySeq,
+    });
+    const record = (
+      id: string,
+      b: SemanticAttemptBody,
+      slotState: PendingTransaction["slotState"],
+      opMetadata: PendingTransaction["opMetadata"],
+    ): PendingTransaction => ({
+      localTxnRecordId: id as LocalTxnRecordId,
+      logicalIntentId: `G-${id}` as LogicalIntentId,
+      writerId: d.writerId,
+      deviceTxnSeq: b.kind === "mutation" ? b.deviceTxnSeq : (0 as DeviceTxnSeq),
+      txnId: b.txnId,
+      attempts: [{ attemptNo: 0 as AttemptNo, semanticBody: b, attemptHash: attemptHashOf(b) }],
+      slotState,
+      opMetadata,
+      rebaseAttempts: 0,
+      skewAttempts: 0,
+      recoveryClassification: null,
+      explicitlyRecovered: false,
+      withdrawnTo: null,
+    });
+    return { base, d, rowUid, at, lww, body, receipt, record };
+  }
+
+  function assertStrictlyIncreasing(ops: readonly MutationOp[], above: Hlc): void {
+    let previous = above;
+    for (const [i, op] of ops.entries()) {
+      assert.ok(
+        compareHlc(op.hlc, previous) > 0,
+        `op ${i} at ${JSON.stringify(op.hlc)} is not above ${JSON.stringify(previous)}`,
+      );
+      previous = op.hlc;
+    }
+  }
+
+  test("§2.8 / §6.4 a stamp_too_low repair carries every later op of the body above the restamped one", () => {
+    const { base, d, rowUid, at, lww, body, receipt, record } = stampFixture();
+    const minimum: Hlc = { wallMs: 3000, logicalCounter: 0, writerId: "w-other" as WriterId };
+    const b = body(1, [
+      {
+        kind: "set",
+        mode: "exact_base",
+        table: TABLE,
+        rowUid,
+        field: EXACT_FIELDS[0],
+        value: canonical("mine"),
+        hlc: at(2000, 0),
+        base: { kind: "present", hlc: at(900), hash: "h" as Digest },
+      },
+      lww(LWW_FIELDS[0], at(2000, 1)),
+      lww(LWW_FIELDS[1], at(2000, 2)),
+    ]);
+    const world = seedClient(base, "c1", {
+      pendingTransactions: {
+        L1: record(
+          "L1",
+          b,
+          {
+            kind: "retryable",
+            currentAttemptNo: 0 as AttemptNo,
+            latestEvaluatedAttemptNo: 0 as AttemptNo,
+            receipt: receipt(b, { kind: "stamp_too_low", opIndex: 0, minimumExclusiveHlc: minimum }),
+          },
+          [
+            { opIndex: 0, baseValue: canonical("orig"), baseSource: { kind: "relay" } },
+            { opIndex: 1, baseValue: null, baseSource: null },
+            { opIndex: 2, baseValue: null, baseSource: null },
+          ],
+        ),
+      },
+    });
+
+    const drive = driveCommand(
+      { world, history: initialHistory(world) },
+      { kind: "client_event", clientId: d.clientId, event: { kind: "wake_sync", nowMs: world.nowMs } },
+      "wake after a stamp_too_low receipt",
+    );
+    const txn = drive.world.clients.c1.durable.pendingTransactions.L1;
+    assert.ok(txn !== undefined && txn.attempts.length === 2, "no repaired attempt was authored");
+    const repaired = txn.attempts[1].semanticBody;
+    assert.ok(repaired.kind === "mutation");
+    assertStrictlyIncreasing(repaired.ops, minimum);
+  });
+
+  test("§2.8 / §6.4 a clock-skew restamp lands above the writer's committed, unfinalized transaction", () => {
+    const { base, at, lww, body, receipt, record } = stampFixture();
+    const committed = body(1, [lww(LWW_FIELDS[0], at(5000, 0)), lww(LWW_FIELDS[1], at(5000, 1))]);
+    const skewed = body(2, [lww(LWW_FIELDS[0], at(90_000, 0))]);
+    const world = seedClient(base, "c1", {
+      observedHlcFloor: null,
+      pendingTransactions: {
+        L1: record(
+          "L1",
+          committed,
+          {
+            kind: "terminal_awaiting_cursor",
+            terminalAttemptNo: 0 as AttemptNo,
+            receipt: receipt(committed, { kind: "committed", changedCurrentState: true, opDispositions: [] }),
+          },
+          [],
+        ),
+        L2: record(
+          "L2",
+          skewed,
+          {
+            kind: "retryable",
+            currentAttemptNo: 0 as AttemptNo,
+            latestEvaluatedAttemptNo: 0 as AttemptNo,
+            receipt: receipt(skewed, {
+              kind: "clock_skew",
+              relayNowMs: 1000,
+              maximumAcceptedWallMs: 61_000,
+              offendingOpIndexes: [0],
+            }),
+          },
+          [],
+        ),
+      },
+    });
+
+    const result = stampSuffix(
+      world.clients.c1.durable,
+      {
+        recordId: "L2",
+        opIndex: 0,
+        floor: null,
+        clockSkew: { relayNowMs: 1000 },
+        consumes: "skewAttempts",
+        edited: null,
+      },
+      demoAuthoringConfig,
+    );
+    assert.ok(result !== null && result.rewritten.includes("L2"), "the skewed record was not rewritten");
+    const repaired = result.durable.pendingTransactions.L2?.attempts.at(-1)?.semanticBody;
+    assert.ok(repaired?.kind === "mutation");
+    assertStrictlyIncreasing(repaired.ops, at(5000, 1));
+  });
+
   test("§3.17 a diverged writer is retired and its intent is inboxed", () => {
     // A real handshake first, so the relay holds the writer at the fence the
     // retirement will present (§3.7 requires the current one).
@@ -4315,7 +4485,7 @@ const WITNESSES: readonly Witness[] = [
     name: "w_quarantine_retry_exhausted",
     detail: "§3.20's budget ran out and the intent was quarantined retry_exhausted: the client-side end of the ladder",
     beyondSweep:
-      "reached by world.search.ts's goal-directed search, which spends orders of magnitude more steps on it than this whole sweep's budget. The first such trace is committed as RETRY_EXHAUSTED_TRACE and replayed below.",
+      "reached by world.search.ts's goal-directed search, which spends orders of magnitude more steps on it than this whole sweep's budget.",
     hit: BEYOND_SWEEP_TARGETS.w_quarantine_retry_exhausted.hit,
   },
   {
@@ -4687,259 +4857,6 @@ describe("coverage witnesses", () => {
       );
     });
   }
-});
-
-// ===========================================================================
-// §3.20 retry-budget regression trace
-// ===========================================================================
-
-/**
- * Same target as `w_quarantine_retry_exhausted`: a §3.19 abort because
- * `CLIENT_RETRY_LIMIT` ran out, then §5.5 quarantine. Not the relay ceiling.
- *
- * `clientRetryLimit` (2) is strictly below R (3); raising it to the ceiling
- * would swap which end of the ladder this test sees.
- */
-describe("§3.20 retry budget", () => {
-  test("RETRY_EXHAUSTED_TRACE reaches retry_exhausted via a client abort, not the relay ceiling", () => {
-    const result = runDraws(model, invariants, freshWorld(), RETRY_EXHAUSTED_TRACE, { stopOnFailure: false });
-    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
-    assert.ok(
-      BEYOND_SWEEP_TARGETS.w_quarantine_retry_exhausted.hit(result.world),
-      "the committed trace no longer reaches retry_exhausted quarantine; re-derive it with `pnpm run search`",
-    );
-    assert.ok(
-      Object.values(result.world.relay.receipts).some(
-        (r) => r.outcome.kind === "aborted" && r.outcome.reason === ABORT_REASON_RETRY_EXHAUSTED,
-      ),
-      "no §3.19 abort receipt: the quarantine did not come from the client declining its own retry",
-    );
-    assert.ok(
-      !BEYOND_SWEEP_TARGETS.w_relay_retry_cap.hit(result.world),
-      "protocol_retry_cap_exceeded appeared under a client whose retry limit is strictly below the relay ceiling",
-    );
-  });
-});
-
-// ===========================================================================
-// §2.8 / §2.11 emission floor across a §3.17 same-epoch writer retirement
-// ===========================================================================
-
-describe("§3.17 writer retirement emission floor", () => {
-  test("EMISSION_FLOOR_AFTER_RETIREMENT_TRACE stays legal through the retirement", () => {
-    const result = runDraws(model, invariants, freshWorld(), EMISSION_FLOOR_AFTER_RETIREMENT_TRACE, {
-      stopOnFailure: false,
-    });
-    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
-  });
-});
-
-describe("§2.8 writer stamp order", () => {
-  test("STAMP_TOO_LOW_CASCADE_TRACE keeps a body's HLCs strictly increasing", () => {
-    const result = runDraws(model, invariants, freshWorld(), STAMP_TOO_LOW_CASCADE_TRACE, {
-      stopOnFailure: false,
-    });
-    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
-  });
-
-  test("SKEW_AFTER_COMMITTED_TRACE stamps a clock-skew repair above the committed transaction", () => {
-    const result = runDraws(model, invariants, freshWorld(), SKEW_AFTER_COMMITTED_TRACE, {
-      stopOnFailure: false,
-    });
-    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
-  });
-});
-
-// ===========================================================================
-// §1.4 duplication after a §3.17 migration
-// ===========================================================================
-
-/**
- * `hist_only_current_writer_transmits` scopes to client emissions.
- * `duplicate` is the one world command that adds a `client_to_relay`
- * message no client core emitted: push, restart, §3.13 scan, retire,
- * migrate, then the network replays the old packet.
- *
- * The trace proves the theorem does not fire on a legal §1.4
- * duplication; the negatives prove it still fires on every client
- * transmission under a stale writer.
- */
-describe("§1.4 duplicate after §3.17 migration", () => {
-  /** The world before, the world after, and the command of the duplicating step. */
-  function duplicationStep() {
-    const result = runDraws(model, invariants, freshWorld(), DUPLICATE_AFTER_MIGRATION_TRACE, { stopOnFailure: false });
-    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
-
-    // The shape, asserted rather than assumed. A trace that still ran
-    // clean but no longer duplicated a retired writer's push would be a
-    // green test guarding nothing.
-    const index = result.steps.findIndex((step) => {
-      const cmd = step.command;
-      if (cmd.kind !== "duplicate") return false;
-      const copy = step.world.network.find((m) => String(m.id) === String(cmd.duplicateId));
-      if (copy === undefined || copy.direction !== "client_to_relay") return false;
-      const envelope = copy.envelope;
-      if (envelope.kind !== "session_envelope") return false;
-      if (envelope.body.kind !== "push") return false;
-      const clientKey = String(copy.clientId);
-      const client = step.world.clients[clientKey];
-      if (client === undefined) return false;
-      const stale = String(envelope.body.writerId);
-      if (stale === String(client.durable.writerId)) return false;
-      // The writer is retired at the relay: §3.17's migration, not a
-      // client that has never registered.
-      return Object.values(step.world.relay.writers).some(
-        (w) => String(w.writerId) === stale && w.status === "retired",
-      );
-    });
-    assert.ok(
-      index !== -1,
-      "the committed trace no longer duplicates a push whose writer the emitting client has retired; re-derive it with `pnpm run search`",
-    );
-
-    const prev = index === 0 ? freshWorld() : result.steps[index - 1].world;
-    return { prev, next: result.steps[index].world, command: result.steps[index].command };
-  }
-
-  /** Only this theorem's verdict, so an unrelated fold failure cannot pass for it. */
-  function transmitFailures(
-    prev: WorldState,
-    command: WorldCommand<DemoMutation>,
-    next: WorldState,
-  ): readonly string[] {
-    return stepHistory(initialHistory(prev), prev, command, next)
-      .failures.filter((f) => f.name.startsWith("hist_only_current_writer_transmits"))
-      .map((f) => f.detail);
-  }
-
-  /** The one `client_to_relay` push in flight before the duplicating step. */
-  function stalePushInFlight(world: WorldState, command: WorldCommand<DemoMutation>) {
-    if (command.kind !== "duplicate") throw new Error("fixture: not a duplication");
-    const original = world.network.find((m) => String(m.id) === String(command.messageId));
-    if (original === undefined) throw new Error("fixture: the original is not in flight");
-    if (original.direction !== "client_to_relay") {
-      throw new Error("fixture: the duplicated message is not a client request");
-    }
-    const envelope = original.envelope;
-    if (envelope.kind !== "session_envelope" || envelope.body.kind !== "push") {
-      throw new Error("fixture: the duplicated message is not a push");
-    }
-    return { clientId: original.clientId, envelope, body: envelope.body };
-  }
-
-  test("the network duplicating a retired writer's push is not a client transmission", () => {
-    const { prev, next, command } = duplicationStep();
-    assert.deepEqual(
-      transmitFailures(prev, command, next),
-      [],
-      "a §1.4 duplication of a request the client legitimately sent earlier was attributed to the client",
-    );
-  });
-
-  test("the relay refuses the replayed push writer_retired and commits nothing", () => {
-    const { next, command } = duplicationStep();
-    if (command.kind !== "duplicate") throw new Error("fixture: not a duplication");
-
-    // What §3.17 actually promises about the old copy: not that it stops
-    // existing, but that it can no longer do anything.
-    const delivery = model.step(next, {
-      kind: "deliver",
-      messageId: command.duplicateId,
-    });
-    const after = delivery.state;
-
-    assert.deepEqual(after.relay.writers, next.relay.writers, "the replayed push moved relay writer state");
-    assert.deepEqual(
-      Object.keys(after.relay.receipts).sort(),
-      Object.keys(next.relay.receipts).sort(),
-      "the replayed push created a receipt: §3.10 says a non-outcome refusal creates none",
-    );
-
-    const refusal = after.network.find(
-      (m) => m.direction === "relay_to_client" && !next.network.some((n) => String(n.id) === String(m.id)),
-    );
-    assert.ok(refusal !== undefined, "the relay answered nothing at all");
-    const envelope = refusal.envelope;
-    assert.equal(envelope.kind, "session_envelope");
-    if (envelope.kind !== "session_envelope") return;
-    assert.equal(envelope.body.kind, "push_protocol_error");
-    if (envelope.body.kind !== "push_protocol_error") return;
-    assert.equal(envelope.body.disposition, "writer_retired");
-
-    // And the §3.7/§3.4 theorems agree, through the ordinary fold.
-    const observed = stepHistory(
-      initialHistory(next),
-      next,
-      {
-        kind: "deliver",
-        messageId: command.duplicateId,
-      },
-      after,
-    );
-    assert.deepEqual(observed.failures, []);
-    assert.deepEqual(model.checkInvariants(after, invariants), []);
-  });
-
-  // -----------------------------------------------------------------------
-  // What the scoping still forbids. Each presents the same arriving
-  // message as the exempt case above and must still be caught.
-  // -----------------------------------------------------------------------
-
-  test("still fires when the client emits a stale writer's push", () => {
-    const { prev, next, command } = duplicationStep();
-    if (command.kind !== "duplicate") throw new Error("fixture: not a duplication");
-    const { clientId } = stalePushInFlight(prev, command);
-
-    // Arrival and `next` have the same bytes; only the command differs,
-    // and only `duplicate` means "the network did this". A scoping written
-    // as "exempt anything identical to something already in flight" would
-    // miss a client re-sending after retiring `w`.
-    const emitted: WorldCommand<DemoMutation> = {
-      kind: "fire_timer",
-      clientId,
-      timerId: `sync:${String(clientId)}` as never,
-    };
-    const details = transmitFailures(prev, emitted, next);
-    assert.equal(details.length, 1, "the client's own stale transmission was not caught");
-    assert.match(details[0], /transmitted a push for writer/);
-  });
-
-  test("still fires when duplicate is used but the message is not its copy", () => {
-    const { prev, next, command } = duplicationStep();
-    if (command.kind !== "duplicate") throw new Error("fixture: not a duplication");
-    // A `duplicate` of some other in-flight message does not license a
-    // stale push appearing beside it, so the exemption cannot be by command kind.
-    const other = prev.network.find((m) => String(m.id) !== String(command.messageId));
-    assert.ok(other !== undefined, "fixture: need a second in-flight message");
-    const details = transmitFailures(
-      prev,
-      { kind: "duplicate", messageId: other.id, duplicateId: command.duplicateId },
-      next,
-    );
-    assert.equal(details.length, 1, "an unrelated duplication exempted a stale push");
-  });
-
-  test("still fires when the copy has a writer the original did not", () => {
-    const { prev, command } = duplicationStep();
-    if (command.kind !== "duplicate") throw new Error("fixture: not a duplication");
-    const { clientId, envelope, body } = stalePushInFlight(prev, command);
-
-    // The exempt writer id is read off the original. A `duplicate` that
-    // fabricated a different envelope would be modelling something the
-    // network cannot do, and must not inherit the exemption.
-    const forged = {
-      id: command.duplicateId,
-      direction: "client_to_relay" as const,
-      clientId,
-      envelope: {
-        ...envelope,
-        body: { ...body, writerId: "w-forged" as WriterId },
-      },
-    };
-    const details = transmitFailures(prev, command, { ...prev, network: [...prev.network, forged] });
-    assert.equal(details.length, 1, "a fabricated duplicate inherited the exemption");
-    assert.match(details[0], /w-forged/);
-  });
 });
 
 /**

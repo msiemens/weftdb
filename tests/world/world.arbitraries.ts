@@ -58,9 +58,8 @@ import {
  * shrink each toward zero, and zero is a well-defined boring command in every
  * branch below.
  *
- * `d` and `e` are optional: `RETRY_EXHAUSTED_TRACE` builds `Draw`s by hand
- * from 4-tuples predating them. Reading either falls back to 0, the same
- * boring default every other field shrinks toward.
+ * `d` and `e` are optional; reading either falls back to 0, the same boring
+ * default every other field shrinks toward.
  */
 export interface Draw {
   readonly pick: number;
@@ -189,8 +188,8 @@ function batchOpsFrom(draw: Draw): readonly DemoOp[] {
  * through the `draw.b % 4 === 0` branch. `(draw.d ?? 0) % 5 === 3` diverts
  * about a fifth of local mutations to the wider `batch` grammar instead of
  * this single-op switch. The remainder is 3, not 0: `d` defaults to 0 for a
- * `Draw` built without it (`RETRY_EXHAUSTED_TRACE`'s hand-built 4-tuples), and
- * that default must fall through to this switch, not always divert.
+ * `Draw` built without it, and that default must fall through to this switch,
+ * not always divert.
  */
 function mutationFrom(draw: Draw): DemoMutation {
   if ((draw.d ?? 0) % 5 === 3) {

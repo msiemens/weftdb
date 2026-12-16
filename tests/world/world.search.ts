@@ -51,7 +51,6 @@ import {
   searchCell,
   shrinkBy,
   shrinkViolation,
-  tableOf,
   type WalkEntry,
 } from "./world.harness.ts";
 import { initialHistory, type WorldHistoryFailure } from "./world.history.ts";
@@ -586,7 +585,7 @@ function main(argv: readonly string[]): void {
   const shrunk = shrinkTrace(target, result.draws);
   console.log(
     `\nshrunk ${result.draws.length} -> ${shrunk.length} draws, replay verified\n` +
-      `SHRUNK: ${JSON.stringify(shrunk)}\n\nTABLE:\n${tableOf(shrunk)}`,
+      `SHRUNK: ${JSON.stringify(shrunk)}`,
   );
 }
 
