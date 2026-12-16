@@ -3191,7 +3191,7 @@ in causal order (§2.8) inside one local SQLite transaction.
 For every HLC-bearing op from the start position on:
 
 1. keep its HLC if it is strictly above both the floor and the previous op's HLC, and the repair is not clock skew; otherwise emit a corrected HLC strictly above both. Clock skew re-emits every op, because the stamps it repairs are the rejected provisional ones;
-2. update any later `base_source = PENDING(...)` exact-base references;
+2. update any later `base_source = PENDING(...)` exact-base references, and re-author a later exact-base `set` against an earlier `set` of the same field in the suffix whose HLC is now above that `set`'s base, so that `base_source` is again the newest local version of §2.13: `PENDING` naming that op, present at its HLC, with its value as the merge ancestor;
 3. rebuild the affected semantic attempt body;
 4. allocate a new `attempt_no` for every changed semantic attempt;
 5. compute and persist a new `attempt_hash`.

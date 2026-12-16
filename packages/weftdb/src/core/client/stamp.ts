@@ -4,9 +4,11 @@
 
 import { WEFT_PROTOCOL_VERSION, hlcEq, hlcLt, hlcMaxNullable } from "../protocol/index.ts";
 import type {
+  CanonicalBytes,
   DeviceTxnSeq,
   Epoch,
   Hlc,
+  LocalTxnRecordId,
   MutationOp,
   PendingValueSource,
   SemanticAttemptBody,
@@ -15,7 +17,15 @@ import type {
   AttemptNo,
 } from "../protocol/index.ts";
 
-import { bumpRevision, currentAttempt, headerFrom, nextAttemptForSlot, opMetaAt, withAttempt } from "./records.ts";
+import {
+  bumpRevision,
+  currentAttempt,
+  fieldKeyOf,
+  headerFrom,
+  nextAttemptForSlot,
+  opMetaAt,
+  withAttempt,
+} from "./records.ts";
 import type { ClientAuthoringConfig, ClientDurableState, LocalOpMetadata, PendingTransaction } from "./types.ts";
 
 declare const emitted: unique symbol;
@@ -196,7 +206,9 @@ const isOpen = (txn: PendingTransaction): boolean =>
  * unresolved suffix, keep an op's HLC when it is strictly above the floor and
  * the previous op's, and otherwise emit one above both. A clock-skew repair
  * re-emits every op. Later pending exact-base references follow the ops they
- * name, and every changed body becomes a new attempt.
+ * name, and every changed body becomes a new attempt. An exact-base `set` whose
+ * ancestor is older than an earlier `set` of the same field in the walk is
+ * re-authored against that `set` (§2.13).
  */
 export function stampSuffix(
   durable: ClientDurableState,
@@ -222,6 +234,10 @@ export function stampSuffix(
   const rewritten: string[] = [];
   let previous: Hlc | null = previousOpHlc(durable, start.writerId, start.deviceTxnSeq);
   let last: Hlc | null = null;
+  const newest = new Map<
+    string,
+    { readonly hlc: Hlc; readonly value: CanonicalBytes; readonly id: LocalTxnRecordId; readonly opIndex: number }
+  >();
 
   for (const [id, txn] of suffix) {
     const attempt = currentAttempt(txn);
@@ -240,6 +256,9 @@ export function stampSuffix(
     for (let i = 0; i < sourceOps.length; i += 1) {
       let op = sourceOps[i];
       if (i < firstIndex) {
+        if (op.kind === "set") {
+          newest.set(fieldKeyOf(op), { hlc: op.hlc, value: op.value, id: id as LocalTxnRecordId, opIndex: i });
+        }
         ops.push(op);
         previous = op.hlc;
         continue;
@@ -279,6 +298,26 @@ export function stampSuffix(
         }
       }
 
+      if (op.kind === "set" && op.mode === "exact_base") {
+        const newer = newest.get(fieldKeyOf(op));
+        if (newer !== undefined && (op.base.kind !== "present" || hlcLt(op.base.hlc, newer.hlc))) {
+          op = { ...op, base: { kind: "present", hlc: newer.hlc, hash: config.digest(newer.value) } };
+          opMetadata = opMetadata.map((m) =>
+            m.opIndex === i
+              ? {
+                  ...m,
+                  baseValue: newer.value,
+                  baseSource: { kind: "pending" as const, localTxnRecordId: newer.id, opIndex: newer.opIndex },
+                }
+              : m,
+          );
+          dirty = true;
+        }
+      }
+
+      if (op.kind === "set") {
+        newest.set(fieldKeyOf(op), { hlc: op.hlc, value: op.value, id: id as LocalTxnRecordId, opIndex: i });
+      }
       ops.push(op);
       previous = op.hlc;
     }
