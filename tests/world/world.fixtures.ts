@@ -312,13 +312,13 @@ export const demoAuthoringConfig: ClientAuthoringConfig = {
     if (current.kind === "absent") return local;
     return canonical(`${hex(current.record.value)}+${hex(local)}`);
   },
-  mintIds(durable, purpose) {
+  mintIds(durable, purpose, incarnation = "") {
     const rev = String(durable.revision);
     const cid = String(durable.clientId);
     return {
       localTxnRecordId: `ltr:${cid}:${purpose}:${rev}` as LocalTxnRecordId,
       logicalIntentId: `intent:${cid}:${purpose}:${rev}` as LogicalIntentId,
-      txnId: `txn:${String(durable.writerId)}:${String(durable.nextDeviceTxnSeq)}:${rev}` as TxnId,
+      txnId: `txn:${String(durable.writerId)}:${String(durable.nextDeviceTxnSeq)}:${rev}:${incarnation}` as TxnId,
     };
   },
 };

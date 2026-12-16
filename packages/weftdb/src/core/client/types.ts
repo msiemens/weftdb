@@ -882,5 +882,5 @@ export interface ClientAuthoringConfig {
    * against, so a replayed trace mints the same ids; `purpose` separates
    * concurrent authoring paths.
    */
-  mintIds(durable: ClientDurableState, purpose: string): AuthoredIdentity;
+  mintIds(durable: ClientDurableState, purpose: string, incarnation?: string): AuthoredIdentity;
 }

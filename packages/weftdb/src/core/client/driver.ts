@@ -195,6 +195,13 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
   const config: ClientSyncConfig = { ...DEFAULT_CLIENT_SYNC_CONFIG, ...options.sync };
   const authoring = options.authoring;
 
+  /** §2.4 / §5.1: ids minted by this incarnation never repeat one minted before a rollback. */
+  function mintingFor(state: ClientState): ClientAuthoringConfig | undefined {
+    if (authoring === undefined) return undefined;
+    const { incarnation } = state.ephemeral;
+    return { ...authoring, mintIds: (durable, purpose) => authoring.mintIds(durable, purpose, incarnation) };
+  }
+
   /** The wake's authoring work, then §5.6's next step. */
   function continueWith(before: ClientTransition, nowMs: number): ClientTransition {
     let state = before.state;
@@ -238,7 +245,7 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
         // the shadow-bounded sweeps above, this queue is the pause's accepted
         // work, and one-per-wake would make stamp order depend on wake timing.
         while (!authoringPaused(state)) {
-          const held = authorHeldIntent(state.durable, authoring, nowMs);
+          const held = authorHeldIntent(state.durable, mintingFor(state) ?? authoring, nowMs);
           if (held === null) break;
           state = { durable: held.durable, ephemeral: state.ephemeral };
           heldEmissions = [...heldEmissions, ...held.effects];
@@ -309,13 +316,13 @@ export function createClientProtocol(options: ClientProtocolOptions = {}): Clien
           // §7.13: domain change and protocol intent commit together, then
           // the ordinary loop runs so freshly authored intent, which is
           // transmittable, can go out on this wake.
-          return continueWith(applyLocalMutation(state, event.intent, authoring, event.nowMs), event.nowMs);
+          return continueWith(applyLocalMutation(state, event.intent, mintingFor(state), event.nowMs), event.nowMs);
 
         case "resolve_quarantined":
           // §3.16 applies the operator decision, then the ordinary loop runs
           // so a recovered record can be transmitted on this wake.
           return continueWith(
-            resolveQuarantined(state, event.quarantineId, event.decision, authoring, event.nowMs),
+            resolveQuarantined(state, event.quarantineId, event.decision, mintingFor(state), event.nowMs),
             event.nowMs,
           );
 
