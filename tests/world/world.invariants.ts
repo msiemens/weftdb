@@ -594,9 +594,8 @@ const inv_open_slot_binding = inv("inv_open_slot_binding [§3.8, §8.35]", (w, n
 // ===========================================================================
 
 /**
- * §8.9 second clause, §5.11, §5.12. Equal contradictory field or liveness
- * states are protocol errors. Arrival order cannot produce equal
- * contradictory versions.
+ * §8.9 second clause, §5.11, §5.12. No register is adjudicated between equal
+ * HLCs, so arrival order cannot produce equal contradictory versions.
  *
  * Across the relay and every client shadow in the relay's current epoch, two
  * records at the same address with the same HLC (or the same `relaySeq`)
@@ -1034,22 +1033,39 @@ const inv_pending_refs_consistent = inv("inv_pending_refs_consistent [§2.13, §
 });
 
 /**
- * §2.8 / §2.11. Within one attempt, an op's HLC is strictly greater than the
- * preceding op's in that same body. A repair that restamps one op must carry
- * every later op in the body forward with it, not just the ones that name it.
+ * §2.8 writer stamp order. One writer's HLC-bearing ops, taken in causal order
+ * (`device_txn_seq`, then op index), carry strictly increasing HLCs across
+ * every unfinalized local transaction that is pending or committed. Repairs
+ * (§4.7, §4.9, §6.2) may not break it, and a transaction the relay rejected
+ * never entered it.
  */
-const inv_pending_ops_hlc_increasing = inv("inv_pending_ops_hlc_increasing [§2.8, §2.11]", (w, name) => {
+const inv_writer_stamp_order = inv("inv_writer_stamp_order [§2.8, §6.4]", (w, name) => {
   for (const [clientKey, client] of entries(w.clients)) {
+    const byWriter = new Map<string, { seq: number; key: string; ops: readonly MutationOp[] }[]>();
     for (const [key, txn] of entries(client.durable.pendingTransactions)) {
       if (!isOpen(txn)) continue;
+      const slot = txn.slotState;
+      if (slot.kind === "terminal_awaiting_cursor" && slot.receipt.outcome.kind !== "committed") continue;
       const body = latestBody(txn);
       if (body === null || body.kind !== "mutation") continue;
-      for (let i = 1; i < body.ops.length; i += 1) {
-        if (compareHlc(body.ops[i].hlc, body.ops[i - 1].hlc) <= 0) {
-          return fail(
-            name,
-            `client ${clientKey} txn ${key}: op ${i} has HLC ${JSON.stringify(body.ops[i].hlc)}, not strictly above op ${i - 1}'s ${JSON.stringify(body.ops[i - 1].hlc)}`,
-          );
+      const list = byWriter.get(String(txn.writerId)) ?? [];
+      list.push({ seq: txn.deviceTxnSeq, key, ops: body.ops });
+      byWriter.set(String(txn.writerId), list);
+    }
+    for (const list of byWriter.values()) {
+      list.sort((a, b) => a.seq - b.seq);
+      let previous: { hlc: MutationOp["hlc"]; where: string } | null = null;
+      for (const txn of list) {
+        for (let i = 0; i < txn.ops.length; i += 1) {
+          const hlc = txn.ops[i].hlc;
+          const where = `txn ${txn.key} (seq ${txn.seq}) op ${i}`;
+          if (previous !== null && compareHlc(hlc, previous.hlc) <= 0) {
+            return fail(
+              name,
+              `client ${clientKey}: ${where} has HLC ${JSON.stringify(hlc)}, not strictly above ${previous.where} at ${JSON.stringify(previous.hlc)}`,
+            );
+          }
+          previous = { hlc, where };
         }
       }
     }
@@ -2036,7 +2052,7 @@ export function clientInvariants(config: WorldConfig): readonly WorldInvariant[]
     inv_slot_state_coherent,
     inv_no_writer_sequence_hole,
     inv_pending_refs_consistent,
-    inv_pending_ops_hlc_increasing,
+    inv_writer_stamp_order,
     inv_relay_base_is_newest,
     inv_no_split_transaction,
     inv_below_floor_needs_snapshot,
@@ -2084,7 +2100,7 @@ export function createWorldInvariants(config: WorldConfig): readonly WorldInvari
     inv_slot_state_coherent,
     inv_no_writer_sequence_hole,
     inv_pending_refs_consistent,
-    inv_pending_ops_hlc_increasing,
+    inv_writer_stamp_order,
     inv_relay_base_is_newest,
     inv_no_split_transaction,
     inv_below_floor_needs_snapshot,
@@ -2123,7 +2139,7 @@ export const INVARIANTS_FOR_TESTING = {
   inv_slot_state_coherent,
   inv_no_writer_sequence_hole,
   inv_pending_refs_consistent,
-  inv_pending_ops_hlc_increasing,
+  inv_writer_stamp_order,
   inv_relay_base_is_newest,
   inv_no_split_transaction,
   inv_below_floor_needs_snapshot,

@@ -27,6 +27,7 @@ import type {
   Epoch,
   FieldName,
   FieldRecord,
+  Hlc,
   InstallationId,
   LivenessRegister,
   RelaySeq,
@@ -151,6 +152,11 @@ function decodeOpenSlot(row: SqlRow): OpenSlotBinding | null {
   };
 }
 
+function decodeHighWater(row: SqlRow): Hlc | null {
+  const encoded = nullableString(column(row, "writer_hlc_high_water"));
+  return encoded === null ? null : decodeHlc(encoded);
+}
+
 function decodeWriter(row: SqlRow): WriterState {
   const status = requiredString(column(row, "status"));
   if (status !== "active" && status !== "retired") throw new Error(`invalid writer status: ${status}`);
@@ -162,6 +168,7 @@ function decodeWriter(row: SqlRow): WriterState {
     processedTxnSeq: requiredNumber(column(row, "processed_txn_seq")) as DeviceTxnSeq,
     acknowledgedReceiptSeq: requiredNumber(column(row, "acknowledged_receipt_seq")) as DeviceTxnSeq,
     maxCreatedRowSeq: requiredNumber(column(row, "max_created_row_seq")) as CreatorRowSeq,
+    writerHlcHighWater: decodeHighWater(row),
     fence: requiredNumber(column(row, "fence")) as WriterFence,
     status,
     lastSeenRelayMs: requiredNumber(column(row, "last_seen_relay_ms")),
@@ -226,7 +233,7 @@ export function loadRelayState(executor: SqlExecutor): RelayState {
   for (const row of executor.all({
     sql:
       "SELECT scope_id, writer_id, installation_id, epoch, processed_txn_seq, acknowledged_receipt_seq, " +
-      "max_created_row_seq, fence, status, last_seen_relay_ms, open_txn_id, open_attempt_no, open_attempt_hash, " +
+      "max_created_row_seq, writer_hlc_high_water, fence, status, last_seen_relay_ms, open_txn_id, open_attempt_no, open_attempt_hash, " +
       "open_retryable_count FROM writers",
     parameters: [],
     decode: decodeWriter,
@@ -320,12 +327,12 @@ function deleteRow(executor: SqlExecutor, row: RowRecord): void {
 
 function persistWriter(executor: SqlExecutor, writer: WriterState): void {
   executor.run({
-    sql: `INSERT INTO writers (scope_id, writer_id, installation_id, epoch, processed_txn_seq, acknowledged_receipt_seq, max_created_row_seq, fence, status, last_seen_relay_ms, open_txn_id, open_attempt_no, open_attempt_hash, open_retryable_count)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    sql: `INSERT INTO writers (scope_id, writer_id, installation_id, epoch, processed_txn_seq, acknowledged_receipt_seq, max_created_row_seq, writer_hlc_high_water, fence, status, last_seen_relay_ms, open_txn_id, open_attempt_no, open_attempt_hash, open_retryable_count)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (scope_id, writer_id) DO UPDATE SET
   installation_id = excluded.installation_id, epoch = excluded.epoch, processed_txn_seq = excluded.processed_txn_seq,
   acknowledged_receipt_seq = excluded.acknowledged_receipt_seq, max_created_row_seq = excluded.max_created_row_seq,
-  fence = excluded.fence, status = excluded.status, last_seen_relay_ms = excluded.last_seen_relay_ms,
+  writer_hlc_high_water = excluded.writer_hlc_high_water, fence = excluded.fence, status = excluded.status, last_seen_relay_ms = excluded.last_seen_relay_ms,
   open_txn_id = excluded.open_txn_id, open_attempt_no = excluded.open_attempt_no,
   open_attempt_hash = excluded.open_attempt_hash, open_retryable_count = excluded.open_retryable_count`,
     parameters: [
@@ -336,6 +343,7 @@ ON CONFLICT (scope_id, writer_id) DO UPDATE SET
       writer.processedTxnSeq,
       writer.acknowledgedReceiptSeq,
       writer.maxCreatedRowSeq,
+      writer.writerHlcHighWater === null ? null : encodeHlc(writer.writerHlcHighWater),
       writer.fence,
       writer.status,
       writer.lastSeenRelayMs,

@@ -313,7 +313,7 @@ function adversaryEnvelopeFrom(world: WorldState, clientId: ClientId, draw: Draw
       break;
     }
     case 1: {
-      // hlc_reuse: an LWW set naming an already-stored HLC with a different value.
+      // §2.8: an LWW set naming an already-stored HLC with a different value.
       if (existingField === null) return null;
       ops = [
         {

@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS writers (
   processed_txn_seq INTEGER NOT NULL DEFAULT 0,
   acknowledged_receipt_seq INTEGER NOT NULL DEFAULT 0,
   max_created_row_seq INTEGER NOT NULL DEFAULT 0,
+  writer_hlc_high_water TEXT,
   fence INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
   last_seen_relay_ms INTEGER NOT NULL,

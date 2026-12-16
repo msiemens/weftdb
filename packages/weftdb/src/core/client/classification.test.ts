@@ -14,7 +14,8 @@ import type {
   WriterId,
 } from "../protocol/index.ts";
 import { applyClassification, reclassifyForEpoch } from "./classification.ts";
-import { freshAttempts, freshMutationBody } from "./records.ts";
+import { freshAttempts } from "./records.ts";
+import { freshMutationBody } from "./stamp.ts";
 import type { ClientDurableState, PendingTransaction, SlotState } from "./types.ts";
 
 const WRITER = "w1" as WriterId;
@@ -44,6 +45,7 @@ function txnAt(authoredEpoch: Epoch, slotState: SlotState): PendingTransaction {
     txnId: TXN,
     authoredEpoch,
     ops: [],
+    preceding: null,
   });
   return {
     localTxnRecordId: "t1" as PendingTransaction["localTxnRecordId"],

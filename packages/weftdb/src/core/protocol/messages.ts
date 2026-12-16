@@ -187,7 +187,6 @@ type TerminalRejectCode =
   | "missing_row"
   | "row_uid_collision"
   | "malformed_op"
-  | "hlc_reuse"
   /**
    * SPEC §3.11. Relay structural ceiling. Once a slot holds
    * `MAX_RETRYABLE_RECEIPTS_PER_SLOT` retryable receipts, the next correctly
@@ -276,9 +275,7 @@ export interface AttemptReceipt {
 }
 
 export type OpDisposition =
-  | { readonly kind: "applied"; readonly opIndex: number }
-  | { readonly kind: "lww_lost"; readonly opIndex: number }
-  | { readonly kind: "duplicate"; readonly opIndex: number };
+  { readonly kind: "applied"; readonly opIndex: number } | { readonly kind: "lww_lost"; readonly opIndex: number };
 
 export type PushResponse =
   | {

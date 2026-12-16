@@ -10,8 +10,10 @@ import type {
   AttemptReceipt,
   DeviceTxnSeq,
   FieldRecord,
+  Hlc,
   PullResponse,
   RowRecord,
+  SemanticAttemptBody,
   SnapshotResponse,
   StringKeyed,
   WriterId,
@@ -209,6 +211,28 @@ export function applyPullShadow(durable: ClientDurableState, response: PullRespo
     tombstoneFloorSeq: response.tombstoneFloorSeq,
     observedHlcFloor: floorHlc,
   };
+}
+
+/**
+ * §2.11. The HLCs of a transaction whose committed receipt the device stores,
+ * and the minimum a `stamp_too_low` receipt carries, enter
+ * `observed_hlc_floor`. A receipt from another epoch contributes nothing.
+ */
+export function observeReceiptHlcs(
+  durable: ClientDurableState,
+  receipt: AttemptReceipt,
+  body: SemanticAttemptBody,
+): ClientDurableState {
+  if (receipt.outcomeEpoch !== durable.shadowEpoch) return durable;
+  const outcome = receipt.outcome;
+  let accepted: Hlc | null = null;
+  if (outcome.kind === "stamp_too_low") {
+    accepted = outcome.minimumExclusiveHlc;
+  } else if (outcome.kind === "committed" && body.kind === "mutation") {
+    for (const op of body.ops) accepted = hlcMaxNullable(accepted, op.hlc);
+  }
+  const floor = hlcMaxNullable(durable.observedHlcFloor, accepted);
+  return floor === durable.observedHlcFloor ? durable : { ...durable, observedHlcFloor: floor };
 }
 
 // =====================================================================

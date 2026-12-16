@@ -13,6 +13,7 @@ import type {
   Digest,
   Epoch,
   FieldRecord,
+  Hlc,
   InstallationId,
   RelayEnvelope,
   RelaySeq,
@@ -65,6 +66,8 @@ export interface WriterState {
   readonly processedTxnSeq: DeviceTxnSeq;
   readonly acknowledgedReceiptSeq: DeviceTxnSeq;
   readonly maxCreatedRowSeq: CreatorRowSeq;
+  /** §2.8. Null until the writer's first commit in this epoch. */
+  readonly writerHlcHighWater: Hlc | null;
   readonly fence: WriterFence;
   readonly status: "active" | "retired";
   readonly lastSeenRelayMs: number;

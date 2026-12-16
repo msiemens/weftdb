@@ -187,7 +187,7 @@ function outcomeOf(rng: () => number, writerId: WriterId, scopeId: ScopeId): Att
       opDispositions: [
         { kind: "applied", opIndex: 0 },
         { kind: "lww_lost", opIndex: 1 },
-        { kind: "duplicate", opIndex: 2 },
+        { kind: "applied", opIndex: 2 },
       ],
     };
   }
@@ -603,6 +603,7 @@ function operationFor(rng: () => number, counters: Counters): Operation {
           processedTxnSeq: 0 as DeviceTxnSeq,
           acknowledgedReceiptSeq: 0 as DeviceTxnSeq,
           maxCreatedRowSeq: 0 as CreatorRowSeq,
+          writerHlcHighWater: null,
           fence: 1 as WriterFence,
           status: "active",
           lastSeenRelayMs: 1_700_000_000_000 + serial,
@@ -673,6 +674,11 @@ function operationFor(rng: () => number, counters: Counters): Operation {
               installationId: `gen-install-${serial}` as InstallationId,
               lastSeenRelayMs: writer.lastSeenRelayMs + 1 + Math.floor(second * 10_000),
               maxCreatedRowSeq: (writer.maxCreatedRowSeq + 1 + Math.floor(second * 5)) as CreatorRowSeq,
+              writerHlcHighWater: {
+                wallMs: 1_700_000_000_000 + serial,
+                logicalCounter: Math.floor(second * 5),
+                writerId: writer.writerId,
+              },
             },
           },
         };
@@ -1091,6 +1097,8 @@ function crowdedState(counter: number): RelayState {
     processedTxnSeq: counter as DeviceTxnSeq,
     acknowledgedReceiptSeq: 0 as DeviceTxnSeq,
     maxCreatedRowSeq: 2 as CreatorRowSeq,
+    writerHlcHighWater:
+      counter % 2 === 0 ? null : { wallMs: 1_700_000_000_000 + counter, logicalCounter: 0, writerId: RACE_WRITER },
     fence: 1 as WriterFence,
     status: "active",
     lastSeenRelayMs: 1_700_000_000_000 + counter,

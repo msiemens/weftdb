@@ -18,6 +18,7 @@ import {
   freshSlotState,
   migrationWarranted,
   type ClientDurableState,
+  type EmittedHlc,
   type LocalMutationIntent,
   type PendingTransaction,
 } from "../packages/weftdb/src/core/client/index.ts";
@@ -60,6 +61,7 @@ function withDivergedWriter(durable: ClientDurableState): ClientDurableState {
     txnId: "txn:old:1" as TxnId,
     authoredEpoch: durable.writerEpoch!,
     ops: [],
+    preceding: null,
   });
   const diverged: PendingTransaction = {
     localTxnRecordId: "ltr:old:1" as LocalTxnRecordId,
@@ -148,9 +150,10 @@ describe("§2.12/§3.17/§6.3 a held create outlives its migration under a secon
           rowUid: `${REPLACEMENT}#1` as RowUid,
           field: LWW_FIELDS[0],
           value: canonical("z"),
-          hlc: { wallMs: 40, logicalCounter: 0, writerId: REPLACEMENT },
+          hlc: { wallMs: 40, logicalCounter: 0, writerId: REPLACEMENT } as EmittedHlc,
         },
       ],
+      preceding: null,
     });
     const skewed: PendingTransaction = {
       localTxnRecordId: "ltr:skewed:1" as LocalTxnRecordId,

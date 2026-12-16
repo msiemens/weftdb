@@ -487,20 +487,25 @@ database rollback (§1.4)
 
 ```
 
-The actual protocol defence against a reused pair is therefore the relay's `hlc_reuse` rejection below, not the emitter. The universally true clock property is §2.11's: a client's `observed_hlc_floor` never exceeds the greatest HLC that was ever authoritative on the relay in that epoch, so queued or rejected provisional stamps never enter it.
+The actual protocol defence against a reused pair is therefore the relay's writer stamp order check below, not the emitter. A reused pair is at or below the writer's high water, so it is refused as retryable `stamp_too_low` and re-stamped; it never reaches a register. The universally true clock property is §2.11's: a client's `observed_hlc_floor` never exceeds the greatest HLC that was ever authoritative on the relay in that epoch, so queued or rejected provisional stamps never enter it.
 
-For any field or liveness register:
+Because `writer_id` ends the tuple, two ops from different writers never carry equal HLCs, and because a writer belongs to one epoch (§2.1), the check below refuses every op of a writer that equals one of its committed versions. A field or liveness register therefore never compares an incoming op against an equal HLC.
 
-```text
-equal HLC + identical value/state
-    → duplicate no-op
+#### Writer stamp order
 
-equal HLC + contradictory value/state
-    → hlc_reuse
+A writer's HLC-bearing ops carry strictly increasing HLCs in causal order: by `device_txn_seq`, then by op index within a body. This holds across transactions and across every repair (§4.7, §4.9, §6.2): a later op is never stamped at or below an earlier op of the same writer that can still take effect.
 
-```
+The client maintains it in one place, the suffix re-stamp of §6.4. No repair assigns an HLC by other means.
 
-Arrival order never resolves equal-HLC contradictory operations.
+The relay enforces it. Evaluating a push, before any op is simulated:
+
+1. an op whose HLC names a `writer_id` other than the pushing writer's is rejected as `malformed_op` (§3.21);
+2. a body whose HLCs do not strictly increase is rejected as `malformed_op` at the first op not above its predecessor;
+3. a body whose first op is not strictly above `writer_hlc_high_water` fails with the retryable outcome `stamp_too_low` (§4.7), naming op 0 and carrying the high water as the minimum.
+
+`writer_hlc_high_water` is kept per writer and epoch: the greatest HLC of any op in a transaction the relay committed for that writer, whatever the op's own disposition. The first two checks are terminal because a conforming client never sends either body; the third is what a conforming client meets after a rollback, a clone, or a repair that started below its own committed stamps. Because the checks precede op simulation, a writer's op never loses LWW to a version that writer committed earlier, and never meets a register at an equal HLC.
+
+Committing a transaction raises `writer_hlc_high_water` to its last op's HLC. Epoch replacement starts the new epoch's high water at absent (§2.11).
 
 ### 2.9 Epoch-scoped authority versions
 
@@ -568,6 +573,11 @@ last_emitted_hlc
 `observed_hlc_floor` contains only current-epoch HLCs that the device knows were authoritative or accepted.
 
 Queued or rejected provisional HLCs do not enter it merely because the process restarts.
+
+Accepted HLCs do enter it, when the device learns of them:
+
+- the HLCs of a transaction whose committed receipt the device stores;
+- the minimum carried by a `stamp_too_low` receipt, which is a version the relay holds as authoritative or the writer's committed high water (§2.8).
 
 `last_emitted_hlc` may contain provisional local emissions.
 
@@ -1105,6 +1115,7 @@ check slot logical identity
 check attempt progression
 check relay retryable-receipt ceiling
 
+check writer stamp order (§2.8)
 validate universal protocol rules
 
 simulate every op transaction-locally
@@ -1449,15 +1460,15 @@ merge_required   → rebase onto the current exact
 clock_skew       → repair the clock and
                    re-stamp                (§6.1–§6.5)
 
-stamp_too_low    → re-emit above the current
-                   version                       (§4.7)
+stamp_too_low    → re-stamp the suffix above the
+                   current version or the writer's
+                   high water            (§2.8, §4.7, §6.4)
 
 ```
 
 Every other stored attempt outcome is terminal. The permanent rejections are therefore exhaustively:
 
 ```text
-hlc_reuse                    (§2.8, §4.6, §4.11)
 protocol_retry_cap_exceeded  (§3.11)
 malformed_op                 (§3.21)
 protocol_version_mismatch    (§3.22)
@@ -1874,7 +1885,9 @@ This is not an outcome, for the same reason the non-outcome errors of §3.10 are
 
 **A recognized push whose operation content is malformed.** Once the envelope decodes into a `push` naming a real `(writer_id, device_txn_seq, txn_id, attempt_no, attempt_hash)`, it is a genuine attempt at that slot even if an entry of `ops` is not a well-formed `create`, `set`, `delete`, or `restore` — an unrecognized op kind, a required field of the wrong shape (a `table` that is not a string, an `hlc` that is not a valid clock triple, and so on), or a `set` whose value is zero bytes. The last of these is the same kind of shape fault as the others; a conformant client never sends one. The relay checks every op's shape before reading any op's content, in array order. The first structurally invalid op ends evaluation exactly as the first semantically rejected op would (§4.16): no later op is read, and no domain field or row register changes.
 
-The rejection this produces is evaluated at the same point in processing as `hlc_reuse` and the creator-UID rejections — under the writer's already-checked fence, epoch, and slot progression (§3.2–§3.8) — and it is the same kind of thing they are: a genuine terminal receipt.
+The rejection this produces is evaluated at the same point in processing as the creator-UID rejections — under the writer's already-checked fence, epoch, and slot progression (§3.2–§3.8) — and it is the same kind of thing they are: a genuine terminal receipt.
+
+Two faults of §2.8's writer stamp order are rejected the same way, after the shape check: an op whose `hlc` names another writer (detail `hlc_writer_mismatch`), and a body whose HLCs do not strictly increase (detail `hlc_not_increasing`).
 
 ```text
 outcome.disposition     = malformed_op
@@ -2026,15 +2039,11 @@ incoming HLC > current HLC
 incoming HLC < current HLC
     → current wins
 
-equal HLC + identical canonical value
-    → duplicate
-
-equal HLC + different canonical value
-    → hlc_reuse
-
 ```
 
 A lower-HLC candidate may still belong to an otherwise valid terminally committed transaction even though it does not replace the current register. The field write does not change liveness state.
+
+The writer stamp order check (§2.8) runs before this table, so the current version a candidate loses to was always written by another writer, and the two HLCs are never equal.
 
 ### 4.7 Exact-base set
 
@@ -2088,7 +2097,7 @@ stamp_too_low
 
 ```
 
-which the client repairs by re-emitting above the current version (§3.10).
+which the client repairs by the suffix re-stamp of §6.4 from that op, with the current version as the floor (§3.10). §2.8's writer stamp order check produces the same outcome, with the writer's high water as the floor.
 
 An accepted exact-base successor can never move a field version backward.
 
@@ -2155,7 +2164,7 @@ It performs an absence-aware three-way merge rather than treating absent as null
 After merge it:
 
 1. records the current exact relay version as the new ancestor;
-2. emits a new HLC above that current version;
+2. re-stamps from the merged op by the suffix re-stamp of §6.4, with that current version as the floor;
 3. increments durable retry state;
 4. creates another semantic attempt.
 
@@ -2201,13 +2210,7 @@ deleted
 
 ```
 
-Greater HLC wins.
-
-Equal HLC plus equal state is a duplicate.
-
-Equal HLC plus contradictory state is `hlc_reuse`.
-
-Arrival order never resolves contradictory equal versions.
+Greater HLC wins. The HLCs are never equal: §2.8's writer stamp order check runs first.
 
 ### 4.12 Live-to-deleted transition
 
@@ -3015,7 +3018,7 @@ T is PROVEN_UNPROCESSED
 
 ```
 
-The other situation must not be conflated with it. When the relay has already adjudicated the transaction — a terminal `hlc_reuse`, `protocol_retry_cap_exceeded`, or other protocol-rule rejection receipt (§3.10) — the slot is already closed and `processed_txn_seq` has already advanced. **No abort is sent.** The client only performs the reconciliation half: the complete logical transaction moves to transaction-level quarantine.
+The other situation must not be conflated with it. When the relay has already adjudicated the transaction — a terminal `protocol_retry_cap_exceeded`, or other protocol-rule rejection receipt (§3.10) — the slot is already closed and `processed_txn_seq` has already advanced. **No abort is sent.** The client only performs the reconciliation half: the complete logical transaction moves to transaction-level quarantine.
 
 The UI may later construct a new transaction containing only the subset the user chooses to reapply.
 
@@ -3156,22 +3159,40 @@ This can occur only through severe relay-clock regression or equivalent operatio
 
 ### 6.4 Atomic suffix repair
 
-The client rewrites unresolved transaction suffix:
+Every repair that changes an op's HLC uses this procedure: clock skew (§6.2), `stamp_too_low` (§4.7, §2.8) and `merge_required` (§4.9). It is the only way an authored op's HLC changes, and it is what keeps §2.8's writer stamp order.
+
+A repair names a start position, an op of a pending transaction, and a floor:
 
 ```text
-N .. last pending transaction
+clock_skew       the first HLC-bearing op of the earliest
+                 nonterminal slot N; observed_hlc_floor (§6.3)
+
+stamp_too_low    the op the receipt names; the larger of
+                 observed_hlc_floor and the receipt's minimum
+
+merge_required   the merged op; the larger of observed_hlc_floor
+                 and the current relay version
 
 ```
 
-in causal transaction order inside one local SQLite transaction.
+The client rewrites the unresolved transaction suffix from that position:
 
-For every HLC-bearing op in the suffix:
+```text
+start .. last op of the last pending transaction
 
-1. emit a corrected HLC in causal order;
+```
+
+in causal order (§2.8) inside one local SQLite transaction.
+
+For every HLC-bearing op from the start position on:
+
+1. keep its HLC if it is strictly above both the floor and the previous op's HLC, and the repair is not clock skew; otherwise emit a corrected HLC strictly above both. Clock skew re-emits every op, because the stamps it repairs are the rejected provisional ones;
 2. update any later `base_source = PENDING(...)` exact-base references;
 3. rebuild the affected semantic attempt body;
 4. allocate a new `attempt_no` for every changed semantic attempt;
 5. compute and persist a new `attempt_hash`.
+
+The previous op of the start position is the op before it in causal order, which may belong to an earlier transaction still pending or committed and not yet finalized.
 
 The client then stores:
 
@@ -3654,7 +3675,7 @@ A create authored under another writer necessarily receives a new UID (§2.7).
 
 Two distinct valid cross-writer HLC candidates have deterministic strict tuple order.
 
-Equal contradictory field or liveness states are protocol errors rather than arrival-order choices.
+No field or liveness register is ever adjudicated between equal HLCs: cross-writer candidates differ in `writer_id`, and §2.8's writer stamp order refuses a writer's op at or below its own committed high water before any register is read.
 
 ### 8.10 Outcome/state separation theorem
 
@@ -4166,10 +4187,10 @@ new optional diff3 field
 relay field is ABSENT
 → exact-base absent semantics work
 
-equal-HLC contradictory
-delete/restore
-→ hlc_reuse
-→ no arrival-order result
+delete/restore reusing the
+writer's committed HLC
+→ stamp_too_low (§2.8)
+→ re-stamped, no arrival-order result
 
 old tombstone
 younger tombstone

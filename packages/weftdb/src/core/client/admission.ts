@@ -31,6 +31,7 @@ import {
   applyPullShadow,
   applySnapshotShadow,
   finalizeTerminals,
+  observeReceiptHlcs,
   quarantineOf,
   settleRemovedIntent,
   slotStillOpen,
@@ -429,11 +430,17 @@ function admitPushResponse(
   // `outcomeRelaySeq`. A transaction whose candidates all lost allocated no
   // sequence, so its outcome sequence can be one the client already holds.
   // The ordinary sync loop resolves the rest on its next admitted pull.
-  const durable = finalizeTerminals({
-    ...state.durable,
-    revision: bumpRevision(state.durable.revision),
-    pendingTransactions,
-  });
+  const durable = finalizeTerminals(
+    observeReceiptHlcs(
+      {
+        ...state.durable,
+        revision: bumpRevision(state.durable.revision),
+        pendingTransactions,
+      },
+      receipt,
+      attempt.semanticBody,
+    ),
+  );
 
   return notifying({ durable, ephemeral: closed.ephemeral });
 }

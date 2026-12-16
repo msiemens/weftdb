@@ -250,3 +250,101 @@ const EMISSION_FLOOR_AFTER_RETIREMENT: readonly DrawTuple[] = [
 export const EMISSION_FLOOR_AFTER_RETIREMENT_TRACE: readonly Draw[] = EMISSION_FLOOR_AFTER_RETIREMENT.map(
   ([pick, a, b, c]) => ({ pick, a, b, c }),
 );
+
+/**
+ * §2.8 / §4.7. A three-op body whose second op takes `stamp_too_low`: the
+ * restamp must carry the third op, which names no predecessor, above it.
+ */
+const STAMP_TOO_LOW_CASCADE: readonly (readonly [number, number, number, number, number, number])[] = [
+  [999, 61, 57, 21, 40, 4],
+  [698, 7, 58, 14, 15, 34],
+  [175, 60, 53, 31, 51, 15],
+  [608, 13, 56, 63, 49, 46],
+  [61, 40, 58, 4, 29, 60],
+  [871, 17, 12, 6, 38, 35],
+  [13, 53, 27, 53, 49, 2],
+  [436, 1, 60, 63, 1, 21],
+  [486, 1, 16, 5, 54, 2],
+  [656, 1, 31, 20, 52, 0],
+  [1, 49, 34, 1, 14, 51],
+  [186, 23, 59, 56, 27, 36],
+  [1, 62, 11, 57, 40, 0],
+  [7, 19, 57, 1, 24, 5],
+  [626, 15, 60, 31, 50, 3],
+  [785, 50, 47, 13, 18, 4],
+  [955, 27, 52, 63, 27, 62],
+  [4, 0, 21, 45, 20, 33],
+  [78, 10, 58, 43, 3, 0],
+  [993, 57, 4, 35, 17, 37],
+  [565, 2, 21, 21, 50, 59],
+  [258, 62, 26, 57, 30, 45],
+  [697, 59, 1, 31, 18, 29],
+  [108, 3, 36, 42, 9, 44],
+  [673, 1, 48, 3, 39, 21],
+  [120, 43, 5, 43, 28, 2],
+  [596, 17, 27, 18, 3, 40],
+  [636, 23, 0, 12, 61, 4],
+  [481, 1, 53, 28, 3, 7],
+  [719, 49, 21, 26, 5, 34],
+  [749, 3, 46, 38, 28, 43],
+  [691, 52, 47, 36, 26, 11],
+  [935, 7, 53, 39, 12, 36],
+  [1, 2, 11, 45, 34, 20],
+  [422, 31, 32, 47, 35, 0],
+  [720, 45, 11, 6, 48, 22],
+  [240, 48, 2, 42, 21, 54],
+  [958, 19, 57, 22, 23, 1],
+  [9, 5, 19, 1, 36, 39],
+  [527, 2, 23, 35, 24, 30],
+  [466, 23, 1, 20, 16, 41],
+  [898, 61, 39, 61, 5, 62],
+  [326, 8, 62, 61, 5, 49],
+  [995, 38, 0, 63, 2, 3],
+  [19, 14, 19, 61, 1, 63],
+  [590, 41, 17, 43, 2, 60],
+  [316, 4, 4, 18, 63, 1],
+  [595, 41, 52, 50, 30, 46],
+];
+
+export const STAMP_TOO_LOW_CASCADE_TRACE: readonly Draw[] = STAMP_TOO_LOW_CASCADE.map(([pick, a, b, c, d, e]) => ({
+  pick,
+  a,
+  b,
+  c,
+  d,
+  e,
+}));
+
+/**
+ * §2.8 / §6.2 / §6.4. Found by `WEFT_SEED=13 WEFT_SOAK_DEPTH=1000`, shrunk to
+ * 15 commands. c1's transaction 1 commits at `{1000,0}`, `{1000,1}` and awaits
+ * the cursor. The relay clock regresses and transaction 2 takes `clock_skew`;
+ * its repair has to stamp above the committed transaction's ops, which only
+ * the previous-op bound gives it.
+ */
+const SKEW_AFTER_COMMITTED: readonly (readonly [number, number, number, number, number, number])[] = [
+  [125, 0, 0, 0, 0, 0],
+  [0, 0, 0, 0, 0, 0],
+  [104, 0, 0, 2, 0, 0],
+  [887, 0, 0, 0, 0, 0],
+  [429, 0, 0, 0, 0, 0],
+  [167, 0, 51, 0, 0, 0],
+  [36, 0, 1, 0, 0, 0],
+  [306, 0, 41, 0, 0, 0],
+  [759, 1, 0, 18, 0, 0],
+  [265, 0, 0, 0, 0, 4],
+  [0, 0, 0, 0, 0, 0],
+  [427, 0, 4, 0, 0, 0],
+  [441, 0, 54, 0, 0, 0],
+  [167, 28, 27, 0, 0, 0],
+  [0, 0, 0, 0, 0, 0],
+];
+
+export const SKEW_AFTER_COMMITTED_TRACE: readonly Draw[] = SKEW_AFTER_COMMITTED.map(([pick, a, b, c, d, e]) => ({
+  pick,
+  a,
+  b,
+  c,
+  d,
+  e,
+}));

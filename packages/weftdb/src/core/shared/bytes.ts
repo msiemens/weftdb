@@ -1,7 +1,7 @@
 /**
  * Canonical-byte equality for the PRESENT side of §2.10's
  * ABSENT / PRESENT(NULL) / PRESENT("") distinction.
- * Shared by the relay `hlc_reuse` check (§4.6) and the client §5.11 tie.
+ * Used by the client §5.11 tie.
  */
 
 import type { CanonicalBytes } from "../protocol/index.ts";

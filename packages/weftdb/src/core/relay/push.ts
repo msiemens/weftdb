@@ -170,6 +170,7 @@ export function relayPushWith(
           body.ops,
           writerId,
           committingWriterPostAck.maxCreatedRowSeq,
+          committingWriterPostAck.writerHlcHighWater,
           config,
           body.protocolVersion,
         );
@@ -193,6 +194,7 @@ export function relayPushWith(
       txnId: body.txnId,
       attemptNo: body.attemptNo,
       attemptHash: req.attemptHash,
+      lastOpHlc: body.kind === "abort" ? null : (body.ops.at(-1)?.hlc ?? null),
     },
     st,
     nowMs,

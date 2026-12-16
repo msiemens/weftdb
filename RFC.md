@@ -139,9 +139,9 @@ The relay retains `max_created_row_seq` per writer permanently, including after 
 (wall_ms, logical_counter, writer_id)
 ```
 
-Comparison is tuple comparison in that order. `writer_id` is the deterministic final tiebreak (§2.8, §8.9). Equal HLC plus identical value or liveness state is a duplicate no-op. Equal HLC plus contradictory value or liveness state is `hlc_reuse`. Arrival order does not resolve contradictory equal versions (§2.8, §4.6, §4.11).
+Comparison is tuple comparison in that order. `writer_id` is the deterministic final tiebreak (§2.8, §8.9). A writer's ops carry strictly increasing HLCs in causal order, across transactions and repairs; the relay keeps each writer's committed high water and refuses an op at or below it as retryable `stamp_too_low`, so no register is ever adjudicated between equal HLCs (§2.8).
 
-The client's `observed_hlc_floor` contains only current-epoch HLCs that the device knows were authoritative or accepted. Queued or rejected provisional stamps do not enter it (§2.11). Emitter uniqueness of `(wall_ms, logical_counter)` for a fixed `writer_id` is not a universal invariant: clock repair (§6.3), database cloning, and database rollback violate it (§1.4, §2.8). The protocol rejection for a reused contradictory pair is `hlc_reuse` (§2.8).
+The client's `observed_hlc_floor` contains only current-epoch HLCs that the device knows were authoritative or accepted. Queued or rejected provisional stamps do not enter it; stamps of committed receipts and the minimum of a `stamp_too_low` receipt do (§2.11). Emitter uniqueness of `(wall_ms, logical_counter)` for a fixed `writer_id` is not a universal invariant: clock repair (§6.3), database cloning, and database rollback violate it (§1.4, §2.8). The relay's writer stamp order check refuses a reused pair as `stamp_too_low` (§2.8).
 
 ---
 
@@ -196,9 +196,9 @@ An outcome is retryable only when another semantic attempt in the same writer sl
 
 - `merge_required` — rebase onto the current exact version (§4.9)
 - `clock_skew` — repair the clock and re-stamp (§6.1–§6.5)
-- `stamp_too_low` — re-emit above the current version (§4.7)
+- `stamp_too_low` — re-stamp the suffix above the current version or the writer's high water (§2.8, §4.7, §6.4)
 
-Terminal outcomes: committed, permanently rejected (`liveness_conflict` (§4.5), `hlc_reuse` (§2.8), universal protocol-rule rejections, `protocol_retry_cap_exceeded` (§3.11)), or explicitly aborted (§3.19).
+Terminal outcomes: committed, permanently rejected (`liveness_conflict` (§4.5), universal protocol-rule rejections, `protocol_retry_cap_exceeded` (§3.11)), or explicitly aborted (§3.19).
 
 The following are not outcomes. They create no receipt, do not advance `processed_txn_seq`, and do not change the open-slot binding: stale fence, epoch mismatch, `missing_predecessor`, `attempt_identity_conflict`, `slot_identity_conflict`, `invalid_attempt_progression`, `receipt_window_full`, and authentication failure (§3.10).
 

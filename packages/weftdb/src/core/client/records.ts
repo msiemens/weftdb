@@ -3,19 +3,13 @@
  * the fresh-incarnation constructors. Section markers refer to SPEC.md.
  */
 
-import { WEFT_PROTOCOL_VERSION } from "../protocol/index.ts";
-
 import type {
   AttemptNo,
-  DeviceTxnSeq,
-  Epoch,
   FieldAddress,
   MutationOp,
   Revision,
   RowAddress,
   SemanticAttemptBody,
-  TxnId,
-  WriterId,
 } from "../protocol/index.ts";
 
 import { joinKey } from "../shared/index.ts";
@@ -190,18 +184,69 @@ export function freshSlotState(): SlotState {
   return { kind: "unprocessed", currentAttemptNo: 0 as AttemptNo, latestEvaluatedAttemptNo: null };
 }
 
-export function freshMutationBody(params: {
-  readonly writerId: WriterId;
-  readonly deviceTxnSeq: DeviceTxnSeq;
-  readonly txnId: TxnId;
-  readonly authoredEpoch: Epoch;
-  readonly ops: readonly MutationOp[];
-}): SemanticAttemptBody {
+export const nextAttemptNo = (latestEvaluated: AttemptNo): AttemptNo => ((latestEvaluated as number) + 1) as AttemptNo;
+
+/**
+ * §3.8. Number the slot's next attempt must include.
+ *
+ * Taken from the relay's binding when it has one, because the relay accepts
+ * only that successor. Unbound, the relay accepts any number, so the client's
+ * own next one is used and the persisted attempt list stays strictly increasing.
+ */
+export function nextAttemptForSlot(txn: PendingTransaction): AttemptNo | null {
+  const slot = txn.slotState;
+  if (slot.kind === "retryable") return nextAttemptNo(slot.latestEvaluatedAttemptNo);
+  if (slot.kind !== "unprocessed") return null;
+  const bound = slot.latestEvaluatedAttemptNo ?? null;
+  return bound === null ? (((slot.currentAttemptNo as number) + 1) as AttemptNo) : nextAttemptNo(bound);
+}
+
+export function headerFrom(body: SemanticAttemptBody, attemptNo: AttemptNo) {
   return {
-    protocolVersion: WEFT_PROTOCOL_VERSION,
-    attemptNo: 0 as AttemptNo,
-    kind: "mutation",
-    ...params,
+    protocolVersion: body.protocolVersion,
+    writerId: body.writerId,
+    deviceTxnSeq: body.deviceTxnSeq,
+    txnId: body.txnId,
+    attemptNo,
+    authoredEpoch: body.authoredEpoch,
+  };
+}
+
+export function withAttempt(
+  txn: PendingTransaction,
+  body: SemanticAttemptBody,
+  config: Pick<ClientAuthoringConfig, "attemptHash">,
+): PendingTransaction {
+  const persisted: PersistedAttempt = {
+    attemptNo: body.attemptNo,
+    semanticBody: body,
+    attemptHash: config.attemptHash(body),
+  };
+  // §2.13: dependents name an operation, so attempts are appended. Same number
+  // overwrites in place: §3.8 can require authoring again at the number the
+  // relay refused, and the list is keyed by number.
+  const existing = txn.attempts.findIndex((a) => a.attemptNo === body.attemptNo);
+  const attempts =
+    existing < 0 ? [...txn.attempts, persisted] : txn.attempts.map((a, i) => (i === existing ? persisted : a));
+
+  // §3.8: the binding is what the relay has evaluated. Authoring a new
+  // attempt does not change it; it survives the return to unprocessed.
+  const slot = txn.slotState;
+  const latestEvaluatedAttemptNo =
+    slot.kind === "retryable"
+      ? slot.latestEvaluatedAttemptNo
+      : slot.kind === "unprocessed"
+        ? slot.latestEvaluatedAttemptNo
+        : null;
+
+  return {
+    ...txn,
+    attempts,
+    slotState: {
+      kind: "unprocessed",
+      currentAttemptNo: body.attemptNo,
+      latestEvaluatedAttemptNo,
+    },
   };
 }
 

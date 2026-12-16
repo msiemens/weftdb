@@ -1,5 +1,5 @@
 export * from "./types.ts";
-export * from "./hlc.ts";
+export * from "./stamp.ts";
 export * from "./records.ts";
 export * from "./shadow.ts";
 export * from "./classification.ts";

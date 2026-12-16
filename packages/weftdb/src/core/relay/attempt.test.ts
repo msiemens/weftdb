@@ -65,6 +65,7 @@ describe("evalAttempt against a structurally invalid op", () => {
       [badOp],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       WEFT_PROTOCOL_VERSION,
     );
@@ -84,6 +85,7 @@ describe("evalAttempt against a structurally invalid op", () => {
       [validCreateOp(), badOp],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       WEFT_PROTOCOL_VERSION,
     );
@@ -107,6 +109,7 @@ describe("evalAttempt against a structurally invalid op", () => {
       [validCreateOp(), emptyOp],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       WEFT_PROTOCOL_VERSION,
     );
@@ -129,6 +132,7 @@ describe("evalAttempt against a structurally invalid op", () => {
       [badOp],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       WEFT_PROTOCOL_VERSION,
     );
@@ -143,6 +147,7 @@ describe("evalAttempt against a structurally invalid op", () => {
       [badOp],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       WEFT_PROTOCOL_VERSION,
     );
@@ -156,6 +161,7 @@ describe("evalAttempt against a structurally invalid op", () => {
       [validCreateOp()],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       WEFT_PROTOCOL_VERSION,
     );
@@ -173,6 +179,7 @@ describe("evalAttempt against an unsupported protocol version", () => {
       [validCreateOp()],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       mismatched,
     );
@@ -187,7 +194,16 @@ describe("evalAttempt against an unsupported protocol version", () => {
   it("takes priority over a malformed op in the same attempt", () => {
     const badOp = { kind: "wipe", table: TABLE, rowUid: ROW_UID } as unknown as MutationOp;
     const mismatched = (WEFT_PROTOCOL_VERSION + 1) as typeof WEFT_PROTOCOL_VERSION;
-    const staged = evalAttempt(emptyState(), scopeState(), [badOp], WRITER, 0 as CreatorRowSeq, CONFIG, mismatched);
+    const staged = evalAttempt(
+      emptyState(),
+      scopeState(),
+      [badOp],
+      WRITER,
+      0 as CreatorRowSeq,
+      null,
+      CONFIG,
+      mismatched,
+    );
     expect(staged.failure).toMatchObject({ disposition: "protocol_version_mismatch" });
   });
 
@@ -198,6 +214,7 @@ describe("evalAttempt against an unsupported protocol version", () => {
       [validCreateOp()],
       WRITER,
       0 as CreatorRowSeq,
+      null,
       CONFIG,
       WEFT_PROTOCOL_VERSION,
     );

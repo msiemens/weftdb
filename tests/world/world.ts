@@ -290,9 +290,9 @@ export function findWriter(relay: RelayState, scopeId: ScopeId, writerId: Writer
 
 /**
  * §2.8. Strict tuple order `(wall_ms, logical_counter, writer_id)`.
- * Delegated to `core/protocol/hlc` so §8.9's relay `hlc_reuse` rejection and
- * client tie resolution stay the same comparison; a second copy here could
- * drift with `inv_hlc_order_total` still passing.
+ * Delegated to `core/protocol/hlc` so relay adjudication and client tie
+ * resolution stay the same comparison; a second copy here could drift with
+ * `inv_hlc_order_total` still passing.
  */
 export function compareHlc(a: Hlc, b: Hlc): number {
   if (hlcLt(a, b)) return -1;

@@ -6,6 +6,7 @@ import type {
   AttemptOutcome,
   AttemptReceipt,
   DeviceTxnSeq,
+  Hlc,
   ScopeId,
   TxnId,
   WriterId,
@@ -54,6 +55,7 @@ export function commitAttempt(
     readonly txnId: TxnId;
     readonly attemptNo: AttemptNo;
     readonly attemptHash: AttemptHash;
+    readonly lastOpHlc: Hlc | null;
   },
   st: StagedState,
   nowMs: number,
@@ -100,6 +102,9 @@ export function commitAttempt(
     // §2.6 watermark advances only on a transaction that applied; it
     // survives tombstone GC, so a purged UID can never be recreated.
     maxCreatedRowSeq: st.failure === null ? st.maxCreatedRowSeq : writer.maxCreatedRowSeq,
+    // §2.8 a committed transaction raises the high water to its last op's HLC.
+    writerHlcHighWater:
+      outcome.kind === "committed" ? (attempt.lastOpHlc ?? writer.writerHlcHighWater) : writer.writerHlcHighWater,
     openSlot,
     lastSeenRelayMs: nowMs,
   };

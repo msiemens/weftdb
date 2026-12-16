@@ -123,6 +123,8 @@ import {
   DUPLICATE_AFTER_MIGRATION_TRACE,
   EMISSION_FLOOR_AFTER_RETIREMENT_TRACE,
   RETRY_EXHAUSTED_TRACE,
+  SKEW_AFTER_COMMITTED_TRACE,
+  STAMP_TOO_LOW_CASCADE_TRACE,
 } from "./world.fuzz.trace.ts";
 import { formatRun, runDraws, runFailed } from "./world.run.ts";
 import { initialHistory, stepHistory } from "./world.history.ts";
@@ -178,6 +180,16 @@ const depth = (n: number): number => (SOAK_DEPTH > 0 ? Math.max(n, SOAK_DEPTH) :
 const WORLD_SEED = process.env["WEFT_SEED"] === undefined ? null : Number(process.env["WEFT_SEED"]);
 
 /**
+ * An unattended soak finds a failure first and then shrinks it for at most
+ * this long, so a deep failure reports its seed instead of shrinking for
+ * hours. The reported seed replays the unshrunk failure.
+ *
+ *   WEFT_SHRINK_MS=120000 WEFT_SOAK_DEPTH=1000 pnpm test world.test.ts
+ */
+const SHRINK_BUDGET_MS = Number(process.env["WEFT_SHRINK_MS"] ?? 60_000);
+const SOAKING = SOAK_DEPTH > 0 || SOAK > 1;
+
+/**
  * §7.13. One local mutation through the real path: the demo schema turns a
  * `DemoMutation` into application intent, and `ClientProtocol.step` authors
  * it. Negatives must start from a transaction the shipping path produces :
@@ -199,19 +211,26 @@ describe("world model properties", () => {
     // `fc.check`. `fc.assert` reports only the raw shrunk draw integers and
     // discards whatever the property threw. Re-run the shrunk draws here so
     // the failure message is `formatRun`'s breadcrumbs.
-    const details = fc.check(
-      fc.property(drawsArbitrary(depth(40)), (draws) => {
-        const result = runDraws(model, invariants, freshWorld(), draws);
-        return !runFailed(result);
-      }),
-      { numRuns: runs(300), seed: WORLD_SEED ?? undefined },
-    );
+    const property = fc.property(drawsArbitrary(depth(40)), (draws) => {
+      const result = runDraws(model, invariants, freshWorld(), draws);
+      return !runFailed(result);
+    });
+    const search = { numRuns: runs(300), seed: WORLD_SEED ?? undefined };
+    let details = fc.check(property, SOAKING ? { ...search, endOnFailure: true } : search);
+    if (details.failed && SOAKING) {
+      details = fc.check(property, {
+        ...search,
+        seed: details.seed,
+        path: details.counterexamplePath ?? undefined,
+        interruptAfterTimeLimit: SHRINK_BUDGET_MS,
+      });
+    }
     if (!details.failed) return;
     const shrunk = details.counterexample?.[0] ?? [];
     const replayed = runDraws(model, invariants, freshWorld(), shrunk);
     // The seed reproduces the whole search; the breadcrumbs say what happened.
     throw new Error(
-      `\nWEFT_SEED=${String(details.seed)}\n${shrunk.length} command(s) after ${details.numShrinks} shrinks:\n\n${formatRun(replayed)}\n`,
+      `\nWEFT_SEED=${String(details.seed)}\n${shrunk.length} command(s) after ${details.numShrinks} shrinks${details.interrupted ? " (shrinking interrupted)" : ""}:\n\n${formatRun(replayed)}\n\ndraws: ${JSON.stringify(shrunk.map((d) => [d.pick, d.a, d.b, d.c, d.d, d.e]))}\n`,
     );
   });
 
@@ -604,6 +623,7 @@ function writerState(overrides: Partial<WriterState> = {}): WriterState {
     status: "active",
     lastSeenRelayMs: 1000,
     openSlot: null,
+    writerHlcHighWater: null,
     ...overrides,
   };
 }
@@ -3256,6 +3276,7 @@ describe("client recovery scenarios (scripted)", () => {
         ...d,
         nextDeviceTxnSeq: 2 as DeviceTxnSeq,
         nextCreatorRowSeq: 2 as CreatorRowSeq,
+        lastEmittedHlc: { wallMs: 1000, logicalCounter: 0, writerId: d.writerId },
         pendingTransactions: {
           L1: {
             localTxnRecordId: "L1" as LocalTxnRecordId,
@@ -4088,7 +4109,7 @@ describe("§7.1 adversary channel", () => {
     assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", disposition: "row_uid_collision" });
   });
 
-  test("hlc_reuse: an LWW set reasserts a stored HLC with a different value", () => {
+  test("§2.8: an LWW set reasserting the writer's stored HLC with a different value is stamp_too_low", () => {
     const f = adversaryFixture();
     const seeded = commitRealField(f);
     const request = craftPush({
@@ -4113,7 +4134,7 @@ describe("§7.1 adversary channel", () => {
     });
     const envelope = craftPushEnvelope(f.sessionId, "adv-req:hlc-reuse" as RequestId, request);
     const after = inject(seeded.world, f.clientId, envelope, "adv:hlc-reuse");
-    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "rejected", disposition: "hlc_reuse" });
+    assert.deepEqual(pushOutcomeAfter(after, f.clientId), { kind: "stamp_too_low", disposition: null });
   });
 
   /**
@@ -4707,6 +4728,22 @@ describe("§3.20 retry budget", () => {
 describe("§3.17 writer retirement emission floor", () => {
   test("EMISSION_FLOOR_AFTER_RETIREMENT_TRACE stays legal through the retirement", () => {
     const result = runDraws(model, invariants, freshWorld(), EMISSION_FLOOR_AFTER_RETIREMENT_TRACE, {
+      stopOnFailure: false,
+    });
+    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
+  });
+});
+
+describe("§2.8 writer stamp order", () => {
+  test("STAMP_TOO_LOW_CASCADE_TRACE keeps a body's HLCs strictly increasing", () => {
+    const result = runDraws(model, invariants, freshWorld(), STAMP_TOO_LOW_CASCADE_TRACE, {
+      stopOnFailure: false,
+    });
+    assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);
+  });
+
+  test("SKEW_AFTER_COMMITTED_TRACE stamps a clock-skew repair above the committed transaction", () => {
+    const result = runDraws(model, invariants, freshWorld(), SKEW_AFTER_COMMITTED_TRACE, {
       stopOnFailure: false,
     });
     assert.equal(result.firstFailureAt, -1, `the committed trace must stay legal at every step:\n${formatRun(result)}`);

@@ -9,34 +9,24 @@
  * the client's counter would skip a number and fail the successor test.
  */
 
-import type {
-  AttemptNo,
-  ExactFieldBase,
-  FieldReadResult,
-  Hlc,
-  MutationOp,
-  PendingValueSource,
-  SemanticAttemptBody,
-} from "../protocol/index.ts";
+import type { ExactFieldBase, FieldReadResult, Hlc, SemanticAttemptBody } from "../protocol/index.ts";
 
-import { hlcEq, hlcLt } from "../protocol/index.ts";
-import { emitCorrectedHlc } from "./hlc.ts";
+import { hlcMaxNullable } from "../protocol/index.ts";
 import {
   bumpRevision,
   currentAttempt,
   fieldKeyOf,
   firstPendingBySeq,
+  headerFrom,
   isSettled,
+  nextAttemptForSlot,
+  nextAttemptNo,
   opMetaAt,
   rowKeyOf,
+  withAttempt,
 } from "./records.ts";
-import {
-  type ClientAuthoringConfig,
-  type ClientDurableState,
-  type LocalOpMetadata,
-  type PendingTransaction,
-  type PersistedAttempt,
-} from "./types.ts";
+import { type StampedOp, stampSuffix, stampedOpsOf } from "./stamp.ts";
+import { type ClientAuthoringConfig, type ClientDurableState, type PendingTransaction } from "./types.ts";
 
 /**
  * §3.19 abort reasons this core emits. Sent on the wire as
@@ -54,98 +44,13 @@ export const ABORT_REASON_REWIND = "rewind_recovery";
  */
 export const ABORT_REASON_WITHDRAWN = "withdrawn_intent";
 
-const nextAttemptNo = (latestEvaluated: AttemptNo): AttemptNo => ((latestEvaluated as number) + 1) as AttemptNo;
-
-function withAttempt(
-  txn: PendingTransaction,
-  body: SemanticAttemptBody,
-  config: ClientAuthoringConfig,
-): PendingTransaction {
-  const persisted: PersistedAttempt = {
-    attemptNo: body.attemptNo,
-    semanticBody: body,
-    attemptHash: config.attemptHash(body),
-  };
-  // §2.13: dependents name an operation, so attempts are appended. Same number
-  // overwrites in place: §3.8 can require authoring again at the number the
-  // relay refused, and the list is keyed by number.
-  const existing = txn.attempts.findIndex((a) => a.attemptNo === body.attemptNo);
-  const attempts =
-    existing < 0 ? [...txn.attempts, persisted] : txn.attempts.map((a, i) => (i === existing ? persisted : a));
-
-  // §3.8: the binding is what the relay has evaluated. Authoring a new
-  // attempt does not change it; it survives the return to unprocessed.
-  const slot = txn.slotState;
-  const latestEvaluatedAttemptNo =
-    slot.kind === "retryable"
-      ? slot.latestEvaluatedAttemptNo
-      : slot.kind === "unprocessed"
-        ? slot.latestEvaluatedAttemptNo
-        : null;
-
-  return {
-    ...txn,
-    attempts,
-    // The new attempt has never been transmitted, so the slot returns to
-    // unprocessed and the sync loop picks it up as the earliest eligible one.
-    slotState: {
-      kind: "unprocessed",
-      currentAttemptNo: body.attemptNo,
-      latestEvaluatedAttemptNo,
-    },
-  };
-}
-
-/** Install one repaired record and bump the revision. Every repair here ends here. */
-function withPendingTxn(
-  durable: ClientDurableState,
-  id: string,
-  txn: PendingTransaction,
-  extra: Partial<Pick<ClientDurableState, "lastEmittedHlc">> = {},
-): ClientDurableState {
+/** Install one repaired record and bump the revision. */
+function withPendingTxn(durable: ClientDurableState, id: string, txn: PendingTransaction): ClientDurableState {
   return {
     ...durable,
-    ...extra,
     revision: bumpRevision(durable.revision),
     pendingTransactions: { ...durable.pendingTransactions, [id]: txn },
   };
-}
-
-/**
- * §3.8. Number the slot's next attempt must include.
- *
- * Taken from the relay's binding when it has one, because the relay accepts
- * only that successor. Unbound, the relay accepts any number, so the client's
- * own next one is used and the persisted attempt list stays strictly increasing.
- */
-function nextAttemptForSlot(txn: PendingTransaction): AttemptNo | null {
-  const slot = txn.slotState;
-  if (slot.kind === "retryable") return nextAttemptNo(slot.latestEvaluatedAttemptNo);
-  if (slot.kind !== "unprocessed") return null;
-  // `?? null`, not `=== null`: a record rehydrated from a database written
-  // before this field existed has it absent rather than null, and arithmetic
-  // on `undefined` would silently produce a NaN attempt number.
-  const bound = slot.latestEvaluatedAttemptNo ?? null;
-  return bound === null ? (((slot.currentAttemptNo as number) + 1) as AttemptNo) : nextAttemptNo(bound);
-}
-
-function headerFrom(body: SemanticAttemptBody, attemptNo: AttemptNo) {
-  return {
-    protocolVersion: body.protocolVersion,
-    writerId: body.writerId,
-    deviceTxnSeq: body.deviceTxnSeq,
-    txnId: body.txnId,
-    attemptNo,
-    authoredEpoch: body.authoredEpoch,
-  };
-}
-
-function nextMutationBody(
-  body: Extract<SemanticAttemptBody, { kind: "mutation" }>,
-  attemptNo: AttemptNo,
-  ops: readonly MutationOp[],
-): SemanticAttemptBody {
-  return { ...headerFrom(body, attemptNo), kind: "mutation", ops };
 }
 
 // =====================================================================
@@ -202,105 +107,6 @@ export function dependencyClosure(durable: ClientDurableState, localTxnRecordId:
   return [...seen];
 }
 
-/**
- * `(record, opIndex)` key for §2.13 pending value-source retargeting: where
- * a corrected HLC for one op of one local record has landed, so a dependent's
- * pending exact-base can be repointed.
- */
-export const pendKey = (localTxnRecordId: string, opIndex: number): string => `${localTxnRecordId} ${opIndex}`;
-
-/**
- * §2.13 / §6.4. An op whose pending exact-base targets a version that has
- * just moved is re-pointed at where it landed. Shared by clock-skew suffix
- * repair so a change to how a pending reference resolves cannot be made in
- * one caller and missed in another.
- *
- * `moved` maps `pendKey(oldRecord, opIndex)` to the corrected HLC; an op
- * with nothing to retarget, or whose target has not moved, passes through.
- */
-export function retargetPendingRefs(
-  op: MutationOp,
-  baseSource: PendingValueSource | null,
-  moved: ReadonlyMap<string, Hlc>,
-): MutationOp {
-  if (
-    op.kind === "set" &&
-    op.mode === "exact_base" &&
-    op.base.kind === "present" &&
-    baseSource !== null &&
-    baseSource.kind === "pending"
-  ) {
-    const to = moved.get(pendKey(baseSource.localTxnRecordId, baseSource.opIndex));
-    if (to !== undefined) return { ...op, base: { ...op.base, hlc: to } };
-  }
-  return op;
-}
-
-/**
- * §4.10. After a record's op versions move, rewrite every other unresolved
- * transaction whose exact-base PENDING-names those ops so the declared HLC
- * still names the op it points at.
- *
- * The HLC and nothing else. §2.13 gives this rule one job, rewriting a
- * dependent's declared version "without guessing which provisional version
- * another transaction was authored against", and §4.10 answers that guess
- * directly: a queued edit stays authored against the version it was written
- * from even after its predecessor is rebased, and merges `diff3(B, C, B')`
- * when it meets the result.
- *
- * Moving the declared hash onto the predecessor's post-rebase bytes states
- * the opposite. The dependent then matches at the relay, §4.9 raises no
- * conflict, and the merge the rebase folded in from another device is
- * overwritten with nothing reported. The pairing this leaves, a hash from the
- * version the dependent was authored from beside the HLC of where that op
- * landed, is what makes the relay ask for the merge.
- *
- * `cascadeIntraRecordPending` does rewrite the hash, and correctly. Its
- * predecessor is an earlier op of the same body, which §4.7 evaluates as
- * prefix simulation, so it really is the new ancestor, and it moves
- * `baseValue` with it.
- */
-function retargetInterRecordPending(
-  durable: ClientDurableState,
-  originId: string,
-  moved: ReadonlyMap<string, Hlc>,
-  config: ClientAuthoringConfig,
-): ClientDurableState {
-  if (moved.size === 0) return durable;
-  const dependents = directDependentsOf(durable, originId);
-  if (dependents.length === 0) return durable;
-
-  const pending: Record<string, PendingTransaction> = { ...durable.pendingTransactions };
-  let changed = false;
-
-  for (const depId of dependents) {
-    const txn = pending[depId];
-    if (txn === undefined) continue;
-    const attempt = currentAttempt(txn);
-    if (attempt === null || attempt.semanticBody.kind !== "mutation") continue;
-    const body = attempt.semanticBody;
-    let opsChanged = false;
-    const ops = body.ops.map((op, i) => {
-      const src = opMetaAt(txn, i)?.baseSource ?? null;
-      const next = retargetPendingRefs(op, src, moved);
-      if (next !== op) opsChanged = true;
-      return next;
-    });
-    if (!opsChanged) continue;
-    const attemptNo = nextAttemptForSlot(txn);
-    if (attemptNo === null) continue;
-    pending[depId] = withAttempt(txn, nextMutationBody(body, attemptNo, ops), config);
-    changed = true;
-  }
-
-  if (!changed) return durable;
-  return {
-    ...durable,
-    revision: bumpRevision(durable.revision),
-    pendingTransactions: pending,
-  };
-}
-
 // =====================================================================
 // §4.9 merge_required rebases onto the current exact version
 // =====================================================================
@@ -334,8 +140,6 @@ export function retryMerge(
   if (attempt === null || attempt.semanticBody.kind !== "mutation") return null;
   const body = attempt.semanticBody;
 
-  // §4.9 step 2: a new stamp above the current version. Correcting rather
-  // than simply emitting keeps it clear of the version the relay reported.
   const conflicted = new Map<string, FieldReadResult>();
   for (const c of outcome.conflicts) {
     const op = body.ops[c.opIndex];
@@ -344,28 +148,26 @@ export function retryMerge(
   }
   if (conflicted.size === 0) return null;
 
-  let previous: Hlc | null = durable.lastEmittedHlc;
-  for (const c of outcome.conflicts) {
-    if (c.current.kind === "present") {
-      previous = previous === null || hlcLt(previous, c.current.record.hlc) ? c.current.record.hlc : previous;
-    }
+  let floor: Hlc | null = null;
+  let startIndex = -1;
+  for (const current of conflicted.values()) {
+    if (current.kind === "present") floor = hlcMaxNullable(floor, current.record.hlc);
   }
-  const wallMs = previous === null ? 0 : previous.wallMs;
-  const hlc = emitCorrectedHlc(durable, previous, wallMs);
 
-  const ops: MutationOp[] = body.ops.map((op, i) => {
+  const sourceOps = stampedOpsOf(body);
+  const ops: StampedOp[] = sourceOps.map((op, i) => {
     if (op.kind !== "set") return op;
     const key = fieldKeyOf({ table: op.table, rowUid: op.rowUid, field: op.field });
     const current = conflicted.get(key);
     if (current === undefined) return op;
-    const meta = opMetaAt(txn, i);
+    if (startIndex < 0) startIndex = i;
     const value = config.resolveMerge({
       local: op.value,
-      base: meta?.baseValue ?? null,
+      base: opMetaAt(txn, i)?.baseValue ?? null,
       current,
     });
-    if (op.mode === "lww") return { ...op, value, hlc };
-    return { ...op, value, hlc, base: baseFromCurrent(current, config.digest) };
+    if (op.mode === "lww") return { ...op, value };
+    return { ...op, value, base: baseFromCurrent(current, config.digest) };
   });
 
   const opMetadata = txn.opMetadata.map((m) => {
@@ -373,159 +175,31 @@ export function retryMerge(
     if (op === undefined || op.kind !== "set") return m;
     const key = fieldKeyOf({ table: op.table, rowUid: op.rowUid, field: op.field });
     if (!conflicted.has(key)) return m;
-    // After merge this op's ancestor is the relay current that caused the
-    // conflict, not a still-pending local predecessor.
     return { ...m, baseSource: { kind: "relay" as const } };
   });
 
-  const changed = new Set<number>();
-  for (const c of outcome.conflicts) changed.add(c.opIndex);
-  // §4.9 / §5.20: the repaired op is a new ancestor for later same-record
-  // ops in this body. §4.10 would leave those later ops pointing at the
-  // pre-repair version, which is the *inter*-transaction rule.
-  const cascaded = cascadeIntraRecordPending(durable, String(txn.localTxnRecordId), ops, opMetadata, changed, config);
-
-  const moved = new Map<string, Hlc>();
-  for (let i = 0; i < cascaded.ops.length; i += 1) {
-    const before = body.ops[i];
-    const after = cascaded.ops[i];
-    if (before !== undefined && after !== undefined && !hlcEq(before.hlc, after.hlc)) {
-      moved.set(pendKey(id, i), after.hlc);
-    }
-  }
-
-  return retargetInterRecordPending(
-    withPendingTxn(
-      durable,
-      id,
-      {
-        ...withAttempt(
-          { ...txn, opMetadata: cascaded.opMetadata },
-          nextMutationBody(body, nextAttemptNo(slot.latestEvaluatedAttemptNo), cascaded.ops),
-          config,
-        ),
-        rebaseAttempts: txn.rebaseAttempts + 1,
-      },
-      { lastEmittedHlc: cascaded.lastHlc ?? hlc },
-    ),
-    id,
-    moved,
+  const result = stampSuffix(
+    durable,
+    {
+      recordId: id,
+      opIndex: startIndex,
+      floor,
+      clockSkew: null,
+      consumes: "rebaseAttempts",
+      edited: { ops, opMetadata },
+    },
     config,
   );
-}
-
-/**
- * §4.9 / §5.20 intra-attempt suffix repair. After an earlier op in *this*
- * record changes, rewrite every later op whose §2.13 provenance PENDING-names
- * it, directly or transitively (`A→B→C`: repairing A must rewrite C).
- *
- * Distinct from `retargetPendingRefs` / §4.10: those retarget a *different*
- * queued transaction's original ancestor. Same-record edges are prefix
- * simulation, so the later op's exact-base ancestor is the repaired
- * predecessor in this body, not the field as it stood at attempt entry.
- *
- * Later ops keep their authored value. Ancestry (`base`)
- * and, when the repaired predecessor now sorts at or above a later stamp,
- * the later HLC are rewritten so the next attempt remains a strictly
- * increasing run (§2.8). The merge resolver is not re-invoked on the suffix:
- * that would invent a new user value for an op the application already wrote.
- *
- * Same-record PENDING dies with this body; §3.19 abort retention is
- * inter-record only.
- */
-function cascadeIntraRecordPending(
-  durable: ClientDurableState,
-  localTxnRecordId: string,
-  ops: readonly MutationOp[],
-  opMetadata: readonly LocalOpMetadata[],
-  changed: ReadonlySet<number>,
-  config: ClientAuthoringConfig,
-): { readonly ops: MutationOp[]; readonly opMetadata: LocalOpMetadata[]; readonly lastHlc: Hlc | null } {
-  const mutated = new Set(changed);
-  const nextOps = [...ops];
-  const nextMeta = [...opMetadata];
-  let lastHlc: Hlc | null = durable.lastEmittedHlc;
-  for (const index of mutated) {
-    const stamp = nextOps[index]?.hlc;
-    if (stamp !== undefined) {
-      lastHlc = lastHlc === null || hlcLt(lastHlc, stamp) ? stamp : lastHlc;
-    }
-  }
-
-  // Same-record only. Inter-record PENDING is §4.10 / `retargetPendingRefs`.
-  const namesChanged = (src: PendingValueSource | null): src is Extract<PendingValueSource, { kind: "pending" }> =>
-    src !== null &&
-    src.kind === "pending" &&
-    String(src.localTxnRecordId) === localTxnRecordId &&
-    mutated.has(src.opIndex);
-
-  // Fixpoint: rewriting B can make C name a now-mutated B. Skip already
-  // rewritten indices; they are the new ancestor, not candidates.
-  let progressed = true;
-  while (progressed) {
-    progressed = false;
-    for (let i = 0; i < nextOps.length; i += 1) {
-      if (mutated.has(i)) continue;
-      const meta = nextMeta[i];
-      if (meta === undefined) continue;
-      const basePending = namesChanged(meta.baseSource) ? meta.baseSource : null;
-      if (basePending === null) continue;
-
-      let op = nextOps[i];
-      let next = meta;
-      if (op.kind === "set" && op.mode === "exact_base") {
-        const pred = nextOps[basePending.opIndex];
-        if (pred !== undefined && pred.kind === "set") {
-          // Prefix ancestor at the predecessor's new version. `baseSource`
-          // stays PENDING-to-predecessor; only the declared version moves.
-          op = {
-            ...op,
-            base: { kind: "present", hlc: pred.hlc, hash: config.digest(pred.value) },
-          };
-          next = { ...next, baseValue: pred.value };
-        } else if (pred !== undefined && op.base.kind === "present") {
-          op = { ...op, base: { ...op.base, hlc: pred.hlc } };
-        }
-      }
-
-      const floors: Hlc[] = [];
-      const pred = nextOps[basePending.opIndex];
-      if (pred !== undefined) floors.push(pred.hlc);
-      let floor: Hlc | null = lastHlc;
-      for (const candidate of floors) {
-        floor = floor === null || hlcLt(floor, candidate) ? candidate : floor;
-      }
-      // A repaired predecessor may now sit at or above this op's original
-      // stamp. Re-emit so the attempt stays a strictly increasing HLC run.
-      if (floor !== null && !hlcLt(floor, op.hlc)) {
-        const restamp = emitCorrectedHlc(durable, floor, floor.wallMs);
-        op = { ...op, hlc: restamp };
-        lastHlc = restamp;
-      }
-
-      nextOps[i] = op;
-      nextMeta[i] = next;
-      mutated.add(i);
-      progressed = true;
-    }
-  }
-
-  return { ops: nextOps, opMetadata: nextMeta, lastHlc };
+  return result === null ? null : result.durable;
 }
 
 // =====================================================================
-// §4.7 stamp_too_low re-emits a stamp above the current version
+// §4.7 stamp_too_low re-stamps the suffix above the receipt's minimum
 // =====================================================================
 
 /**
  * Exact ancestry matched, so unlike `merge_required` there is nothing to
- * rebase: base and value stand for the restamped op itself, only its stamp
- * moves. Same slot, new attempt, numbered from the slot binding.
- *
- * `cascadeIntraRecordPending` carries that move through the rest of the
- * body: a later op's own HLC re-emitted where the restamped predecessor now
- * sorts at or above it (§2.8), and any same-record exact-base ancestor
- * rebuilt from predecessor bytes that, here, did not change.
+ * rebase: only stamps move, from the named op on (§6.4).
  */
 export function retryRestamp(
   durable: ClientDurableState,
@@ -545,47 +219,19 @@ export function retryRestamp(
   const target = body.ops[outcome.opIndex];
   if (target === undefined) return null;
 
-  const floor = outcome.minimumExclusiveHlc;
-  const previous =
-    durable.lastEmittedHlc === null || hlcLt(durable.lastEmittedHlc, floor) ? floor : durable.lastEmittedHlc;
-  const hlc = emitCorrectedHlc(durable, previous, floor.wallMs);
-
-  const ops = body.ops.map((op, i) => (i === outcome.opIndex ? { ...op, hlc } : op));
-  const changed = new Set<number>([outcome.opIndex]);
-  const cascaded = cascadeIntraRecordPending(
+  const result = stampSuffix(
     durable,
-    String(txn.localTxnRecordId),
-    ops,
-    txn.opMetadata,
-    changed,
+    {
+      recordId: id,
+      opIndex: outcome.opIndex,
+      floor: outcome.minimumExclusiveHlc,
+      clockSkew: null,
+      consumes: "rebaseAttempts",
+      edited: null,
+    },
     config,
   );
-
-  const moved = new Map<string, Hlc>();
-  for (let i = 0; i < cascaded.ops.length; i += 1) {
-    const before = body.ops[i];
-    const after = cascaded.ops[i];
-    if (before !== undefined && after !== undefined && !hlcEq(before.hlc, after.hlc)) {
-      moved.set(pendKey(id, i), after.hlc);
-    }
-  }
-
-  const nextBody = nextMutationBody(body, nextAttemptNo(slot.latestEvaluatedAttemptNo), cascaded.ops);
-
-  return retargetInterRecordPending(
-    withPendingTxn(
-      durable,
-      id,
-      {
-        ...withAttempt({ ...txn, opMetadata: cascaded.opMetadata }, nextBody, config),
-        rebaseAttempts: txn.rebaseAttempts + 1,
-      },
-      { lastEmittedHlc: cascaded.lastHlc ?? hlc },
-    ),
-    id,
-    moved,
-    config,
-  );
+  return result === null ? null : result.durable;
 }
 
 // =====================================================================
@@ -852,11 +498,11 @@ interface SkewRepairResult {
  * relay time that no stamp above it could be accepted.
  *
  * §2.11 only raises `observed_hlc_floor` from HLCs the device knows were
- * authoritative, so this is not self-inflicted: some other writer's accepted
- * stamp is ahead of this relay's clock, and a correction above the floor
- * would exceed §6.1's future-clock allowance. Stop; do not emit something
- * that cannot be accepted. Relay time only moves forward (§6.6), so the
- * condition clears on its own.
+ * accepted, its own committed stamps included, so this is not self-inflicted:
+ * an accepted stamp is ahead of this relay's clock, and a correction above
+ * the floor would exceed §6.1's future-clock allowance. Stop; do not emit
+ * something that cannot be accepted. Relay time only moves forward (§6.6),
+ * so the condition clears on its own.
  */
 export function clockIsBlocked(durable: ClientDurableState, relayNowMs: number, maxSkewMs: number): boolean {
   const floor = durable.observedHlcFloor;
@@ -897,74 +543,19 @@ export function repairClockSkew(
   // authoring against a clock already known unusable.
   if (clockIsBlocked(durable, relayNowMs, maxSkewMs)) return "blocked";
 
-  // §6.2 step 2: unresolved suffix from the earliest nonterminal slot, in
-  // writer-sequence order, which is the order the relay will evaluate them in.
-  const suffix = Object.entries(durable.pendingTransactions)
-    .filter(
-      ([, t]) =>
-        t.writerId === skewed.writerId &&
-        t.deviceTxnSeq >= skewed.deviceTxnSeq &&
-        (t.slotState.kind === "unprocessed" || t.slotState.kind === "retryable"),
-    )
-    .sort((a, b) => (a[1].deviceTxnSeq as number) - (b[1].deviceTxnSeq as number));
-  if (suffix.length === 0) return null;
-
-  const moved = new Map<string, Hlc>();
-  const next: Record<string, PendingTransaction> = { ...durable.pendingTransactions };
-  const repaired: string[] = [];
-  // §6.3. Above `observed_hlc_floor`, and not above the rejected provisional
-  // futures `lastEmittedHlc` holds: those are what is being repaired.
-  let previous: Hlc | null = durable.observedHlcFloor;
-
-  for (const [id, txn] of suffix) {
-    const attempt = currentAttempt(txn);
-    if (attempt === null || attempt.semanticBody.kind !== "mutation") continue;
-    const body = attempt.semanticBody;
-
-    const ops = body.ops.map((op, i) => {
-      // §6.4 step 1: corrected stamps in causal order across the whole suffix.
-      const hlc = emitCorrectedHlc(durable, previous, relayNowMs);
-      previous = hlc;
-      const meta = opMetaAt(txn, i);
-      // §6.4 steps 2-3: re-point a PENDING base at where its target version
-      // landed. Shared with `migration.ts` recover restamping.
-      const rewritten = retargetPendingRefs({ ...op, hlc }, meta?.baseSource ?? null, moved);
-      moved.set(pendKey(id, i), hlc);
-      return rewritten;
-    });
-
-    const isSkewed = id === skewedId;
-    // §3.8: the slot the relay evaluated takes its next attempt number from
-    // the stored binding. Suffix members the relay never evaluated are
-    // unbound, so their number is unconstrained and simply advances.
-    const attemptNo: AttemptNo = isSkewed
-      ? nextAttemptNo(slot.latestEvaluatedAttemptNo)
-      : (((attempt.attemptNo as number) + 1) as AttemptNo);
-
-    const nextBody = nextMutationBody(body, attemptNo, ops);
-    next[id] = {
-      ...withAttempt(txn, nextBody, config),
-      // §6.5: only the transaction that received the rejection consumes a
-      // skew allowance; the rest changed only because they depended on the
-      // provisional sequence.
-      skewAttempts: isSkewed ? txn.skewAttempts + 1 : txn.skewAttempts,
-    };
-    repaired.push(id);
-  }
-
-  if (repaired.length === 0) return null;
-  return {
-    repaired,
-    durable: {
-      ...durable,
-      revision: bumpRevision(durable.revision),
-      // §6.4: store the final corrected stamp. `observedHlcFloor` does not
-      // advance merely because these repaired attempts exist, since nothing
-      // has accepted them.
-      lastEmittedHlc: previous,
-      pendingTransactions: next,
+  const result = stampSuffix(
+    durable,
+    {
+      recordId: skewedId,
+      opIndex: 0,
+      floor: null,
+      clockSkew: { relayNowMs },
+      consumes: "skewAttempts",
+      edited: null,
     },
-  };
+    config,
+  );
+  return result === null ? null : { durable: result.durable, repaired: result.rewritten };
 }
 
 /**

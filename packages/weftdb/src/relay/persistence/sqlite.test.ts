@@ -63,6 +63,7 @@ function writerState(): WriterState {
     processedTxnSeq: 0 as DeviceTxnSeq,
     acknowledgedReceiptSeq: 0 as DeviceTxnSeq,
     maxCreatedRowSeq: 1 as CreatorRowSeq,
+    writerHlcHighWater: { wallMs: 7, logicalCounter: 3, writerId: WRITER },
     fence: 1 as WriterFence,
     status: "active",
     lastSeenRelayMs: 1_000,
@@ -170,6 +171,32 @@ describe("SqliteRelayStore", () => {
     const store2 = new SqliteRelayStore(executor2);
     const reloaded = await store2.readSnapshot((state) => state);
     expect(reloaded).toEqual(next);
+    executor2.close();
+  });
+
+  it("round-trips an absent and a present writer high water through a reload", async () => {
+    const path = tempDbPath();
+    const executor1 = open(path);
+    installRelaySchema(executor1);
+    const store1 = new SqliteRelayStore(executor1);
+    const present = writerState();
+    const absent: WriterState = { ...present, writerId: "writer-2" as WriterId, writerHlcHighWater: null };
+    const next: RelayState = {
+      ...fullState(),
+      writers: {
+        [writerKey(SCOPE, present.writerId)]: present,
+        [writerKey(SCOPE, absent.writerId)]: absent,
+      },
+    };
+    await store1.writeSerialized(() => ({ nextState: next, result: undefined }));
+    executor1.close();
+
+    const executor2 = open(path);
+    const reloaded = loadRelayState(executor2);
+    expect(reloaded.writers[writerKey(SCOPE, present.writerId)]?.writerHlcHighWater).toEqual(
+      present.writerHlcHighWater,
+    );
+    expect(reloaded.writers[writerKey(SCOPE, absent.writerId)]?.writerHlcHighWater).toBeNull();
     executor2.close();
   });
 

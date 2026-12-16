@@ -1,5 +1,4 @@
-import { hlcEq, hlcGt, hlcLt, isMutationOp, WEFT_PROTOCOL_VERSION } from "../protocol/index.ts";
-import { bytesEqual } from "../shared/index.ts";
+import { hlcEq, hlcGt, isMutationOp, WEFT_PROTOCOL_VERSION } from "../protocol/index.ts";
 
 import type {
   AbortedOutcome,
@@ -119,13 +118,6 @@ function applyLivenessTransition(
       dispositions: disposed(st, { kind: "applied", opIndex }),
     };
   }
-  if (hlcEq(op.hlc, row.liveness.hlc)) {
-    // Same HLC + same target: the same write arriving twice.
-    if (row.liveness.state === targetState) {
-      return { ...st, dispositions: disposed(st, { kind: "duplicate", opIndex }) };
-    }
-    return reject(st, "hlc_reuse", opIndex, null); // §4.11
-  }
   return { ...st, dispositions: disposed(st, { kind: "lww_lost", opIndex }) };
 }
 
@@ -224,17 +216,7 @@ export function applyOp(
         // -------- §4.6 ordinary LWW --------
         if (!present) return adopt(); // first PRESENT version
         if (hlcGt(op.hlc, cur.hlc)) return adopt();
-        if (hlcLt(op.hlc, cur.hlc)) {
-          // Current wins; the transaction is still valid.
-          return { ...st, dispositions: disposed(st, { kind: "lww_lost", opIndex }) };
-        }
-        if (bytesEqual(cur.value, op.value)) {
-          // Equal HLC + identical value: the same write arriving twice.
-          return { ...st, dispositions: disposed(st, { kind: "duplicate", opIndex }) };
-        }
-        // §2.8 equal HLC + contradictory value is a protocol error, not an
-        // arrival-order choice.
-        return reject(st, "hlc_reuse", opIndex, null);
+        return { ...st, dispositions: disposed(st, { kind: "lww_lost", opIndex }) };
       }
 
       // -------- §4.7 exact-base conditional successor --------
@@ -301,6 +283,7 @@ export function evalAttempt(
   ops: readonly MutationOp[],
   writerId: WriterId,
   maxCreatedRowSeq: CreatorRowSeq,
+  writerHlcHighWater: Hlc | null,
   config: RelayConfig,
   protocolVersion: typeof WEFT_PROTOCOL_VERSION,
 ): StagedState {
@@ -316,6 +299,12 @@ export function evalAttempt(
   const malformedIndex = ops.findIndex((op) => !isMutationOp(op));
   if (malformedIndex !== -1) return reject(st0, "malformed_op", malformedIndex, "invalid_op_shape");
 
+  // §2.8: every stamp names the pushing writer, and a body's stamps strictly increase.
+  const foreignIndex = ops.findIndex((op) => String(op.hlc.writerId) !== String(writerId));
+  if (foreignIndex !== -1) return reject(st0, "malformed_op", foreignIndex, "hlc_writer_mismatch");
+  const unorderedIndex = ops.findIndex((op, i) => i > 0 && !hlcGt(op.hlc, ops[i - 1].hlc));
+  if (unorderedIndex !== -1) return reject(st0, "malformed_op", unorderedIndex, "hlc_not_increasing");
+
   // §6.1 future-clock rejection, before anything is applied.
   const ceiling = scope.safeRelayTimeMs + config.limits.maxClockSkewMs;
   const offending = ops.flatMap((op, i) => (opHlc(op).wallMs > ceiling ? [i] : []));
@@ -327,6 +316,13 @@ export function evalAttempt(
       offendingOpIndexes: offending,
     };
     return failStaged(st0, skew);
+  }
+
+  // §2.8 writer stamp order against the committed high water.
+  const first = ops[0];
+  if (writerHlcHighWater !== null && first !== undefined && !hlcGt(first.hlc, writerHlcHighWater)) {
+    const tooLow: StampTooLowOutcome = { kind: "stamp_too_low", opIndex: 0, minimumExclusiveHlc: writerHlcHighWater };
+    return failStaged(st0, tooLow);
   }
 
   const ctx = {

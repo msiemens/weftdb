@@ -30,20 +30,18 @@ import type {
   FieldAddress,
   Hlc,
   LocalTxnRecordId,
-  MutationOp,
   PendingValueSource,
   RowAddress,
   RowUid,
 } from "../protocol/index.ts";
 import { hlcLt } from "../protocol/index.ts";
 
-import { emitHlcRun } from "./hlc.ts";
+import { type StampedOp, emitHlcRun, freshMutationBody, previousOpHlc } from "./stamp.ts";
 import {
   bumpRevision,
   currentAttempt,
   fieldKeyOf,
   freshAttempts,
-  freshMutationBody,
   freshSlotState,
   isSettled,
   overlayFromOps,
@@ -323,7 +321,7 @@ function reservationsOf(
 // =====================================================================
 
 interface BuiltOps {
-  readonly ops: readonly MutationOp[];
+  readonly ops: readonly StampedOp[];
   readonly opMetadata: readonly PendingTransaction["opMetadata"][number][];
   readonly createdRowUids: readonly RowUid[];
   readonly nextCreatorRowSeq: number;
@@ -360,7 +358,7 @@ function buildOps(
   // totally ordered among themselves as well as above the emission floor.
   const stamps = emitHlcRun(durable, nowMs, intent.ops.length);
 
-  const ops: MutationOp[] = [];
+  const ops: StampedOp[] = [];
   const opMetadata: PendingTransaction["opMetadata"][number][] = [];
   const createdRowUids: RowUid[] = [];
   const createdHere = new Map<number, ResolvedRow>();
@@ -562,6 +560,7 @@ export function authorLocalMutation(
     txnId: minted.txnId,
     authoredEpoch: writerEpoch,
     ops: built.ops,
+    preceding: previousOpHlc(durable, durable.writerId, durable.nextDeviceTxnSeq),
   });
 
   const authored: PendingTransaction = {

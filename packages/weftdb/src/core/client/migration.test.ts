@@ -22,7 +22,7 @@ import type {
 } from "../protocol/index.ts";
 import { hlcLt } from "../protocol/index.ts";
 import { joinKey } from "../shared/index.ts";
-import { emissionFloor } from "./hlc.ts";
+import { emissionFloor } from "./stamp.ts";
 import { inboxRecoverableSet, recoverAmbiguous } from "./migration.ts";
 import type { ClientAuthoringConfig, ClientDurableState, QuarantinedIntent } from "./types.ts";
 

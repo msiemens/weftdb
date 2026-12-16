@@ -135,7 +135,16 @@ function timeAttempt(state: RelayState, scope: ScopeState, ops: readonly Mutatio
   let best = Infinity;
   for (let trial = 0; trial < TRIALS; trial += 1) {
     const start = performance.now();
-    const staged = evalAttempt(state, scope, ops, TARGET_WRITER, 0 as CreatorRowSeq, CONFIG, WEFT_PROTOCOL_VERSION);
+    const staged = evalAttempt(
+      state,
+      scope,
+      ops,
+      TARGET_WRITER,
+      0 as CreatorRowSeq,
+      null,
+      CONFIG,
+      WEFT_PROTOCOL_VERSION,
+    );
     const elapsed = performance.now() - start;
     if (staged.failure !== null) throw new Error(`attempt failed unexpectedly: ${JSON.stringify(staged.failure)}`);
     best = Math.min(best, elapsed);

@@ -223,6 +223,7 @@ function push(chain: Chain, id: string): AttemptReceipt["outcome"] | null {
     body.ops,
     txn.writerId,
     0 as CreatorRowSeq,
+    null,
     RELAY_CONFIG,
     body.protocolVersion,
   );

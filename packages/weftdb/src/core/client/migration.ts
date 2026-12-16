@@ -9,15 +9,14 @@
  * namespace, and restamps sets as LWW.
  */
 
-import type { CreatorRowSeq, DeviceTxnSeq, Epoch, Hlc, MutationOp, RowUid, WriterId } from "../protocol/index.ts";
+import type { CreatorRowSeq, DeviceTxnSeq, Epoch, MutationOp, RowUid, WriterId } from "../protocol/index.ts";
 
-import { emissionFloor, emitCorrectedHlc } from "./hlc.ts";
+import { type EmittedHlc, type StampedOp, emitHlcRun, freshMutationBody, previousOpHlc } from "./stamp.ts";
 import { ackCandidateFor } from "./sync.ts";
 import {
   bumpRevision,
   lastMutationOps,
   freshAttempts,
-  freshMutationBody,
   freshSlotState,
   isSettled,
   overlayFromOps,
@@ -191,10 +190,10 @@ function remappedRowUid(op: MutationOp, rowMap: ReadonlyMap<string, RowUid>): Ro
 
 function recoveredOp(
   op: MutationOp,
-  hlc: Hlc,
+  hlc: EmittedHlc,
   rowUid: RowUid,
   create: { readonly rowUid: RowUid; readonly creatorRowSeq: CreatorRowSeq } | null,
-): MutationOp {
+): StampedOp {
   switch (op.kind) {
     case "create":
       return {
@@ -243,12 +242,11 @@ export function recoverAmbiguous(
   if (writerEpoch === null) return null;
 
   let nextCreatorRowSeq = durable.nextCreatorRowSeq as number;
-  let previous: Hlc | null = emissionFloor(durable);
+  const stamps = emitHlcRun(durable, nowMs, intent.ops.length);
   const rowMap = new Map<string, RowUid>();
 
-  const ops: MutationOp[] = intent.ops.map((op) => {
-    const hlc = emitCorrectedHlc(durable, previous, nowMs);
-    previous = hlc;
+  const ops: StampedOp[] = intent.ops.map((op, i) => {
+    const hlc = stamps[i];
     if (op.kind === "create") {
       const creatorRowSeq = nextCreatorRowSeq as CreatorRowSeq;
       const rowUid = config.encodeRowUid(durable.writerId, creatorRowSeq);
@@ -266,6 +264,7 @@ export function recoverAmbiguous(
     txnId: ids.txnId,
     authoredEpoch: writerEpoch,
     ops,
+    preceding: previousOpHlc(durable, durable.writerId, durable.nextDeviceTxnSeq),
   });
 
   const quarantine: Record<string, QuarantinedIntent> = { ...durable.quarantine };
@@ -276,7 +275,7 @@ export function recoverAmbiguous(
     revision: bumpRevision(durable.revision),
     nextDeviceTxnSeq: ((durable.nextDeviceTxnSeq as number) + 1) as DeviceTxnSeq,
     nextCreatorRowSeq: nextCreatorRowSeq as CreatorRowSeq,
-    lastEmittedHlc: previous,
+    lastEmittedHlc: stamps[stamps.length - 1],
     quarantine,
     overlay: overlayFromOps(durable.overlay, ops),
     pendingTransactions: {

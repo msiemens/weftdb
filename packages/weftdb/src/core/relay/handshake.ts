@@ -121,6 +121,7 @@ export function relayHandshake(
           processedTxnSeq: asDeviceTxnSeq(0),
           acknowledgedReceiptSeq: asDeviceTxnSeq(0),
           maxCreatedRowSeq: asCreatorRowSeq(0),
+          writerHlcHighWater: null,
           fence: asWriterFence(1),
           status: "active",
           lastSeenRelayMs: nowMs,

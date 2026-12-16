@@ -1,9 +1,8 @@
 /**
  * §2.8 hybrid logical clock order over `(wall_ms, logical_counter, writer_id)`.
  * §8.9 requires a deterministic strict order between distinct valid candidates.
- * Relay adjudication (§4.6, §4.7, §4.11) and client carrier application (§5.11)
- * must use this same comparison: an `hlc_reuse` rejection and a client-side
- * tie are the two sides of one order.
+ * Relay adjudication (§2.8, §4.6, §4.7, §4.11) and client carrier application
+ * (§5.11) must use this same comparison.
  */
 
 import type { Hlc } from "./types.ts";

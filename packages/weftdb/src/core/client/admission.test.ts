@@ -20,7 +20,8 @@ import type {
   WriterId,
 } from "../protocol/index.ts";
 import { receiveEnvelope } from "./admission.ts";
-import { emptyEphemeralState, freshAttempts, freshMutationBody } from "./records.ts";
+import { emptyEphemeralState, freshAttempts } from "./records.ts";
+import { freshMutationBody } from "./stamp.ts";
 import type {
   ClientAuthoringConfig,
   ClientDurableState,
@@ -69,6 +70,7 @@ function pendingTxn(): PendingTransaction {
     txnId: TXN,
     authoredEpoch: EPOCH,
     ops: [],
+    preceding: null,
   });
   return {
     localTxnRecordId: "t1" as PendingTransaction["localTxnRecordId"],
@@ -116,6 +118,7 @@ function attemptAt(attemptNo: AttemptNo): PersistedAttempt {
       txnId: TXN,
       authoredEpoch: EPOCH,
       ops: [],
+      preceding: null,
     }),
     attemptNo,
   };
