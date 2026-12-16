@@ -30,9 +30,10 @@ Every variable the suite reads, and what it tunes. None of them configures the l
 | `WEFT_QUINT_STEPS`    | `60`    | maximum steps per Quint trace                                                                  |
 | `WEFT_QUINT_REQUIRED` | unset   | set to `1` or `true` to fail instead of skip when the `quint` binary is not on `PATH`          |
 
-The CI soak (`.github/workflows/soak.yml`) runs `tests/world/world.test.ts` and `tests/*.test.ts`
-in fresh processes until its budget runs out, with `WEFT_SOAK=4` and `WEFT_SOAK_DEPTH=1000` unless
-a manual run sets otherwise.
+The CI soak (`.github/workflows/soak.yml`) repeats rounds until its budget runs out. Each round runs
+the randomized suites (`tests/world/world.test.ts` with `WEFT_SOAK=4` and `WEFT_SOAK_DEPTH=1000`,
+and the other files that use fast-check) in a fresh process, then one `pnpm fuzz` campaign with a
+fresh seed, alternating `broad` and `retry`. Deterministic tests are left to CI.
 
 ## Property Model
 

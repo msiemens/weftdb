@@ -1,12 +1,12 @@
 name: Soak
 
-# The property suites, run over and over on fresh draws. The ordinary suite runs each property a
-# few hundred times against whatever fast-check happens to generate; this keeps drawing until the
-# budget runs out, which is how the histories nobody thought of get reached.
+# The randomized suites and the world fuzzer, run over and over on fresh draws until the budget
+# runs out, which is how the histories nobody thought of get reached. Deterministic tests are left
+# to CI: repeating them finds nothing new.
 #
-# Deliberately unseeded: every round is a fresh process, so every property draws a new seed.
-# `WEFT_SOAK` and `WEFT_SOAK_DEPTH` are read by tests/world/world.test.ts; the other suites run at
-# their usual budget each round.
+# Deliberately unseeded: every round is a fresh process with a fresh fuzz seed.
+# `WEFT_SOAK` and `WEFT_SOAK_DEPTH` are read by tests/world/world.test.ts; the other randomized
+# suites run at their usual budget each round.
 on:
   schedule:
     # Mondays, early. Not on the hour: scheduled jobs queue behind everyone else's.
@@ -25,6 +25,10 @@ on:
         description: "Maximum world trace length (WEFT_SOAK_DEPTH); 0 keeps the default lengths."
         required: false
         default: "1000"
+      fuzz_seconds:
+        description: "Seconds of world fuzzing per round (pnpm fuzz)."
+        required: false
+        default: "300"
 
 jobs:
   soak:
@@ -51,8 +55,10 @@ jobs:
           MINUTES: ${{ inputs.minutes || '30' }}
           WEFT_SOAK: ${{ inputs.soak || '4' }}
           WEFT_SOAK_DEPTH: ${{ inputs.depth || '1000' }}
-          ROUND_SECONDS: "1500"
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '300' }}
+          ROUND_SECONDS: "1200"
         run: |
+          randomized="tests/world/world.test.ts tests/codec-fidelity.test.ts tests/materialize-fuzz.test.ts tests/materialize-projection.test.ts tests/reconcile-commutation.test.ts"
           budget=$(( MINUTES * 60 ))
           round=0
           while [ "$SECONDS" -lt "$budget" ]; do
@@ -60,12 +66,23 @@ jobs:
             echo "── round ${round}, $(( (budget - SECONDS) / 60 )) minutes left"
             # A failure ends the job immediately: the counterexample and its seed are in the log
             # above, and nothing is learned by drawing over a known failure. A synchronous loop
-            # never yields to vitest's own timeout, so the round as a whole is bounded too.
+            # never yields to vitest's own timeout, so the run as a whole is bounded too.
             status=0
-            timeout -k 30 "$ROUND_SECONDS" pnpm exec vitest run tests/world/world.test.ts tests/*.test.ts \
+            timeout -k 30 "$ROUND_SECONDS" pnpm exec vitest run $randomized \
               --testTimeout=1200000 --reporter=verbose || status=$?
             if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-              echo "round ${round} did not finish within ${ROUND_SECONDS}s; the hung test is the one after the last ✓ of its file above"
+              echo "round ${round}: the properties did not finish within ${ROUND_SECONDS}s; the hung test is the one after the last ✓ of its file above"
+              exit 1
+            fi
+            [ "$status" -eq 0 ] || exit 1
+
+            campaign=$([ $(( round % 2 )) -eq 1 ] && echo broad || echo retry)
+            seed=$(( (RANDOM << 15) | RANDOM ))
+            echo "── round ${round}: fuzz ${FUZZ_SECONDS}s, seed ${seed}, campaign ${campaign}"
+            status=0
+            timeout -k 30 $(( FUZZ_SECONDS + 600 )) pnpm fuzz "$FUZZ_SECONDS" "$seed" --campaign "$campaign" || status=$?
+            if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+              echo "round ${round}: shrinking the fuzz violation (seed ${seed}, campaign ${campaign}) did not finish"
               exit 1
             fi
             [ "$status" -eq 0 ] || exit 1
@@ -78,7 +95,8 @@ jobs:
           WEFT_SOAK: ${{ inputs.soak || '4' }}
           WEFT_SOAK_DEPTH: ${{ inputs.depth || '1000' }}
         run: |
-          echo "fast-check prints the seed, path and shrunk counterexample with the failure above."
+          echo "A property failure prints its seed, path and shrunk counterexample above."
           echo "The adversarial world property replays with:"
           echo "  WEFT_SEED=<seed> WEFT_SOAK=${WEFT_SOAK} WEFT_SOAK_DEPTH=${WEFT_SOAK_DEPTH} pnpm exec vitest run tests/world/world.test.ts"
           echo "Any other property replays by passing the printed seed and path to its fc.assert options."
+          echo "A fuzz violation prints its DRAWS list above; it replays through runDraws in tests/world/world.run.ts."
