@@ -4922,13 +4922,25 @@ describe("world.fuzz replay contract", () => {
       seconds: 1800,
       seed: 7,
       campaign: "broad",
+      corpus: null,
     });
-    assert.deepEqual(parseFuzzArgs(["--campaign=retry", "30"]), {
+    assert.deepEqual(parseFuzzArgs(["--campaign=retry", "30", "--corpus", "c.json"]), {
       seconds: 30,
       seed: 1,
       campaign: "retry",
+      corpus: "c.json",
     });
     assert.equal(parseFuzzArgs(["--campaign", "unknown"]), null);
+    assert.equal(parseFuzzArgs(["--corpus"]), null);
+  });
+
+  test("a saved corpus restores the archive it was taken from", () => {
+    const first = fuzz({ seed: 23, maxSteps: 600, campaign: "broad" });
+    assert.ok(first.kind === "exhausted" && first.corpus.entries.length > 1, "the first campaign archived cells");
+    const resumed = fuzz({ seed: 23, maxSteps: 0, campaign: "broad", corpus: first.corpus });
+    assert.ok(resumed.kind === "exhausted");
+    assert.equal(resumed.stats.cells, first.stats.cells, "replaying the corpus restores every archived cell");
+    assert.equal(resumed.stats.steps, first.corpus.nodes.length, "each corpus node is folded once");
   });
 
   test("retry and broad campaigns are labelled and reproducible", () => {

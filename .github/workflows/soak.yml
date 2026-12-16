@@ -34,6 +34,9 @@ jobs:
   soak:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
 
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +52,20 @@ jobs:
 
       - name: Generate artifacts
         run: pnpm codegen
+
+      # The fuzzer's archive carries over between soaks, so each one starts at the frontier the
+      # last one reached rather than at the initial world.
+      - name: Restore the fuzz corpus from the last soak
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p corpus
+          previous=$(gh run list --workflow soak.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$previous" ] && gh run download "$previous" --name fuzz-corpus --dir corpus; then
+            echo "restored the fuzz corpus of run ${previous}"
+          else
+            echo "no earlier fuzz corpus; the fuzzer starts from the initial world"
+          fi
 
       - name: Draw histories until the budget runs out
         env:
@@ -80,7 +97,8 @@ jobs:
             seed=$(( (RANDOM << 15) | RANDOM ))
             echo "── round ${round}: fuzz ${FUZZ_SECONDS}s, seed ${seed}, campaign ${campaign}"
             status=0
-            timeout -k 30 $(( FUZZ_SECONDS + 600 )) pnpm fuzz "$FUZZ_SECONDS" "$seed" --campaign "$campaign" || status=$?
+            timeout -k 30 $(( FUZZ_SECONDS + 600 )) pnpm fuzz "$FUZZ_SECONDS" "$seed" --campaign "$campaign" \
+              --corpus corpus/fuzz-corpus.json || status=$?
             if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
               echo "round ${round}: shrinking the fuzz violation (seed ${seed}, campaign ${campaign}) did not finish"
               exit 1
@@ -88,6 +106,15 @@ jobs:
             [ "$status" -eq 0 ] || exit 1
           done
           echo "completed ${round} rounds without a counterexample"
+
+      - name: Keep the fuzz corpus for the next soak
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus
+          path: corpus/fuzz-corpus.json
+          retention-days: 90
+          if-no-files-found: ignore
 
       - name: How to reproduce a failure
         if: ${{ failure() }}

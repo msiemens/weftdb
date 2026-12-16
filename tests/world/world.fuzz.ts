@@ -30,7 +30,7 @@
  * any §8 / trace-theorem violation. `pnpm run search` hunts named rungs.
  *
  *     pnpm fuzz              # 60s, seed 1
- *     pnpm fuzz [seconds] [seed] [--campaign retry|broad]
+ *     pnpm fuzz [seconds] [seed] [--campaign retry|broad] [--corpus <file>]
  *
  * The retry campaign favors the deepest retryable bin. The broad campaign
  * lowers that preference and alternates between live-session and
@@ -43,7 +43,7 @@
  * retained. Exhausting the budget without a violation is a clean run.
  */
 
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import type { Draw } from "./world.arbitraries.ts";
@@ -57,6 +57,7 @@ import {
   foldDraw,
   fuzzCell,
   pathOf,
+  type PathNode,
   rng,
   shrinkViolation,
   type WalkEntry,
@@ -75,6 +76,19 @@ export interface FuzzOptions {
   readonly cellCap?: number;
   readonly invariants?: readonly WorldInvariant[];
   readonly onCell?: (cells: number, steps: number, elapsedMs: number) => void;
+  /** An earlier campaign's archive, replayed into this one before it starts walking. */
+  readonly corpus?: FuzzCorpus;
+}
+
+/**
+ * An archive as its path tree. Each node is `[parent, pick, a, b, c, d, e]`,
+ * `parent` -1 for a draw from the initial world; `entries` are the nodes the
+ * archive held. Paths share prefixes, so the tree is far smaller than one
+ * draw list per cell, and replaying it folds each node once.
+ */
+export interface FuzzCorpus {
+  readonly nodes: readonly (readonly number[])[];
+  readonly entries: readonly number[];
 }
 
 export type FuzzCampaign = "retry" | "broad";
@@ -156,12 +170,14 @@ export type FuzzResult =
       readonly historyFailures: readonly WorldHistoryFailure[];
       readonly stats: FuzzStats;
       readonly diagnostics: FuzzDiagnostics;
+      readonly corpus: FuzzCorpus;
     }
   | {
       readonly kind: "exhausted";
       readonly reason: "time" | "steps";
       readonly stats: FuzzStats;
       readonly diagnostics: FuzzDiagnostics;
+      readonly corpus: FuzzCorpus;
     };
 
 /**
@@ -653,6 +669,74 @@ function pickBucket(
  * or trace-theorem failure. Exhausted budget with no violation is a clean
  * run, not a failed hunt.
  */
+function corpusOf(archive: Map<string, CellBucket>): FuzzCorpus {
+  const index = new Map<PathNode, number>();
+  const nodes: number[][] = [];
+  const entries: number[] = [];
+  for (const bucket of archive.values()) {
+    const leaf = bucket.entry.node;
+    if (leaf === null) continue;
+    const unindexed: PathNode[] = [];
+    for (let p: PathNode | null = leaf; p !== null && !index.has(p); p = p.parent) unindexed.push(p);
+    for (const node of unindexed.reverse()) {
+      const parent = node.parent === null ? -1 : (index.get(node.parent) ?? -1);
+      const { pick, a, b, c, d, e } = node.draw;
+      index.set(node, nodes.length);
+      nodes.push([parent, pick, a, b, c, d ?? 0, e ?? 0]);
+    }
+    entries.push(index.get(leaf) ?? -1);
+  }
+  return { nodes, entries };
+}
+
+interface CorpusViolation {
+  readonly draws: readonly Draw[];
+  readonly command: string;
+  readonly invariantFailures: readonly WorldInvariantFailure[];
+  readonly historyFailures: readonly WorldHistoryFailure[];
+}
+
+function replayCorpus(
+  corpus: FuzzCorpus,
+  root: WalkEntry,
+  invariants: readonly WorldInvariant[],
+  onEntry: (entry: WalkEntry) => void,
+): { steps: number; violation: CorpusViolation | null } {
+  const children = new Map<number, number[]>();
+  for (const [i, node] of corpus.nodes.entries()) {
+    const parent = node[0] ?? -1;
+    const siblings = children.get(parent);
+    if (siblings === undefined) children.set(parent, [i]);
+    else siblings.push(i);
+  }
+  const isEntry = new Set(corpus.entries);
+  const stack: { index: number; from: WalkEntry }[] = (children.get(-1) ?? []).map((index) => ({ index, from: root }));
+  let steps = 0;
+  while (stack.length > 0) {
+    const { index, from } = stack.pop() as { index: number; from: WalkEntry };
+    const [, pick = 0, a = 0, b = 0, c = 0, d = 0, e = 0] = corpus.nodes[index] ?? [];
+    const draw: Draw = { pick, a, b, c, d, e };
+    const { command, next, observed, invariantFailures } = foldDraw(from.world, from.history, draw, invariants);
+    steps += 1;
+    const node: PathNode = { parent: from.node, draw };
+    if (invariantFailures.length > 0 || observed.failures.length > 0) {
+      return {
+        steps,
+        violation: {
+          draws: pathOf(node),
+          command: formatCommand(command),
+          invariantFailures,
+          historyFailures: observed.failures,
+        },
+      };
+    }
+    const entry: WalkEntry = { world: next, history: observed.history, node, depth: from.depth + 1 };
+    if (isEntry.has(index)) onEntry(entry);
+    for (const child of children.get(index) ?? []) stack.push({ index: child, from: entry });
+  }
+  return { steps, violation: null };
+}
+
 export function fuzz(options: FuzzOptions = {}): FuzzResult {
   const campaign = options.campaign ?? "retry";
   const seed = options.seed ?? 1;
@@ -695,6 +779,7 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
         maxRetryable: maxRetryableOf(initial),
       },
       diagnostics: collectDiagnostics(archive, emptyPicks, emptyEvict),
+      corpus: { nodes: [], entries: [] },
     };
   }
 
@@ -708,6 +793,15 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
   let maxRetryable = maxRetryableOf(initial);
   const picks = { bestBin: 0, otherBin: 0, inverse: 0 };
   const startedAt = Date.now();
+
+  const replayed =
+    options.corpus === undefined
+      ? { steps: 0, violation: null }
+      : replayCorpus(options.corpus, root, invariants, (entry) => {
+          admit(archive, fuzzCell(entry.world), entry, cellCap, null, campaign, evictReasons);
+          maxRetryable = Math.max(maxRetryable, maxRetryableOf(entry.world));
+        });
+  steps += replayed.steps;
 
   const stats = (): FuzzStats => {
     const elapsedMs = Math.max(Date.now() - startedAt, 1);
@@ -724,10 +818,15 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
     };
   };
 
-  const done = (): { stats: FuzzStats; diagnostics: FuzzDiagnostics } => ({
+  const done = (): { stats: FuzzStats; diagnostics: FuzzDiagnostics; corpus: FuzzCorpus } => ({
     stats: stats(),
     diagnostics: collectDiagnostics(archive, picks, evictReasons),
+    corpus: corpusOf(archive),
   });
+
+  if (replayed.violation !== null) {
+    return { kind: "violation", ...replayed.violation, ...done() };
+  }
 
   for (;;) {
     if (steps >= maxSteps) {
@@ -837,14 +936,24 @@ export interface FuzzCliOptions {
   readonly seconds: number;
   readonly seed: number;
   readonly campaign: FuzzCampaign;
+  /** Read before the campaign if it exists, written after it. */
+  readonly corpus: string | null;
 }
 
-/** Parses positional budget/seed arguments plus `--campaign retry|broad`. */
+/** Parses positional budget/seed arguments plus `--campaign retry|broad` and `--corpus <file>`. */
 export function parseFuzzArgs(argv: readonly string[]): FuzzCliOptions | null {
   const positional: string[] = [];
   let campaign: FuzzCampaign = "retry";
+  let corpus: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "--corpus") {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) return null;
+      corpus = value;
+      i += 1;
+      continue;
+    }
     if (arg === "--campaign") {
       const value = argv[i + 1];
       if (value !== "retry" && value !== "broad") return null;
@@ -867,7 +976,7 @@ export function parseFuzzArgs(argv: readonly string[]): FuzzCliOptions | null {
   const seconds = Number(positional[0] ?? 60);
   const seed = Number(positional[1] ?? 1);
   if (!Number.isFinite(seconds) || seconds < 0 || !Number.isFinite(seed)) return null;
-  return { seconds, seed, campaign };
+  return { seconds, seed, campaign, corpus };
 }
 
 function main(argv: readonly string[]): void {
@@ -878,19 +987,25 @@ function main(argv: readonly string[]): void {
       first !== undefined && !first.startsWith("-")
         ? `\n  "${first}" looks like a witness name; hunt it with pnpm run search ${first} [seconds] [seed]`
         : "";
-    console.error(`usage: pnpm fuzz [seconds] [seed] [--campaign retry|broad]${detail}`);
+    console.error(`usage: pnpm fuzz [seconds] [seed] [--campaign retry|broad] [--corpus <file>]${detail}`);
     process.exitCode = 2;
     return;
   }
-  const { seconds, seed, campaign } = parsed;
+  const { seconds, seed, campaign, corpus } = parsed;
   console.error(
     `fuzz ${seconds}s, seed ${seed}, campaign ${campaign}\n  coverage-guided search for any §8 / trace-theorem violation`,
   );
+  const loaded =
+    corpus !== null && existsSync(corpus) ? (JSON.parse(readFileSync(corpus, "utf8")) as FuzzCorpus) : undefined;
+  if (loaded !== undefined) {
+    console.error(`  replaying ${loaded.entries.length} archived cells (${loaded.nodes.length} nodes) from ${corpus}`);
+  }
   let lastProgressMs = Number.NEGATIVE_INFINITY;
   const result = fuzz({
     campaign,
     seed,
     maxMs: seconds * 1000,
+    ...(loaded === undefined ? {} : { corpus: loaded }),
     onCell: (cells, steps, ms) => {
       if (ms - lastProgressMs < 5_000) return;
       lastProgressMs = ms;
@@ -898,6 +1013,10 @@ function main(argv: readonly string[]): void {
     },
   });
   console.log(formatFuzzResult(result));
+  if (corpus !== null) {
+    writeFileSync(corpus, JSON.stringify(result.corpus));
+    console.error(`wrote ${result.corpus.entries.length} archived cells to ${corpus}`);
+  }
   const report = {
     seed,
     seconds,

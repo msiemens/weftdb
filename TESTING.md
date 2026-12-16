@@ -35,6 +35,10 @@ the randomized suites (`tests/world/world.test.ts` with `WEFT_SOAK=4` and `WEFT_
 and the other files that use fast-check) in a fresh process, then one `pnpm fuzz` campaign with a
 fresh seed, alternating `broad` and `retry`. Deterministic tests are left to CI.
 
+The fuzzer's archive carries over between soaks: each campaign runs with `--corpus`, which replays
+the saved archive before walking and writes it back afterwards, and the soak keeps that file as the
+`fuzz-corpus` artifact of its run for the next soak to restore.
+
 ## Property Model
 
 `tests/property-model.ts` is the world model: simulated devices against one server, plus a
