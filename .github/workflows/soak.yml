@@ -81,7 +81,7 @@ jobs:
           round=0
           {
             echo ""
-            echo "| Round | Campaign | Seed | Steps | Cells | Edges | Max retryable | Depth p50 / p90 | Cells per retryable bin |"
+            echo "| Round | Campaign | Seed | Steps | New cells / seen | New edges / seen | Max retryable | Depth p50 / p90 | Cells per retryable bin |"
             echo "| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"
           } >> "$GITHUB_STEP_SUMMARY"
           while [ "$SECONDS" -lt "$budget" ]; do
@@ -107,7 +107,7 @@ jobs:
               --corpus corpus/fuzz-corpus.json || status=$?
             if [ -f fuzz-report.json ]; then
               jq -r --arg round "$round" \
-                '"| \($round) | \(.campaign) | \(.seed) | \(.stats.steps) | \(.stats.cells) | \(.stats.edges) | \(.stats.maxRetryable) | \(.diagnostics.depths.p50) / \(.diagnostics.depths.p90) | \([.diagnostics.retryableBins[] | "\(.retryable):\(.cells)"] | join(" ")) |"' \
+                '"| \($round) | \(.campaign) | \(.seed) | \(.stats.steps) | \(.stats.newCells) / \(.stats.seenCells) | \(.stats.newEdges) / \(.stats.seenEdges) | \(.stats.maxRetryable) | \(.diagnostics.depths.p50) / \(.diagnostics.depths.p90) | \([.diagnostics.retryableBins[] | "\(.retryable):\(.cells)"] | join(" ")) |"' \
                 fuzz-report.json >> "$GITHUB_STEP_SUMMARY"
               rm fuzz-report.json
             fi

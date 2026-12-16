@@ -4943,6 +4943,15 @@ describe("world.fuzz replay contract", () => {
     assert.equal(resumed.stats.steps, first.corpus.nodes.length, "each corpus node is folded once");
   });
 
+  test("a resumed campaign counts as new only what the corpus had not reached", () => {
+    const first = fuzz({ seed: 23, maxSteps: 600, campaign: "broad" });
+    assert.equal(first.stats.newCells, first.stats.seenCells, "a fresh campaign finds everything new");
+    const resumed = fuzz({ seed: 29, maxSteps: 600, campaign: "retry", corpus: first.corpus });
+    assert.equal(resumed.stats.seenCells, (first.corpus.seenCells?.length ?? 0) + resumed.stats.newCells);
+    assert.equal(resumed.stats.seenEdges, (first.corpus.seenEdges?.length ?? 0) + resumed.stats.newEdges);
+    assert.ok(resumed.stats.newCells < resumed.stats.seenCells, "ground the corpus covered is not new again");
+  });
+
   test("retry and broad campaigns are labelled and reproducible", () => {
     const defaultCampaign = fuzz({ seed: 17, maxSteps: 800 });
     const retry = fuzz({ seed: 17, maxSteps: 800, campaign: "retry" });

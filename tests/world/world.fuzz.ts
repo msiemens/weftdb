@@ -89,6 +89,9 @@ export interface FuzzOptions {
 export interface FuzzCorpus {
   readonly nodes: readonly (readonly number[])[];
   readonly entries: readonly number[];
+  /** Hashes of every cell and every cell-to-cell edge any campaign on this corpus has reached. */
+  readonly seenCells?: readonly number[];
+  readonly seenEdges?: readonly number[];
 }
 
 export type FuzzCampaign = "retry" | "broad";
@@ -100,6 +103,12 @@ export interface FuzzStats {
   readonly stepsPerSecond: number;
   readonly cells: number;
   readonly edges: number;
+  /** Cells and edges no campaign on the incoming corpus had reached. */
+  readonly newCells: number;
+  readonly newEdges: number;
+  /** Cells and edges reached by this campaign and every one before it on the corpus. */
+  readonly seenCells: number;
+  readonly seenEdges: number;
   /** Retained snapshots. Equals `cells`: one shortest path per cell. */
   readonly corpus: number;
   /** Cells admitted by evicting another after `cellCap`. */
@@ -669,6 +678,16 @@ function pickBucket(
  * or trace-theorem failure. Exhausted budget with no violation is a clean
  * run, not a failed hunt.
  */
+/** FNV-1a. A collision only undercounts the new cells or edges a campaign reports. */
+function hash32(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
 function corpusOf(archive: Map<string, CellBucket>): FuzzCorpus {
   const index = new Map<PathNode, number>();
   const nodes: number[][] = [];
@@ -774,6 +793,10 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
         stepsPerSecond: 0,
         cells: 1,
         edges: 0,
+        newCells: 0,
+        newEdges: 0,
+        seenCells: 0,
+        seenEdges: 0,
         corpus: 1,
         evictions: 0,
         maxRetryable: maxRetryableOf(initial),
@@ -785,6 +808,10 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
 
   const archive = new Map<string, CellBucket>();
   const edges = new Set<string>();
+  const seenCells = new Set(options.corpus?.seenCells ?? []);
+  const seenEdges = new Set(options.corpus?.seenEdges ?? []);
+  let newCells = 0;
+  let newEdges = 0;
   const evictReasons: EvictCounters = { overcrowded: 0, fallback: 0, refused: 0 };
   admit(archive, fuzzCell(initial), root, cellCap, null, campaign, evictReasons);
 
@@ -812,6 +839,10 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
       stepsPerSecond: Math.round((steps / elapsedMs) * 1000),
       cells: archive.size,
       edges: edges.size,
+      newCells,
+      newEdges,
+      seenCells: seenCells.size,
+      seenEdges: seenEdges.size,
       corpus: archive.size,
       evictions,
       maxRetryable,
@@ -821,7 +852,7 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
   const done = (): { stats: FuzzStats; diagnostics: FuzzDiagnostics; corpus: FuzzCorpus } => ({
     stats: stats(),
     diagnostics: collectDiagnostics(archive, picks, evictReasons),
-    corpus: corpusOf(archive),
+    corpus: { ...corpusOf(archive), seenCells: [...seenCells], seenEdges: [...seenEdges] },
   });
 
   if (replayed.violation !== null) {
@@ -874,6 +905,16 @@ export function fuzz(options: FuzzOptions = {}): FuzzResult {
       const wasOccupied = archive.has(cellAfter);
       const edge = `${cellBefore}>${command.kind}>${cellAfter}`;
       if (!edges.has(edge)) edges.add(edge);
+      const cellHash = hash32(cellAfter);
+      if (!seenCells.has(cellHash)) {
+        seenCells.add(cellHash);
+        newCells += 1;
+      }
+      const edgeHash = hash32(edge);
+      if (!seenEdges.has(edgeHash)) {
+        seenEdges.add(edgeHash);
+        newEdges += 1;
+      }
 
       const rc = maxRetryableOf(next);
       if (rc > maxRetryable) maxRetryable = rc;
@@ -912,6 +953,7 @@ export function formatFuzzResult(result: FuzzResult): string {
   const head =
     `campaign ${s.campaign}, ${s.steps} steps in ${s.elapsedMs}ms (${s.stepsPerSecond}/s), ` +
     `cells ${s.cells}, edges ${s.edges}, corpus ${s.corpus}, ` +
+    `new cells ${s.newCells} of ${s.seenCells} seen, new edges ${s.newEdges} of ${s.seenEdges} seen, ` +
     `evictions ${s.evictions}, maxRetryable ${s.maxRetryable}\n` +
     `  bins ${bins || "(empty)"}  picks best=${d.picks.bestBin} other=${d.picks.otherBin} inverse=${d.picks.inverse}\n` +
     `  depth p50=${d.depths.p50} p90=${d.depths.p90}  expands p50=${d.expands.p50} p90=${d.expands.p90} max=${d.expands.max} zero=${d.expands.zero}\n` +
